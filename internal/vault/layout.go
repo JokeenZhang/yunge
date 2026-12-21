@@ -1,0 +1,493 @@
+package vault
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/yunge-org/yunge/internal/db/meta"
+)
+
+const (
+	// VaultFormatVersion declares the on-disk layout version in yunge.json.
+	VaultFormatVersion = 2
+	maxSlugBytes       = 60
+)
+
+// Manifest is stored at vault/yunge.json.
+type Manifest struct {
+	Version   int    `json:"version"`
+	CreatedAt string `json:"created_at"`
+}
+
+// SiteMeta is the on-disk source-of-truth file vault/sites/<site_key>/site.json.
+type SiteMeta struct {
+	ID                string          `json:"id"`
+	SiteKey           string          `json:"site_key"`
+	Host              string          `json:"host"`
+	GroupName         string          `json:"group_name,omitempty"`
+	GroupIcon         string          `json:"group_icon,omitempty"`
+	Title             string          `json:"title"`
+	Description       string          `json:"description,omitempty"`
+	BaseURL           string          `json:"base_url"`
+	FaviconBlobSHA256 string          `json:"favicon_blob_sha256,omitempty"`
+	Mode              string          `json:"mode"`
+	SortOrder         int             `json:"sort_order"`
+	Config            meta.SiteConfig `json:"config"`
+	SyncEnabled       bool            `json:"sync_enabled"`
+	CreatedAt         string          `json:"created_at"`
+	UpdatedAt         string          `json:"updated_at"`
+}
+
+// BlobEntry records a blob referenced by an article inside meta.json.
+type BlobEntry struct {
+	SHA256      string `json:"sha256"`
+	MimeType    string `json:"mime_type"`
+	Ext         string `json:"ext"`
+	SizeBytes   int64  `json:"size_bytes"`
+	OrigBytes   int64  `json:"orig_bytes"`
+	Width       int    `json:"width,omitempty"`
+	Height      int    `json:"height,omitempty"`
+	OriginalURL string `json:"original_url"`
+}
+
+// ArticleMeta is the on-disk source-of-truth file <article_dir>/meta.json.
+type ArticleMeta struct {
+	ID            string      `json:"id"`
+	SiteKey       string      `json:"site_key"`
+	SiteHost      string      `json:"site_host"`
+	SiteTitle     string      `json:"site_title,omitempty"`
+	SiteBaseURL   string      `json:"site_base_url,omitempty"`
+	SiteMode      string      `json:"site_mode"`
+	OriginalURL   string      `json:"original_url"`
+	CanonicalURL  string      `json:"canonical_url"`
+	URLHash       string      `json:"url_hash"`
+	Title         string      `json:"title"`
+	Author        string      `json:"author,omitempty"`
+	Excerpt       string      `json:"excerpt,omitempty"`
+	PublishedAt   string      `json:"published_at,omitempty"`
+	WordCount     int         `json:"word_count"`
+	IsStarred     bool        `json:"is_starred"`
+	ReadStatus    string      `json:"read_status"`
+	UserNote      string      `json:"user_note,omitempty"`
+	Tags          []string    `json:"tags,omitempty"`
+	Collections   []string    `json:"collections,omitempty"`
+	ArchiveStatus string      `json:"archive_status"`
+	CaptureEngine string      `json:"capture_engine"`
+	IngestSource  string      `json:"ingest_source"`
+	OriginStatus  string      `json:"origin_status"`
+	ContentSHA256 string      `json:"content_sha256"`
+	TotalSize     int64       `json:"total_size_bytes"`
+	Blobs         []BlobEntry `json:"blobs,omitempty"`
+	ArchivedAt    string      `json:"archived_at,omitempty"`
+	CreatedAt     string      `json:"created_at"`
+	UpdatedAt     string      `json:"updated_at"`
+}
+
+// Init creates required vault directories and writes yunge.json if absent.
+func Init(vaultDir string) error {
+	for _, sub := range []string{".staging", "_blobs", "sites", "adhoc"} {
+		if err := os.MkdirAll(filepath.Join(vaultDir, sub), 0o755); err != nil {
+			return fmt.Errorf("create vault subdir %s: %w", sub, err)
+		}
+	}
+	manifestPath := filepath.Join(vaultDir, "yunge.json")
+	if _, err := os.Stat(manifestPath); os.IsNotExist(err) {
+		m := Manifest{
+			Version:   VaultFormatVersion,
+			CreatedAt: meta.NowRFC3339(),
+		}
+		if err := writeJSONAtomic(vaultDir, manifestPath, m); err != nil {
+			return fmt.Errorf("write yunge.json: %w", err)
+		}
+	}
+	return nil
+}
+
+// SanitizeSlug removes illegal filesystem characters and control chars,
+// truncating safely on UTF-8 rune boundaries to at most 60 bytes.
+func SanitizeSlug(raw string) string {
+	var b strings.Builder
+	prevDash := false
+	for _, r := range strings.TrimSpace(raw) {
+		if unicode.IsControl(r) {
+			continue
+		}
+		switch r {
+		case '/', '\\', ':', '*', '?', '"', '<', '>', '|':
+			if !prevDash && b.Len() > 0 {
+				b.WriteByte('-')
+				prevDash = true
+			}
+			continue
+		}
+		if unicode.IsSpace(r) {
+			if !prevDash && b.Len() > 0 {
+				b.WriteByte('-')
+				prevDash = true
+			}
+			continue
+		}
+		b.WriteRune(r)
+		prevDash = r == '-'
+	}
+	s := strings.Trim(b.String(), "-._ ")
+	if s == "" {
+		return "article"
+	}
+	return truncateUTF8Bytes(s, maxSlugBytes)
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	out := s[:maxBytes]
+	for len(out) > 0 && !utf8.ValidString(out) {
+		out = out[:len(out)-1]
+	}
+	out = strings.Trim(out, "-._ ")
+	if out == "" {
+		return "article"
+	}
+	return out
+}
+
+// ArticleRelDir computes the fixed 4-level relative directory path for hot articles:
+//   - tracked: sites/<site_key>/<YYYY|_undated>/<YYYY-MM-DD>_<short8>_<slug>
+//   - adhoc:   adhoc/<YYYY>/<MM>/<YYYY-MM-DD>_<short8>_<slug>
+//
+// Because every article directory sits at exact depth 4 under vault/, relative links
+// to the CAS pool are always ../../../../_blobs/<p1>/<p2>/<sha256>.<ext>.
+func ArticleRelDir(mode, siteKey, publishedAt, urlHash, title string) string {
+	short := urlHash
+	if len(short) > 8 {
+		short = short[:8]
+	}
+	if short == "" {
+		short = "00000000"
+	}
+	slug := SanitizeSlug(title)
+
+	t, ok := parseArticleTime(publishedAt)
+	if mode == "tracked" {
+		year := "_undated"
+		datePart := "undated"
+		if ok {
+			year = t.Format("2006")
+			datePart = t.Format("2006-01-02")
+		}
+		safeKey := SanitizeSiteKey(siteKey)
+		return filepath.ToSlash(filepath.Join("sites", safeKey, year, fmt.Sprintf("%s_%s_%s", datePart, short, slug)))
+	}
+
+	if !ok {
+		t = time.Now().UTC()
+	}
+	return filepath.ToSlash(filepath.Join("adhoc", t.Format("2006"), t.Format("01"), fmt.Sprintf("%s_%s_%s", t.Format("2006-01-02"), short, slug)))
+}
+
+// SanitizeSiteKey normalizes a host or site key for safe directory naming.
+func SanitizeSiteKey(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = strings.ReplaceAll(s, ":", "_")
+	s = strings.ReplaceAll(s, "/", "__")
+	s = strings.ReplaceAll(s, "\\", "__")
+	var b strings.Builder
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '.' || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	out := strings.Trim(b.String(), "._ ")
+	if out == "" {
+		return "unknown-site"
+	}
+	return truncateUTF8Bytes(out, 80)
+}
+
+func parseArticleTime(raw string) (time.Time, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}, false
+	}
+	layouts := []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05",
+		"2006-01-02",
+	}
+	for _, layout := range layouts {
+		if t, err := time.Parse(layout, raw); err == nil {
+			return t.UTC(), true
+		}
+	}
+	return time.Time{}, false
+}
+
+// WriteArticleAtomic stages meta.json, article.md, and clean.html inside vault/.staging/job_<id>/,
+// fsyncs every file, and atomically moves the directory into vaultDir/<relDir>.
+func WriteArticleAtomic(vaultDir string, stageID string, relDir string, am ArticleMeta, articleMD string, cleanHTML string) (string, error) {
+	if err := Init(vaultDir); err != nil {
+		return "", err
+	}
+	if !isSafeRelPath(relDir) {
+		return "", fmt.Errorf("unsafe vault relative path %q", relDir)
+	}
+
+	if am.ContentSHA256 == "" {
+		sum := sha256.Sum256([]byte(articleMD))
+		am.ContentSHA256 = hex.EncodeToString(sum[:])
+	}
+	metaBytes, err := json.MarshalIndent(am, "", "  ")
+	if err != nil {
+		return "", fmt.Errorf("marshal article meta: %w", err)
+	}
+	metaBytes = append(metaBytes, '\n')
+
+	stagingDir := filepath.Join(vaultDir, ".staging", "job_"+SanitizeSlug(stageID))
+	_ = os.RemoveAll(stagingDir)
+	if err := os.MkdirAll(stagingDir, 0o755); err != nil {
+		return "", fmt.Errorf("create article staging dir: %w", err)
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.RemoveAll(stagingDir)
+		}
+	}()
+
+	files := map[string][]byte{
+		"meta.json":  metaBytes,
+		"article.md": []byte(articleMD),
+		"clean.html": []byte(cleanHTML),
+	}
+	for name, content := range files {
+		if err := writeFileSynced(filepath.Join(stagingDir, name), content); err != nil {
+			return "", fmt.Errorf("stage %s: %w", name, err)
+		}
+	}
+	if err := syncDir(stagingDir); err != nil {
+		return "", fmt.Errorf("sync staging dir: %w", err)
+	}
+
+	dstDir := filepath.Join(vaultDir, filepath.FromSlash(relDir))
+	if err := os.MkdirAll(filepath.Dir(dstDir), 0o755); err != nil {
+		return "", fmt.Errorf("create article parent dir: %w", err)
+	}
+
+	// Atomically swap existing directory on re-capture so readers never observe half-written files.
+	if _, err := os.Stat(dstDir); err == nil {
+		backupDir := filepath.Join(vaultDir, ".staging", "old_"+SanitizeSlug(stageID))
+		_ = os.RemoveAll(backupDir)
+		if err := os.Rename(dstDir, backupDir); err != nil {
+			return "", fmt.Errorf("move old article dir aside: %w", err)
+		}
+		if err := os.Rename(stagingDir, dstDir); err != nil {
+			_ = os.Rename(backupDir, dstDir)
+			return "", fmt.Errorf("rename staged article into place: %w", err)
+		}
+		_ = os.RemoveAll(backupDir)
+	} else {
+		if err := os.Rename(stagingDir, dstDir); err != nil {
+			return "", fmt.Errorf("rename staged article into place: %w", err)
+		}
+	}
+	_ = syncDir(filepath.Dir(dstDir))
+	cleanup = false
+	return am.ContentSHA256, nil
+}
+
+// ReadArticleMeta loads <vaultDir>/<relDir>/meta.json.
+func ReadArticleMeta(vaultDir, relDir string) (ArticleMeta, error) {
+	if !isSafeRelPath(relDir) {
+		return ArticleMeta{}, fmt.Errorf("unsafe vault relative path %q", relDir)
+	}
+	path := filepath.Join(vaultDir, filepath.FromSlash(relDir), "meta.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return ArticleMeta{}, err
+	}
+	var am ArticleMeta
+	if err := json.Unmarshal(raw, &am); err != nil {
+		return ArticleMeta{}, fmt.Errorf("parse %s: %w", path, err)
+	}
+	return am, nil
+}
+
+// SyncArticleMeta atomically updates personal reading fields in <vaultDir>/<relDir>/meta.json.
+func SyncArticleMeta(vaultDir string, a meta.Article) error {
+	if a.VaultRelPath == "" {
+		return nil
+	}
+	if !isSafeRelPath(a.VaultRelPath) {
+		return fmt.Errorf("unsafe vault relative path %q", a.VaultRelPath)
+	}
+	metaPath := filepath.Join(vaultDir, filepath.FromSlash(a.VaultRelPath), "meta.json")
+	am, err := ReadArticleMeta(vaultDir, a.VaultRelPath)
+	if err != nil {
+		// Initialize minimal metadata if file is missing.
+		if !os.IsNotExist(err) {
+			return err
+		}
+		am = ArticleMeta{
+			ID:           a.ID,
+			SiteKey:      a.SiteKey,
+			SiteHost:     a.SiteHost,
+			OriginalURL:  a.OriginalURL,
+			CanonicalURL: a.CanonicalURL,
+			URLHash:      a.URLHash,
+			Title:        a.Title,
+			CreatedAt:    a.CreatedAt,
+		}
+	}
+	am.IsStarred = a.IsStarred
+	am.ReadStatus = a.ReadStatus
+	am.UserNote = a.UserNote
+	am.Tags = a.Tags
+	am.Collections = a.CollectionNames
+	am.ArchiveStatus = a.ArchiveStatus
+	am.OriginStatus = a.OriginStatus
+	am.UpdatedAt = meta.NowRFC3339()
+
+	return writeJSONAtomic(vaultDir, metaPath, am)
+}
+
+// SyncSiteMeta atomically writes vault/sites/<site_key>/site.json for tracked sites,
+// or removes stale site.json when a site is switched back to adhoc.
+func SyncSiteMeta(vaultDir string, s meta.Site, groupName, groupIcon string) error {
+	siteDir := filepath.Join(vaultDir, "sites", SanitizeSiteKey(s.SiteKey))
+	siteJSON := filepath.Join(siteDir, "site.json")
+	if s.Mode != "tracked" {
+		if err := os.Remove(siteJSON); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove stale site.json: %w", err)
+		}
+		return nil
+	}
+	if err := Init(vaultDir); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(siteDir, 0o755); err != nil {
+		return fmt.Errorf("create site dir: %w", err)
+	}
+	sm := SiteMeta{
+		ID:                s.ID,
+		SiteKey:           s.SiteKey,
+		Host:              s.Host,
+		GroupName:         groupName,
+		GroupIcon:         groupIcon,
+		Title:             s.Title,
+		Description:       s.Description,
+		BaseURL:           s.BaseURL,
+		FaviconBlobSHA256: s.FaviconBlobSHA256,
+		Mode:              s.Mode,
+		SortOrder:         s.SortOrder,
+		Config:            s.Config,
+		SyncEnabled:       s.SyncEnabled,
+		CreatedAt:         s.CreatedAt,
+		UpdatedAt:         s.UpdatedAt,
+	}
+	return writeJSONAtomic(vaultDir, siteJSON, sm)
+}
+
+// ReadArticleFile reads article.md or clean.html from a hot article directory.
+func ReadArticleFile(vaultDir, relDir, filename string) ([]byte, error) {
+	if !isSafeRelPath(relDir) {
+		return nil, fmt.Errorf("unsafe vault relative path %q", relDir)
+	}
+	if filename != "article.md" && filename != "clean.html" && filename != "meta.json" {
+		return nil, fmt.Errorf("disallowed article filename %q", filename)
+	}
+	return os.ReadFile(filepath.Join(vaultDir, filepath.FromSlash(relDir), filename))
+}
+
+func isSafeRelPath(rel string) bool {
+	if rel == "" || filepath.IsAbs(rel) || strings.HasPrefix(rel, "/") || strings.HasPrefix(rel, "\\") {
+		return false
+	}
+	clean := filepath.ToSlash(filepath.Clean(rel))
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.Contains(clean, "/../") {
+		return false
+	}
+	return true
+}
+
+func writeJSONAtomic(vaultDir, dstPath string, v any) error {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	stagingDir := filepath.Join(vaultDir, ".staging")
+	if err := os.MkdirAll(stagingDir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(stagingDir, "meta-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(b); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpPath, 0o644); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func writeFileSynced(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+func syncDir(path string) error {
+	d, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	err = d.Sync()
+	_ = d.Close()
+	return err
+}
