@@ -180,10 +180,41 @@
     updateSummary();
   }
 
+  function setupFormSubmitLoading() {
+    var forms = document.querySelectorAll('form[action="/discover"], form[action="/capture"]');
+    forms.forEach(function (form) {
+      form.addEventListener("submit", function (ev) {
+        var btn = form.querySelector('button[type="submit"]');
+        if (!btn) {
+          return;
+        }
+        if (btn.disabled) {
+          ev.preventDefault();
+          return;
+        }
+        if (!btn.dataset.origText) {
+          btn.dataset.origText = btn.textContent;
+        }
+        btn.disabled = true;
+        btn.textContent = form.getAttribute("action") === "/discover" ? "探测中…" : "处理中…";
+      });
+    });
+    window.addEventListener("pageshow", function () {
+      forms.forEach(function (form) {
+        var btn = form.querySelector('button[type="submit"]');
+        if (btn && btn.dataset.origText) {
+          btn.disabled = false;
+          btn.textContent = btn.dataset.origText;
+        }
+      });
+    });
+  }
+
   document.addEventListener("DOMContentLoaded", function () {
     setupModeSwitch();
     setupLightbox();
     setupQueueAutoRefresh();
     setupPrefixSelection();
+    setupFormSubmitLoading();
   });
 })();

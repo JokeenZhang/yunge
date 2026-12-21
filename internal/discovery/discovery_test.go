@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/yunge-org/yunge/internal/db/meta"
@@ -255,4 +257,78 @@ func formatInt(n int) string {
 		n /= 10
 	}
 	return string(b[i:])
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestDiscoverySurfacesFetchError(t *testing.T) {
+	dir := t.TempDir()
+	metaDB, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+
+	// Always return HTTP 502 on entry page requests.
+	eng := NewEngine(metaDB, nil, queue.NewScheduler(metaDB), filepath.Join(dir, "vault"), "YungeTest/1.0", nil)
+	eng.SetHTTPClient(&http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusBadGateway,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader("bad gateway")),
+			}, nil
+		}),
+	})
+
+	for _, entryOnly := range []bool{true, false} {
+		_, err := eng.DiscoverWithOptions(context.Background(), "https://err.example.com/Daily/", DiscoverOptions{EntryPageOnly: entryOnly})
+		if err == nil {
+			t.Fatalf("expected error for entryOnly=%v", entryOnly)
+		}
+		if strings.Contains(err.Error(), "no candidate articles discovered") {
+			t.Fatalf("expected real fetch error to surface, got %q", err.Error())
+		}
+		if !strings.Contains(err.Error(), "HTTP 502") {
+			t.Fatalf("expected HTTP 502 in error, got %q", err.Error())
+		}
+	}
+}
+
+func TestDiscoveryTransientEOFRetry(t *testing.T) {
+	dir := t.TempDir()
+	metaDB, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+
+	calls := 0
+	eng := NewEngine(metaDB, nil, queue.NewScheduler(metaDB), filepath.Join(dir, "vault"), "YungeTest/1.0", nil)
+	eng.SetHTTPClient(&http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls++
+			if calls == 1 {
+				return nil, io.EOF
+			}
+			htmlBody := `<html><head><title>Daily</title></head><body><main><ul><li><a href="https://retry.example.com/20261201/">Post 1</a></li><li><a href="https://retry.example.com/20261202/">Post 2</a></li></ul></main></body></html>`
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/html; charset=utf-8"}},
+				Body:       io.NopCloser(strings.NewReader(htmlBody)),
+			}, nil
+		}),
+	})
+
+	view, err := eng.DiscoverWithOptions(context.Background(), "https://retry.example.com/Daily/", DiscoverOptions{EntryPageOnly: true})
+	if err != nil {
+		t.Fatalf("expected transient EOF retry to succeed, got %v", err)
+	}
+	if calls != 2 || view.Total != 2 {
+		t.Fatalf("expected 2 HTTP calls and 2 candidates, got calls=%d total=%d", calls, view.Total)
+	}
 }

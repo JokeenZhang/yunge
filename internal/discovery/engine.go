@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -14,6 +15,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/PuerkitoBio/goquery"
@@ -219,6 +221,7 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 	}
 
 	// Special adapter: GitHub repository README / directory tree discovery of in-repo Markdown articles.
+	var primaryFetchErr error
 	if owner, repo, isGH := capture.ParseGitHubRepo(canonEntry); isGH {
 		if pageHTML, _, err := e.fetchHTML(ctx, canonEntry); err == nil {
 			if pageTitle := extractPageTitle(pageHTML); pageTitle != "" && site.Title == owner+"/"+repo {
@@ -227,16 +230,20 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 			e.discoverGitHubRepoMarkdown(pageHTML, canonEntry, owner, repo, addCandidate)
 			e.tryCacheFavicon(ctx, site.ID, pageHTML, canonEntry, baseOrigin)
 		} else {
+			primaryFetchErr = err
 			e.logger.Warn("github discovery fetch failed", "url", logging.RedactURL(canonEntry), "err", err)
 		}
 		if opts.RecursiveGitHubTree {
 			if err := e.discoverGitHubRepoTreeAPI(ctx, canonEntry, owner, repo, addCandidate); err != nil {
+				if primaryFetchErr == nil {
+					primaryFetchErr = err
+				}
 				e.logger.Warn("github recursive tree API failed", "owner", owner, "repo", repo, "err", err)
 			}
 		}
 	} else if opts.EntryPageOnly {
 		// Entry-page-only mode: skip site-wide sitemaps/RSS and collect only links inside the submitted page/column.
-		e.discoverEntryPage(ctx, site.ID, canonEntry, baseOrigin, host, site.Title, addCandidate)
+		primaryFetchErr = e.discoverEntryPage(ctx, site.ID, canonEntry, baseOrigin, host, site.Title, addCandidate)
 	} else {
 		// Tier 1: robots.txt & sitemap.xml recursion.
 		sitemaps := e.findSitemapURLs(ctx, baseOrigin, site.Config.SitemapURL)
@@ -268,6 +275,7 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 				e.discoverFeed(ctx, fURL, addCandidate)
 			}
 		} else {
+			primaryFetchErr = entryErr
 			e.logger.Warn("discovery entry fetch failed", "url", logging.RedactURL(canonEntry), "err", entryErr)
 		}
 
@@ -283,6 +291,9 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 		items = append(items, c)
 	}
 	if len(items) == 0 {
+		if primaryFetchErr != nil {
+			return meta.DiscoveryBatchView{}, fmt.Errorf("fetch %s failed: %w", logging.RedactURL(canonEntry), primaryFetchErr)
+		}
 		return meta.DiscoveryBatchView{}, fmt.Errorf("no candidate articles discovered from %s", logging.RedactURL(canonEntry))
 	}
 
@@ -754,26 +765,60 @@ func (e *Engine) fetchHTML(ctx context.Context, targetURL string) (string, strin
 	return string(raw), ct, nil
 }
 
+func isTransientNetErr(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil || errors.Is(err, security.ErrBlockedIP) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "eof") || strings.Contains(msg, "connection reset") || strings.Contains(msg, "broken pipe")
+}
+
 func (e *Engine) fetchRaw(ctx context.Context, targetURL string, maxBytes int64) ([]byte, string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return nil, "", err
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			timer := time.NewTimer(500 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, "", ctx.Err()
+			case <-timer.C:
+			}
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+		if err != nil {
+			return nil, "", err
+		}
+		req.Header.Set("User-Agent", e.userAgent)
+		req.Header.Set("Accept-Encoding", "gzip, deflate, br")
+		resp, err := e.httpClient.Do(req)
+		if err != nil {
+			lastErr = err
+			if attempt == 0 && isTransientNetErr(ctx, err) {
+				continue
+			}
+			return nil, "", err
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			_ = resp.Body.Close()
+			return nil, "", fmt.Errorf("HTTP %d", resp.StatusCode)
+		}
+		data, err := security.ReadLimitedBody(resp, maxBytes)
+		ct := resp.Header.Get("Content-Type")
+		_ = resp.Body.Close()
+		if err != nil {
+			lastErr = err
+			if attempt == 0 && isTransientNetErr(ctx, err) {
+				continue
+			}
+			return nil, "", err
+		}
+		return data, ct, nil
 	}
-	req.Header.Set("User-Agent", e.userAgent)
-	req.Header.Set("Accept-Encoding", "gzip, deflate, br")
-	resp, err := e.httpClient.Do(req)
-	if err != nil {
-		return nil, "", err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, "", fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	data, err := security.ReadLimitedBody(resp, maxBytes)
-	if err != nil {
-		return nil, "", err
-	}
-	return data, resp.Header.Get("Content-Type"), nil
+	return nil, "", lastErr
 }
 
 func findFeedURLs(pageHTML, pageURL, targetHost string) []string {
@@ -838,7 +883,7 @@ func extractPageTitle(pageHTML string) string {
 	return strings.TrimSpace(doc.Find("title").First().Text())
 }
 
-func (e *Engine) discoverEntryPage(ctx context.Context, siteID, entryURL, baseOrigin, targetHost, currentTitle string, add func(string, string, string)) {
+func (e *Engine) discoverEntryPage(ctx context.Context, siteID, entryURL, baseOrigin, targetHost, currentTitle string, add func(string, string, string)) error {
 	type queueItem struct {
 		url   string
 		depth int
@@ -862,6 +907,9 @@ func (e *Engine) discoverEntryPage(ctx context.Context, siteID, entryURL, baseOr
 		htmlStr, _, err := e.fetchHTML(ctx, canon)
 		if err != nil {
 			e.logger.Warn("entry page discovery fetch failed", "url", logging.RedactURL(canon), "err", err)
+			if cur.depth == 0 {
+				return err
+			}
 			continue
 		}
 		if cur.depth == 0 {
@@ -918,6 +966,7 @@ func (e *Engine) discoverEntryPage(ctx context.Context, siteID, entryURL, baseOr
 			add(nextCanon, "archive_crawl", "")
 		})
 	}
+	return nil
 }
 
 func isPaginationLink(p string) bool {
