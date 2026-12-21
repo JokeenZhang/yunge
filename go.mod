@@ -7,6 +7,7 @@ require (
 	github.com/PuerkitoBio/goquery v1.10.3
 	github.com/alecthomas/chroma/v2 v2.15.0
 	github.com/andybalholm/brotli v1.1.1
+	github.com/klauspost/compress v1.18.0
 	github.com/markusmobius/go-trafilatura v1.10.0
 	github.com/oklog/ulid/v2 v2.1.0
 	github.com/yuin/goldmark v1.7.8

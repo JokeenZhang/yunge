@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/yunge-org/yunge/internal/db/meta"
 	"github.com/yunge-org/yunge/internal/logging"
@@ -56,6 +57,9 @@ func (s *Store) Ingest(ctx context.Context, raw []byte, mimeHint, sourceURL stri
 	if existing, err := s.metaDB.LookupBlobByRawSHA256(ctx, rawHash); err == nil {
 		diskPath := s.BlobAbsPath(existing.SHA256, existing.Ext)
 		if _, statErr := os.Stat(diskPath); statErr == nil {
+			// Touch mtime on reuse so concurrent GC grace windows treat this blob as active.
+			now := time.Now()
+			_ = os.Chtimes(diskPath, now, now)
 			return existing, true, nil
 		}
 		s.logger.Warn("cas shortcut target missing on disk, re-ingesting",

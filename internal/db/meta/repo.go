@@ -450,6 +450,7 @@ func (d *DB) UpsertArticle(ctx context.Context, a Article) (Article, error) {
 			capture_engine = excluded.capture_engine,
 			origin_status = excluded.origin_status,
 			origin_last_checked_at = COALESCE(excluded.origin_last_checked_at, articles.origin_last_checked_at),
+			storage_tier = excluded.storage_tier,
 			vault_rel_path = excluded.vault_rel_path,
 			content_sha256 = excluded.content_sha256,
 			total_size_bytes = excluded.total_size_bytes,

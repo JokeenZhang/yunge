@@ -87,8 +87,20 @@ func CheckQualityGate(rawHTML string, ext ExtractedArticle) *QualityIssue {
 	return nil
 }
 
-// ExtractAndLocalize extracts article content (preferring siteCfg.ContentSelector over
-// go-trafilatura), localizes images into mediaStore, and builds article.md + clean.html.
+// DefaultContentSelector returns built-in CSS content selectors for known code/doc hosts
+// whose high-link-density pages (such as GitHub READMEs) get over-pruned by heuristics.
+func DefaultContentSelector(host string) string {
+	switch strings.ToLower(strings.TrimSpace(host)) {
+	case "github.com", "gist.github.com":
+		return "article.markdown-body"
+	default:
+		return ""
+	}
+}
+
+// ExtractAndLocalize extracts article content (preferring siteCfg.ContentSelector or built-in
+// host defaults over go-trafilatura), localizes images into mediaStore (reusing preloadedAssets
+// when supplied by L2 Playwright or L3 extension), and builds article.md + clean.html.
 func ExtractAndLocalize(
 	ctx context.Context,
 	pre PreprocessResult,
@@ -98,9 +110,14 @@ func ExtractAndLocalize(
 	mediaStore *media.Store,
 	userAgent string,
 	logger *slog.Logger,
+	preloadedAssets ...map[string]PreloadedAsset,
 ) (ExtractedArticle, error) {
 	if logger == nil {
 		logger = slog.Default()
+	}
+	var preloaded map[string]PreloadedAsset
+	if len(preloadedAssets) > 0 {
+		preloaded = preloadedAssets[0]
 	}
 	parsedURL, _ := url.Parse(finalURL)
 	doc, err := goquery.NewDocumentFromReader(strings.NewReader(pre.HTML))
@@ -111,7 +128,11 @@ func ExtractAndLocalize(
 	var result ExtractedArticle
 	contentHTML := ""
 
-	if selector := strings.TrimSpace(siteCfg.ContentSelector); selector != "" {
+	selector := strings.TrimSpace(siteCfg.ContentSelector)
+	if selector == "" && parsedURL != nil {
+		selector = DefaultContentSelector(parsedURL.Hostname())
+	}
+	if selector != "" {
 		node := doc.Find(selector).First()
 		if node.Length() > 0 {
 			for _, rem := range siteCfg.RemoveSelectors {
@@ -200,20 +221,34 @@ func ExtractAndLocalize(
 		if src == "" || strings.HasPrefix(src, "data:") || strings.HasPrefix(src, "../../../../_blobs/") {
 			return true
 		}
-		if mediaStore == nil || client == nil {
+		if mediaStore == nil {
 			return true
 		}
-		result.TotalImages++
-		if totalBytes >= security.MaxArticleTotalBytes {
-			result.FailedImages++
-			logger.Warn("article media budget exhausted, skipping image", "url", logging.RedactURL(finalURL), "img", logging.RedactURL(src))
-			return true
+		var rawImg []byte
+		var mimeType string
+		var fetchErr error
+		if asset, ok := preloaded[src]; ok && len(asset.Data) > 0 {
+			rawImg = asset.Data
+			mimeType = asset.MimeType
+		} else {
+			if client == nil {
+				return true
+			}
+			result.TotalImages++
+			if totalBytes >= security.MaxArticleTotalBytes {
+				result.FailedImages++
+				logger.Warn("article media budget exhausted, skipping image", "url", logging.RedactURL(finalURL), "img", logging.RedactURL(src))
+				return true
+			}
+			rawImg, mimeType, fetchErr = fetchImageWithRefererFallback(ctx, client, src, finalURL, userAgent)
+			if fetchErr != nil {
+				result.FailedImages++
+				logger.Warn("image fetch failed", "url", logging.RedactURL(finalURL), "img", logging.RedactURL(src), "err", fetchErr)
+				return true
+			}
 		}
-		rawImg, mimeType, fetchErr := fetchImageWithRefererFallback(ctx, client, src, finalURL, userAgent)
-		if fetchErr != nil {
-			result.FailedImages++
-			logger.Warn("image fetch failed", "url", logging.RedactURL(finalURL), "img", logging.RedactURL(src), "err", fetchErr)
-			return true
+		if _, fromPreload := preloaded[src]; fromPreload {
+			result.TotalImages++
 		}
 		if totalBytes+int64(len(rawImg)) > security.MaxArticleTotalBytes {
 			result.FailedImages++

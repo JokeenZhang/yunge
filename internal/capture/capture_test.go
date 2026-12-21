@@ -3,6 +3,8 @@ package capture
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"image"
 	"image/color"
 	"image/png"
@@ -220,6 +222,104 @@ func TestNoscriptUnwrapAndEscapedFormulaInCleanHTML(t *testing.T) {
 	}
 	if !strings.Contains(ext.CleanHTML, "&lt;script&gt;alert(1)&lt;/script&gt;") {
 		t.Fatalf("expected HTML-escaped formula in clean.html:\n%s", ext.CleanHTML)
+	}
+}
+
+func TestGitHubDefaultSelectorAndRendererAndClip(t *testing.T) {
+	ghHTML := `<html><head><title>Repo</title></head><body><nav>Nav</nav><article class="markdown-body"><h1>Guide</h1><ul><li>Section A<ul><li><a href="/owner/repo/blob/master/a.md">Doc A</a></li></ul></li><li>字节码插桩<ul><li><a href="/owner/repo/blob/master/asm.md">ASM Guide</a></li></ul></li><li>Jetpack 源码解析<ul><li><a href="/owner/repo/blob/master/jp.md">JP Guide</a></li></ul></li></ul></article></body></html>`
+	pre, err := PreprocessHTML(ghHTML, "https://github.com/owner/repo/tree/master")
+	if err != nil {
+		t.Fatalf("preprocess gh: %v", err)
+	}
+	ext, err := ExtractAndLocalize(context.Background(), pre, "https://github.com/owner/repo/tree/master", meta.SiteConfig{}, nil, nil, "YungeTest/1.0", nil)
+	if err != nil {
+		t.Fatalf("extract gh: %v", err)
+	}
+	for _, want := range []string{"ASM Guide", "JP Guide", "字节码插桩", "Jetpack 源码解析"} {
+		if !strings.Contains(ext.ArticleMD, want) {
+			t.Errorf("github default selector lost %q:\n%s", want, ext.ArticleMD)
+		}
+	}
+
+	if got := SiteKeyForURL("https://github.com/leavesczy/AndroidGuide/tree/master"); got != "github.com__leavesczy__androidguide" {
+		t.Fatalf("unexpected github site key: %q", got)
+	}
+
+	// Mock L2 Playwright renderer RPC returning intercepted image bytes.
+	imgBytes := tinyPNG(t, 12, 180, 90)
+	mockRenderer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req RenderRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		resp := RenderResponse{
+			HTML:       `<html><body><article><p>` + strings.Repeat("Dynamic SPA content rendered cleanly by Playwright. ", 8) + `</p><img src="https://img.example.test/hotlink.png" alt="Hotlink"></article></body></html>`,
+			FinalURL:   req.URL,
+			HTTPStatus: 200,
+			InterceptedAssets: []InterceptedAsset{
+				{
+					URL:        "https://img.example.test/hotlink.png",
+					MimeType:   "image/png",
+					DataBase64: base64.StdEncoding.EncodeToString(imgBytes),
+				},
+			},
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer mockRenderer.Close()
+
+	dir := t.TempDir()
+	vaultDir := filepath.Join(dir, "vault")
+	metaDB, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+	store := media.NewStore(vaultDir, metaDB, media.NewTranscoder("missing", "missing", nil), nil)
+	p := NewPipeline(vaultDir, metaDB, store, mockRenderer.URL, "YungeTest/1.0", nil)
+	res, err := p.CaptureURLBrowser(context.Background(), "https://spa.example.test/post", "manual", "br1")
+	if err != nil {
+		t.Fatalf("capture browser: %v", err)
+	}
+	if res.Article.CaptureEngine != "browser" || res.Article.ArchiveStatus != "archived" {
+		t.Fatalf("unexpected browser capture result: engine=%s status=%s", res.Article.CaptureEngine, res.Article.ArchiveStatus)
+	}
+	mdBytes, _ := vault.ReadArticleFile(vaultDir, res.Article.VaultRelPath, "article.md")
+	if !strings.Contains(string(mdBytes), "../../../../_blobs/") {
+		t.Fatalf("intercepted image was not localized: %s", string(mdBytes))
+	}
+
+	// L3 clip ingest reuses preloaded assets directly.
+	clipRes, err := p.IngestClip(context.Background(), ClipIngestRequest{
+		URL:   "https://walled.example.test/article",
+		Title: "Clipped Article",
+		HTML:  `<html><body><article><p>` + strings.Repeat("Authenticated page clipped directly from browser tab. ", 8) + `</p><img src="https://walled.example.test/pic.png"></article></body></html>`,
+		Assets: map[string]PreloadedAsset{
+			"https://walled.example.test/pic.png": {Data: imgBytes, MimeType: "image/png"},
+		},
+		StageID: "clip1",
+	})
+	if err != nil {
+		t.Fatalf("ingest clip: %v", err)
+	}
+	if clipRes.Article.CaptureEngine != "extension" || clipRes.Article.IngestSource != "extension" {
+		t.Fatalf("unexpected clip metadata: %+v", clipRes.Article)
+	}
+
+	// Origin liveness check classifies 200 vs 404.
+	originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/gone" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer originSrv.Close()
+	p.SetHTTPClient(originSrv.Client())
+	if st, _, err := p.CheckOrigin(context.Background(), originSrv.URL+"/ok"); err != nil || st != "alive" {
+		t.Fatalf("expected alive, got %q err=%v", st, err)
+	}
+	if st, _, err := p.CheckOrigin(context.Background(), originSrv.URL+"/gone"); err != nil || st != "dead_404" {
+		t.Fatalf("expected dead_404, got %q err=%v", st, err)
 	}
 }
 
