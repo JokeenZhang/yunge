@@ -281,6 +281,9 @@ func ExtractAndLocalize(
 	})
 	result.TotalImgBytes = totalBytes
 
+	// Strip a leading <h1> matching result.Title so archived articles do not duplicate the reader header.
+	removeDuplicateLeadingTitle(frag.Find("body").First(), result.Title)
+
 	localizedHTML, err := frag.Find("body").First().Html()
 	if err != nil {
 		return ExtractedArticle{}, fmt.Errorf("serialize localized html: %w", err)
@@ -445,6 +448,33 @@ func normalizeDate(raw string) string {
 		}
 	}
 	return ""
+}
+
+func removeDuplicateLeadingTitle(body *goquery.Selection, title string) {
+	normTitle := strings.Join(strings.Fields(title), " ")
+	if body == nil || normTitle == "" {
+		return
+	}
+	cur := body
+	for depth := 0; depth < 3; depth++ {
+		elems := cur.Children()
+		if elems.Length() == 0 {
+			return
+		}
+		first := elems.First()
+		tag := goquery.NodeName(first)
+		if first.Is("h1") {
+			if strings.Join(strings.Fields(first.Text()), " ") == normTitle {
+				first.Remove()
+			}
+			return
+		}
+		if elems.Length() == 1 && (tag == "article" || tag == "section" || tag == "div") {
+			cur = first
+			continue
+		}
+		return
+	}
 }
 
 func makeExcerpt(text string, maxRunes int) string {

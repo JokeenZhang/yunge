@@ -180,7 +180,7 @@
   <div class="pager-links">
     {{if .HasPrev}}
     <a class="btn btn-sm" href="{{.FirstPageURL}}">首页</a>
-    <a class="btn btn-sm" href="{{.PrevPageURL}}">← 上一页</a>
+    <a class="btn btn-sm btn-icon" href="{{.PrevPageURL}}" title="上一页" aria-label="上一页">←</a>
     {{end}}
     {{range .PageItems}}
       {{if .Ellipsis}}
@@ -190,7 +190,7 @@
       {{end}}
     {{end}}
     {{if .HasMore}}
-    <a class="btn btn-sm" href="{{.NextPageURL}}">下一页 →</a>
+    <a class="btn btn-sm btn-icon" href="{{.NextPageURL}}" title="下一页" aria-label="下一页">→</a>
     <a class="btn btn-sm" href="{{.LastPageURL}}">末页</a>
     {{end}}
   </div>

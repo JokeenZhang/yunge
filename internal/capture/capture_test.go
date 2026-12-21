@@ -523,3 +523,26 @@ func TestUniversalHeadingAnchorAndHiddenNoiseCleanup(t *testing.T) {
 		}
 	}
 }
+
+func TestRemoveDuplicateLeadingTitleOnCapture(t *testing.T) {
+	dupHTML := `<html><head><title>影视作品的除名与连坐</title></head><body><article>
+		<h1>影视作品的除名与连坐</h1>
+		<p>` + strings.Repeat("这是一段足够长的正文内容用于通过提取质量检查阈值。", 12) + `</p>
+		<h2>真实章节</h2>
+		<p>章节内容。</p>
+	</article></body></html>`
+	pre, err := PreprocessHTML(dupHTML, "https://blog.example.com/20261217/")
+	if err != nil {
+		t.Fatalf("preprocess: %v", err)
+	}
+	ext, err := ExtractAndLocalize(context.Background(), pre, "https://blog.example.com/20261217/", meta.SiteConfig{ContentSelector: "article"}, nil, nil, "YungeTest/1.0", nil)
+	if err != nil {
+		t.Fatalf("extract: %v", err)
+	}
+	if strings.Contains(ext.ArticleMD, "# 影视作品的除名与连坐") {
+		t.Fatalf("expected duplicate leading H1 stripped from article.md:\n%s", ext.ArticleMD)
+	}
+	if !strings.Contains(ext.ArticleMD, "## 真实章节") {
+		t.Fatalf("expected section heading preserved:\n%s", ext.ArticleMD)
+	}
+}

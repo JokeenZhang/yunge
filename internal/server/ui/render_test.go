@@ -155,6 +155,29 @@ func TestRenderMarkdownEmptyLinksImageUnwrapAndZWSP(t *testing.T) {
 	}
 }
 
+func TestRenderMarkdownDuplicateLeadingTitle(t *testing.T) {
+	dupMD := "# 影视作品的除名与连坐\n\n正文第一段。"
+	out, toc, err := RenderMarkdown(dupMD, "art5", "影视作品的除名与连坐")
+	if err != nil {
+		t.Fatalf("render markdown: %v", err)
+	}
+	if strings.Contains(string(out), "<h1") {
+		t.Fatalf("expected duplicate leading h1 stripped:\n%s", string(out))
+	}
+	if len(toc) != 0 {
+		t.Fatalf("expected empty TOC after stripping duplicate title, got %+v", toc)
+	}
+
+	diffMD := "# 第一章\n\n正文第一段。"
+	out2, toc2, err := RenderMarkdown(diffMD, "art6", "影视作品的除名与连坐")
+	if err != nil {
+		t.Fatalf("render markdown: %v", err)
+	}
+	if !strings.Contains(string(out2), "<h1") || len(toc2) != 1 || toc2[0].Text != "第一章" {
+		t.Fatalf("expected non-matching leading h1 preserved, out=%s toc=%+v", string(out2), toc2)
+	}
+}
+
 func TestRenderMarkdownRichBlocksAndXSSSafety(t *testing.T) {
 	md := strings.Join([]string{
 		"> [!WARNING]",

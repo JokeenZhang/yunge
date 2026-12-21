@@ -6,7 +6,7 @@
 
 <div class="topbar">
   <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
-    <a class="btn btn-sm" href="{{.BackURL}}">← 返回</a>
+    <a class="btn btn-sm btn-icon" href="{{.BackURL}}" title="返回" aria-label="返回">←</a>
     <div class="seg-group">
       <button type="button" id="mode-md-btn" class="btn btn-sm active">纯净图文</button>
       <button type="button" id="mode-clean-btn" class="btn btn-sm">语义原貌</button>
@@ -15,20 +15,24 @@
   <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
     <button
       type="button"
-      class="btn btn-sm {{if .Article.IsStarred}}active{{end}}"
+      class="btn btn-sm btn-icon {{if .Article.IsStarred}}active{{end}}"
       data-ajax-star="{{.Article.ID}}"
       data-starred="{{if .Article.IsStarred}}1{{else}}0{{end}}"
-      data-label-on="★ 已星标"
-      data-label-off="☆ 星标"
-    >{{if .Article.IsStarred}}★ 已星标{{else}}☆ 星标{{end}}</button>
+      data-label-on="★"
+      data-label-off="☆"
+      title="星标 / 取消星标"
+      aria-label="星标 / 取消星标"
+    >{{if .Article.IsStarred}}★{{else}}☆{{end}}</button>
     <button
       type="button"
-      class="btn btn-sm {{if eq .Article.ReadStatus "read"}}active{{end}}"
+      class="btn btn-sm btn-icon {{if eq .Article.ReadStatus "read"}}active{{end}}"
       data-ajax-read="{{.Article.ID}}"
       data-read-status="{{if eq .Article.ReadStatus "read"}}unread{{else}}read{{end}}"
-    >{{if eq .Article.ReadStatus "read"}}✓ 已读{{else}}标为已读{{end}}</button>
+      title="{{if eq .Article.ReadStatus "read"}}已读（点击标为未读）{{else}}未读（点击标为已读）{{end}}"
+      aria-label="切换已读状态"
+    >{{if eq .Article.ReadStatus "read"}}✓{{else}}○{{end}}</button>
     <details class="dropdown">
-      <summary class="btn btn-sm">更多 ⋯</summary>
+      <summary class="btn btn-sm btn-icon" title="更多操作" aria-label="更多操作">⋯</summary>
       <div class="dropdown-menu">
         <a class="dropdown-item" href="{{.Article.OriginalURL}}" target="_blank" rel="noopener noreferrer">打开原站 ↗</a>
         <a class="dropdown-item" href="/api/v1/articles/{{.Article.ID}}/export?format=zip">导出离线 ZIP</a>
@@ -91,12 +95,12 @@
     <nav class="reader-nav">
       <div>
         {{if .PrevArticle}}
-        <a class="btn btn-sm" data-nav-prev href="/articles/{{.PrevArticle.ID}}?back={{.BackQuery}}">← 上一篇：{{.PrevArticle.Title}}</a>
+        <a class="btn btn-sm" data-nav-prev href="/articles/{{.PrevArticle.ID}}?back={{.BackQuery}}" title="上一篇：{{.PrevArticle.Title}}">← {{.PrevArticle.Title}}</a>
         {{end}}
       </div>
       <div style="display:flex; gap:8px; flex-wrap:wrap; justify-content:flex-end;">
         {{if .NextArticle}}
-        <a class="btn btn-sm btn-primary" data-nav-next href="/articles/{{.NextArticle.ID}}?back={{.BackQuery}}">下一篇：{{.NextArticle.Title}} →</a>
+        <a class="btn btn-sm btn-primary" data-nav-next href="/articles/{{.NextArticle.ID}}?back={{.BackQuery}}" title="下一篇：{{.NextArticle.Title}}">{{.NextArticle.Title}} →</a>
         {{end}}
       </div>
     </nav>
@@ -161,5 +165,5 @@
   </aside>
 </div>
 
-<button type="button" id="back-to-top" class="btn btn-sm back-to-top" title="回到顶部">↑ 顶部</button>
+<button type="button" id="back-to-top" class="btn btn-sm btn-icon back-to-top" title="回到顶部" aria-label="回到顶部">↑</button>
 {{end}}

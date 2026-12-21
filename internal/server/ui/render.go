@@ -305,7 +305,8 @@ var markdownEngine = goldmark.New(
 )
 
 // RenderMarkdown converts article.md (stripping YAML frontmatter) into safe HTML and extracts TOC entries.
-func RenderMarkdown(rawMD string, articleID string) (template.HTML, []TOCEntry, error) {
+// When articleTitle is provided, a matching leading h1/h2 is stripped from both body and TOC.
+func RenderMarkdown(rawMD string, articleID string, articleTitle ...string) (template.HTML, []TOCEntry, error) {
 	body := vault.StripFrontmatter(rawMD)
 	// Rewrite 4-level vault blob links to absolute /vault/_blobs/ URLs for the reader page.
 	body = strings.ReplaceAll(body, "../../../../_blobs/", "/vault/_blobs/")
@@ -317,7 +318,11 @@ func RenderMarkdown(rawMD string, articleID string) (template.HTML, []TOCEntry, 
 		return "", nil, err
 	}
 
-	processed, toc, err := postProcessRenderedHTML(buf.String())
+	title := ""
+	if len(articleTitle) > 0 {
+		title = articleTitle[0]
+	}
+	processed, toc, err := postProcessRenderedHTML(buf.String(), title)
 	if err != nil {
 		return "", nil, err
 	}
@@ -422,7 +427,7 @@ func restoreMathBlocks(rendered string, blocks []mathPlaceholder) string {
 	return out
 }
 
-func postProcessRenderedHTML(rawHTML string) (string, []TOCEntry, error) {
+func postProcessRenderedHTML(rawHTML string, articleTitle string) (string, []TOCEntry, error) {
 	bodyCtx := &html.Node{
 		Type:     html.ElementNode,
 		DataAtom: atom.Body,
@@ -435,6 +440,19 @@ func postProcessRenderedHTML(rawHTML string) (string, []TOCEntry, error) {
 	root := &html.Node{Type: html.ElementNode, DataAtom: atom.Body, Data: "body"}
 	for _, n := range nodes {
 		root.AppendChild(n)
+	}
+
+	// Remove a leading h1/h2 matching the article title so it is not duplicated in body or TOC.
+	if normTitle := normalizeHeadingTitle(articleTitle); normTitle != "" {
+		if first := firstElementChild(root); first != nil {
+			ftag := strings.ToLower(first.Data)
+			if ftag == "h1" || ftag == "h2" {
+				stripHeadingPermalinks(first)
+				if normalizeHeadingTitle(collectPlainText(first)) == normTitle {
+					root.RemoveChild(first)
+				}
+			}
+		}
 	}
 
 	usedIDs := make(map[string]bool)
@@ -779,6 +797,10 @@ func isImageLinkURL(raw string) bool {
 		return true
 	}
 	return imageFilenameRE.MatchString(strings.ToLower(u.Path))
+}
+
+func normalizeHeadingTitle(s string) string {
+	return strings.Join(strings.Fields(s), " ")
 }
 
 func collectPlainText(n *html.Node) string {

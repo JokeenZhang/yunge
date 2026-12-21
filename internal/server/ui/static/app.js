@@ -358,7 +358,8 @@
         var isRead = status === "read";
         b.classList.toggle("active", isRead);
         b.setAttribute("data-read-status", isRead ? "unread" : "read");
-        b.textContent = isRead ? "✓ 已读" : "标为已读";
+        b.setAttribute("title", isRead ? "已读（点击标为未读）" : "未读（点击标为已读）");
+        b.textContent = isRead ? "✓" : "○";
       });
       document.querySelectorAll('[data-ajax-read-set="' + idKey + '"]').forEach(function (b) {
         b.classList.toggle("active", b.getAttribute("data-status") === status);

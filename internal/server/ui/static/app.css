@@ -215,6 +215,13 @@ textarea:focus {
   font-size: 12px;
 }
 
+.btn-icon {
+  min-width: 30px;
+  padding: 4px 7px;
+  font-size: 14px;
+  line-height: 1.1;
+}
+
 .btn.active {
   background: var(--accent-soft);
   border-color: var(--accent);

@@ -10,9 +10,9 @@
 </head>
 <body>
   <header class="mobile-header">
-    <button type="button" id="drawer-open-btn" class="btn btn-sm" aria-label="打开菜单">☰</button>
+    <button type="button" id="drawer-open-btn" class="btn btn-sm btn-icon" aria-label="打开菜单" title="打开菜单">☰</button>
     <a href="/" class="brand-title" style="font-size:16px;">芸阁</a>
-    <button type="button" class="btn btn-sm" data-theme-toggle title="切换明暗主题">◐</button>
+    <button type="button" class="btn btn-sm btn-icon" data-theme-toggle title="切换明暗主题" aria-label="切换明暗主题">◐</button>
   </header>
   <div id="sidebar-backdrop" class="sidebar-backdrop"></div>
   <div class="app-shell">
@@ -23,7 +23,7 @@
           <div class="brand-sub">Yunge Archive</div>
         </a>
         <div style="display:flex; gap:6px; align-items:center;">
-          <button type="button" class="btn btn-sm" data-theme-toggle title="切换明暗主题">◐</button>
+          <button type="button" class="btn btn-sm btn-icon" data-theme-toggle title="切换明暗主题" aria-label="切换明暗主题">◐</button>
           {{if .Sidebar.AuthEnabled}}
           <form method="post" action="/logout">
             <button type="submit" class="btn btn-sm">退出</button>

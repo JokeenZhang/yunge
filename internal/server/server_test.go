@@ -474,7 +474,7 @@ func TestJobsPaginationAndStatusFilterHTTP(t *testing.T) {
 	if !strings.Contains(p1Body, `data-host-card="page.example.com"`) || !strings.Contains(p1Body, "第 1 / 2 页") || !strings.Contains(p1Body, `name="page"`) {
 		t.Fatalf("GET /jobs missing host card or numbered page jump")
 	}
-	if !strings.Contains(p1Body, "下一页 →") || !strings.Contains(p1Body, "/jobs?page=2") {
+	if !strings.Contains(p1Body, `title="下一页"`) || !strings.Contains(p1Body, "/jobs?page=2") {
 		t.Fatalf("GET /jobs missing page 2 link")
 	}
 	// Dead-letter jobs must appear before done jobs on page 1.
@@ -487,7 +487,7 @@ func TestJobsPaginationAndStatusFilterHTTP(t *testing.T) {
 	p2Rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(p2Rec, p2Req)
 	p2Body := p2Rec.Body.String()
-	if p2Rec.Code != http.StatusOK || !strings.Contains(p2Body, "第 2 / 2 页") || !strings.Contains(p2Body, "← 上一页") {
+	if p2Rec.Code != http.StatusOK || !strings.Contains(p2Body, "第 2 / 2 页") || !strings.Contains(p2Body, `title="上一页"`) {
 		t.Fatalf("GET /jobs?page=2 unexpected body")
 	}
 
@@ -577,8 +577,18 @@ func TestJobsPaginationAndStatusFilterHTTP(t *testing.T) {
 	siteRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(siteRec, siteReq)
 	siteBody := siteRec.Body.String()
-	if siteRec.Code != http.StatusOK || !strings.Contains(siteBody, "2024 (55)") || !strings.Contains(siteBody, "2025 (1)") || !strings.Contains(siteBody, "下一页 →") {
+	if siteRec.Code != http.StatusOK || !strings.Contains(siteBody, "2024 (55)") || !strings.Contains(siteBody, "2025 (1)") || !strings.Contains(siteBody, `title="下一页"`) {
 		t.Fatalf("GET /sites/{id} missing year tabs or pagination")
+	}
+	wantBack := "?back=%2fsites%2f" + site.ID
+	if !strings.Contains(siteBody, wantBack) || strings.Contains(strings.ToLower(siteBody), "%252fsites%252f") {
+		t.Fatalf("expected single-encoded back query %q without double-encoding on /sites/{id}", wantBack)
+	}
+	artBackReq := httptest.NewRequest(http.MethodGet, "/articles/"+keptArt.ID+wantBack, nil)
+	artBackRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(artBackRec, artBackReq)
+	if artBackRec.Code != http.StatusOK || !strings.Contains(artBackRec.Body.String(), `href="/sites/`+site.ID+`"`) {
+		t.Fatalf("expected article back button to preserve /sites/%s", site.ID)
 	}
 }
 

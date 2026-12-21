@@ -460,7 +460,7 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 		"PrevPageURL":      buildListURL(pageNum - 1),
 		"NextURL":          nextURL,
 		"LastPageURL":      buildListURL(totalPages),
-		"BackQuery":        urlQueryEscape(currentURL),
+		"BackQuery":        currentURL,
 		"SortBy":           sortBy,
 		"SortArchivedURL":  buildSortURL("archived"),
 		"SortPublishedURL": buildSortURL("published"),
@@ -641,7 +641,7 @@ func (h *Handler) SiteHomePage(w http.ResponseWriter, r *http.Request) {
 		"PrevPageURL":    buildSiteURL(page.Page - 1),
 		"NextURL":        buildSiteURL(page.Page + 1),
 		"LastPageURL":    buildSiteURL(page.TotalPages),
-		"BackQuery":      urlQueryEscape(currentURL),
+		"BackQuery":      currentURL,
 		"SearchQ":        q,
 		"ClearSearchURL": clearSearchURL,
 		"Filter":         filter,
@@ -966,7 +966,7 @@ func (h *Handler) ArticlePage(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		h.logger.Warn("ui read article.md failed", "article_id", id, "err", err)
 	}
-	renderedHTML, toc, err := RenderMarkdown(string(rawMD), art.ID)
+	renderedHTML, toc, err := RenderMarkdown(string(rawMD), art.ID, art.Title)
 	if err != nil {
 		h.logger.Error("ui render markdown failed", "article_id", id, "err", err)
 		http.Error(w, "render error", http.StatusInternalServerError)
@@ -1018,7 +1018,7 @@ func (h *Handler) ArticlePage(w http.ResponseWriter, r *http.Request) {
 		"Collections":     allCols,
 		"RendererEnabled": h.pipeline != nil && h.pipeline.RendererEnabled(),
 		"BackURL":         backURL,
-		"BackQuery":       urlQueryEscape(backURL),
+		"BackQuery":       backURL,
 		"PrevArticle":     prevArt,
 		"NextArticle":     nextArt,
 		"Flash":           strings.TrimSpace(r.URL.Query().Get("msg")),
