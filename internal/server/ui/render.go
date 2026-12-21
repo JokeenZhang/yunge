@@ -2,16 +2,25 @@ package ui
 
 import (
 	"bytes"
+	"encoding/json"
+	"fmt"
+	stdhtml "html"
 	"html/template"
 	"regexp"
 	"strings"
 
+	"github.com/alecthomas/chroma/v2"
 	chromahtml "github.com/alecthomas/chroma/v2/formatters/html"
+	"github.com/alecthomas/chroma/v2/lexers"
+	"github.com/alecthomas/chroma/v2/styles"
 	"github.com/yuin/goldmark"
-	highlighting "github.com/yuin/goldmark-highlighting/v2"
+	"github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/extension"
 	"github.com/yuin/goldmark/parser"
-	"github.com/yuin/goldmark/renderer/html"
+	"github.com/yuin/goldmark/renderer"
+	"github.com/yuin/goldmark/util"
+	"golang.org/x/net/html"
+	"golang.org/x/net/html/atom"
 
 	"github.com/yunge-org/yunge/internal/vault"
 )
@@ -19,30 +28,270 @@ import (
 // TOCEntry represents a heading extracted from rendered article HTML.
 type TOCEntry struct {
 	Level int
+	Depth int
 	ID    string
 	Text  string
 }
 
-var headingRE = regexp.MustCompile(`(?is)<h([23])\s+id="([^"]+)"[^>]*>(.*?)</h[23]>`)
-var tagStripRE = regexp.MustCompile(`<[^>]+>`)
+type mathPlaceholder struct {
+	token string
+	latex string
+}
 
+var (
+	emptyAnchorLineRE = regexp.MustCompile(`^[ \t]*\[\]\(#[^)\s]+\)[ \t]*$`)
+	fenceLineRE       = regexp.MustCompile(`^[ \t]*(` + "`{3,}" + `|~{3,})(.*)$`)
+	calloutMarkerRE   = regexp.MustCompile(`(?i)^\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*`)
+	yamlKVLineRE      = regexp.MustCompile(`^[a-zA-Z0-9_-]+:\s+`)
+	imageFilenameRE   = regexp.MustCompile(`(?i)\.(?:png|jpe?g|gif|webp|svg|bmp|avif)$`)
+	codeLangAliases   = map[string]string{
+		"js":     "javascript",
+		"ts":     "typescript",
+		"shell":  "bash",
+		"sh":     "bash",
+		"zsh":    "bash",
+		"c++":    "cpp",
+		"py":     "python",
+		"golang": "go",
+		"yml":    "yaml",
+		"md":     "markdown",
+		"kt":     "kotlin",
+	}
+	calloutTitles = map[string]string{
+		"note":      "ℹ 说明",
+		"tip":       "💡 提示",
+		"important": "★ 重要",
+		"warning":   "⚠ 注意",
+		"caution":   "⛔ 警告",
+	}
+	genericAltNames = map[string]bool{
+		"image":   true,
+		"img":     true,
+		"picture": true,
+		"photo":   true,
+		"figure":  true,
+		"pic":     true,
+	}
+)
+
+var chromaFormatter = chromahtml.New(
+	chromahtml.WithClasses(true),
+	chromahtml.PreventSurroundingPre(true),
+)
+
+type codeBlockRenderer struct{}
+
+func newCodeBlockRenderer() renderer.NodeRenderer {
+	return &codeBlockRenderer{}
+}
+
+func (r *codeBlockRenderer) RegisterFuncs(reg renderer.NodeRendererFuncRegisterer) {
+	reg.Register(ast.KindFencedCodeBlock, r.renderFencedCodeBlock)
+	reg.Register(ast.KindCodeBlock, r.renderIndentedCodeBlock)
+}
+
+func (r *codeBlockRenderer) renderFencedCodeBlock(w util.BufWriter, source []byte, node ast.Node, entering bool) (ast.WalkStatus, error) {
+	if !entering {
+		return ast.WalkContinue, nil
+	}
+	n := node.(*ast.FencedCodeBlock)
+	code := extractNodeLines(n, source)
+	lang := ""
+	if info := strings.TrimSpace(string(n.Language(source))); info != "" {
+		fields := strings.Fields(info)
+		if len(fields) > 0 {
+			lang = normalizeCodeLang(fields[0])
+		}
+	}
+	if lang == "" {
+		lang = detectCodeLanguage(code)
+	}
+	writeHighlightedCodeBlock(w, lang, code)
+	return ast.WalkContinue, nil
+}
+
+func (r *codeBlockRenderer) renderIndentedCodeBlock(w util.BufWriter, source []byte, node ast.Node, entering bool) (ast.WalkStatus, error) {
+	if !entering {
+		return ast.WalkContinue, nil
+	}
+	code := extractNodeLines(node, source)
+	writeHighlightedCodeBlock(w, "", code)
+	return ast.WalkContinue, nil
+}
+
+func extractNodeLines(n ast.Node, source []byte) string {
+	var b strings.Builder
+	lines := n.Lines()
+	for i := 0; i < lines.Len(); i++ {
+		seg := lines.At(i)
+		b.Write(seg.Value(source))
+	}
+	return b.String()
+}
+
+func writeHighlightedCodeBlock(w util.BufWriter, lang, code string) {
+	label := displayCodeLang(lang)
+	highlighted := highlightCode(lang, code)
+
+	_, _ = w.WriteString(`<div class="code-block"><div class="code-block-header"><span class="code-lang">`)
+	_, _ = w.WriteString(stdhtml.EscapeString(label))
+	_, _ = w.WriteString(`</span><button type="button" class="code-copy-btn" data-copy-code>复制</button></div><pre class="chroma"><code`)
+	if lang != "" {
+		_, _ = w.WriteString(` class="language-`)
+		_, _ = w.WriteString(stdhtml.EscapeString(lang))
+		_, _ = w.WriteString(`"`)
+	}
+	_, _ = w.WriteString(`>`)
+	_, _ = w.WriteString(highlighted)
+	_, _ = w.WriteString("</code></pre></div>\n")
+}
+
+func highlightCode(lang, code string) string {
+	if lang != "" {
+		lexer := lexers.Get(lang)
+		if lexer != nil {
+			lexer = chroma.Coalesce(lexer)
+			if iter, err := lexer.Tokenise(nil, code); err == nil {
+				var buf bytes.Buffer
+				if err := chromaFormatter.Format(&buf, styles.Fallback, iter); err == nil {
+					return buf.String()
+				}
+			}
+		}
+	}
+	return stdhtml.EscapeString(code)
+}
+
+func normalizeCodeLang(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" || s == "text" || s == "plaintext" || s == "plain" || s == "txt" {
+		return ""
+	}
+	if mapped, ok := codeLangAliases[s]; ok {
+		return mapped
+	}
+	return s
+}
+
+func displayCodeLang(lang string) string {
+	switch lang {
+	case "":
+		return "TEXT"
+	case "cpp":
+		return "C++"
+	default:
+		return strings.ToUpper(lang)
+	}
+}
+
+func detectCodeLanguage(code string) string {
+	trimmed := strings.TrimSpace(code)
+	if trimmed == "" {
+		return ""
+	}
+	if (strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[")) && json.Valid([]byte(trimmed)) {
+		return "json"
+	}
+
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "<?xml") {
+		return "xml"
+	}
+	if strings.HasPrefix(lower, "<!doctype html") || strings.HasPrefix(lower, "<html") {
+		return "html"
+	}
+	if strings.HasPrefix(trimmed, "diff --git ") || (strings.Contains(trimmed, "\n@@ ") && (strings.Contains(trimmed, "\n+") || strings.Contains(trimmed, "\n-"))) {
+		return "diff"
+	}
+	if strings.HasPrefix(trimmed, "FROM ") && (strings.Contains(trimmed, "\nRUN ") || strings.Contains(trimmed, "\nCOPY ") || strings.Contains(trimmed, "\nCMD ") || strings.Contains(trimmed, "\nENTRYPOINT ")) {
+		return "dockerfile"
+	}
+
+	if hasAny(trimmed, "override fun ", "suspend fun ", "data class ", "sealed class ", "companion object", "@Parcelize", "@Composable") ||
+		(strings.Contains(trimmed, "fun ") && (strings.Contains(trimmed, "val ") || strings.Contains(trimmed, "var ") || strings.Contains(trimmed, "object "))) ||
+		(strings.HasPrefix(trimmed, "object ") && strings.Contains(trimmed, " : ")) {
+		return "kotlin"
+	}
+	if (strings.HasPrefix(trimmed, "package ") && (strings.Contains(trimmed, "func ") || strings.Contains(trimmed, "import "))) ||
+		(strings.Contains(trimmed, "func ") && (strings.Contains(trimmed, ":=") || strings.Contains(trimmed, "fmt.") || strings.Contains(trimmed, "error)"))) ||
+		strings.Contains(trimmed, "go func(") {
+		return "go"
+	}
+	if hasAny(trimmed, "public class ", "private static final ", "public static void main", "System.out.") ||
+		(strings.Contains(trimmed, "@Override") && (strings.Contains(trimmed, "public ") || strings.Contains(trimmed, "protected ") || strings.Contains(trimmed, "private "))) ||
+		(strings.Contains(trimmed, "implements ") && strings.Contains(trimmed, "extends ")) {
+		return "java"
+	}
+	if hasAny(trimmed, "#include <", "#include \"", "std::", "nullptr", "template<", "template <", "int main(") {
+		if hasAny(trimmed, "std::", "nullptr", "template<", "template <", "class ", "namespace ") {
+			return "cpp"
+		}
+		return "c"
+	}
+	if hasAny(trimmed, "export type ", "export interface ", "as const", "readonly ") ||
+		(strings.Contains(trimmed, "interface ") && hasAny(trimmed, ": string", ": number", ": boolean")) {
+		return "typescript"
+	}
+	if hasAny(trimmed, "export default ", "module.exports", "console.log(") ||
+		((strings.Contains(trimmed, "const ") || strings.Contains(trimmed, "let ")) && (strings.Contains(trimmed, "=>") || strings.Contains(trimmed, "function "))) {
+		return "javascript"
+	}
+	if hasAny(trimmed, "if __name__ ==", "def ", "elif ") && (strings.Contains(trimmed, ":\n") || strings.Contains(trimmed, "self.") || strings.Contains(trimmed, "return ")) {
+		return "python"
+	}
+	if strings.HasPrefix(trimmed, "#!/bin/") || strings.HasPrefix(trimmed, "#!/usr/bin/env ") ||
+		hasAny(trimmed, "sudo ", "apt-get ", "curl -", "chmod ", "export PATH=") ||
+		(strings.HasPrefix(trimmed, "git ") || strings.HasPrefix(trimmed, "docker ")) {
+		return "bash"
+	}
+	if hasAny(lower, "select ", "insert into ", "create table ", "update ", "delete from ") &&
+		hasAny(lower, " from ", " values ", " where ", " set ", " primary key") {
+		return "sql"
+	}
+	if (strings.HasPrefix(trimmed, "<") && strings.HasSuffix(trimmed, ">") && strings.Contains(trimmed, "</")) &&
+		!strings.Contains(trimmed, "public class ") {
+		if hasAny(lower, "<div", "<span", "<p>", "<a ", "<section", "<article", "<script", "<style") {
+			return "html"
+		}
+		return "xml"
+	}
+
+	if !hasAny(trimmed, ";", "{", "}") {
+		yamlMatches := 0
+		for _, line := range strings.Split(trimmed, "\n") {
+			if yamlKVLineRE.MatchString(strings.TrimSpace(line)) {
+				yamlMatches++
+			}
+		}
+		if yamlMatches >= 2 {
+			return "yaml"
+		}
+	}
+	return ""
+}
+
+func hasAny(s string, subs ...string) bool {
+	for _, sub := range subs {
+		if strings.Contains(s, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+// Keep unsafe HTML disabled so Markdown rendering cannot execute arbitrary scripts.
 var markdownEngine = goldmark.New(
 	goldmark.WithExtensions(
 		extension.GFM,
 		extension.Footnote,
-		highlighting.NewHighlighting(
-			highlighting.WithStyle("github"),
-			highlighting.WithFormatOptions(
-				chromahtml.WithLineNumbers(false),
-			),
-		),
 	),
 	goldmark.WithParserOptions(
 		parser.WithAutoHeadingID(),
 	),
 	goldmark.WithRendererOptions(
-		// Keep unsafe HTML disabled so Markdown rendering cannot execute arbitrary scripts.
-		html.WithHardWraps(),
+		renderer.WithNodeRenderers(
+			util.Prioritized(newCodeBlockRenderer(), 100),
+		),
 	),
 )
 
@@ -52,29 +301,447 @@ func RenderMarkdown(rawMD string, articleID string) (template.HTML, []TOCEntry, 
 	// Rewrite 4-level vault blob links to absolute /vault/_blobs/ URLs for the reader page.
 	body = strings.ReplaceAll(body, "../../../../_blobs/", "/vault/_blobs/")
 
+	normalized, mathBlocks := preprocessMarkdown(body)
+
 	var buf bytes.Buffer
-	if err := markdownEngine.Convert([]byte(body), &buf); err != nil {
+	if err := markdownEngine.Convert([]byte(normalized), &buf); err != nil {
 		return "", nil, err
 	}
-	rendered := buf.String()
 
-	matches := headingRE.FindAllStringSubmatch(rendered, -1)
-	toc := make([]TOCEntry, 0, len(matches))
-	for _, m := range matches {
-		lvl := 2
-		if m[1] == "3" {
-			lvl = 3
-		}
-		txt := strings.TrimSpace(tagStripRE.ReplaceAllString(m[3], ""))
-		if txt == "" {
+	processed, toc, err := postProcessRenderedHTML(buf.String())
+	if err != nil {
+		return "", nil, err
+	}
+
+	processed = restoreMathBlocks(processed, mathBlocks)
+
+	_ = articleID
+	return template.HTML(processed), toc, nil
+}
+
+func preprocessMarkdown(raw string) (string, []mathPlaceholder) {
+	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	out := make([]string, 0, len(lines))
+	var mathBlocks []mathPlaceholder
+
+	inFence := false
+	fenceChar := byte(0)
+	fenceLen := 0
+
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+		if m := fenceLineRE.FindStringSubmatch(line); m != nil {
+			marker := m[1]
+			ch := marker[0]
+			if !inFence {
+				inFence = true
+				fenceChar = ch
+				fenceLen = len(marker)
+				out = append(out, line)
+				continue
+			}
+			if ch == fenceChar && len(marker) >= fenceLen && strings.TrimSpace(m[2]) == "" {
+				inFence = false
+				fenceChar = 0
+				fenceLen = 0
+			}
+			out = append(out, line)
 			continue
 		}
-		toc = append(toc, TOCEntry{
-			Level: lvl,
-			ID:    m[2],
-			Text:  txt,
-		})
+
+		if inFence {
+			out = append(out, line)
+			continue
+		}
+
+		if emptyAnchorLineRE.MatchString(line) {
+			continue
+		}
+
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "$$") && strings.HasSuffix(trimmed, "$$") && len(trimmed) > 4 {
+			latex := strings.TrimSpace(trimmed[2 : len(trimmed)-2])
+			token := fmt.Sprintf("YUNGEDISPLAYMATHBLOCK%dEND", len(mathBlocks))
+			mathBlocks = append(mathBlocks, mathPlaceholder{token: token, latex: latex})
+			out = append(out, "", token, "")
+			continue
+		}
+
+		if trimmed == "$$" {
+			endIdx := -1
+			for j := i + 1; j < len(lines); j++ {
+				if strings.TrimSpace(lines[j]) == "$$" {
+					endIdx = j
+					break
+				}
+			}
+			if endIdx > i {
+				latex := strings.TrimSpace(strings.Join(lines[i+1:endIdx], "\n"))
+				token := fmt.Sprintf("YUNGEDISPLAYMATHBLOCK%dEND", len(mathBlocks))
+				mathBlocks = append(mathBlocks, mathPlaceholder{token: token, latex: latex})
+				out = append(out, "", token, "")
+				i = endIdx
+				continue
+			}
+		}
+
+		out = append(out, line)
 	}
-	_ = articleID
-	return template.HTML(rendered), toc, nil
+	return strings.Join(out, "\n"), mathBlocks
+}
+
+func restoreMathBlocks(rendered string, blocks []mathPlaceholder) string {
+	if len(blocks) == 0 {
+		return rendered
+	}
+	out := rendered
+	for _, mb := range blocks {
+		blockHTML := `<div class="math-block"><div class="math-block-header"><span class="math-lang">LaTeX</span><button type="button" class="code-copy-btn" data-copy-code>复制</button></div><pre class="math-pre"><code>` +
+			stdhtml.EscapeString(mb.latex) +
+			`</code></pre></div>`
+		pToken := "<p>" + mb.token + "</p>"
+		if strings.Contains(out, pToken) {
+			out = strings.ReplaceAll(out, pToken, blockHTML)
+		} else {
+			out = strings.ReplaceAll(out, mb.token, blockHTML)
+		}
+	}
+	return out
+}
+
+func postProcessRenderedHTML(rawHTML string) (string, []TOCEntry, error) {
+	bodyCtx := &html.Node{
+		Type:     html.ElementNode,
+		DataAtom: atom.Body,
+		Data:     "body",
+	}
+	nodes, err := html.ParseFragment(strings.NewReader(rawHTML), bodyCtx)
+	if err != nil {
+		return "", nil, err
+	}
+	root := &html.Node{Type: html.ElementNode, DataAtom: atom.Body, Data: "body"}
+	for _, n := range nodes {
+		root.AppendChild(n)
+	}
+
+	usedIDs := make(map[string]bool)
+	var toc []TOCEntry
+	secCounter := 0
+
+	var walk func(n *html.Node, skip bool)
+	walk = func(n *html.Node, skip bool) {
+		for c := n.FirstChild; c != nil; {
+			next := c.NextSibling
+			if c.Type != html.ElementNode {
+				c = next
+				continue
+			}
+			tag := strings.ToLower(c.Data)
+			isCodeCtx := skip || tag == "pre" || tag == "code" || hasCSSClass(c, "code-block") || hasCSSClass(c, "math-block")
+			if isCodeCtx {
+				c = next
+				continue
+			}
+
+			switch tag {
+			case "h1", "h2", "h3", "h4":
+				lvl := int(tag[1] - '0')
+				id := strings.TrimSpace(getAttr(c, "id"))
+				if id == "" || usedIDs[id] {
+					for {
+						secCounter++
+						cand := fmt.Sprintf("sec-%d", secCounter)
+						if !usedIDs[cand] {
+							id = cand
+							break
+						}
+					}
+					setAttr(c, "id", id)
+				}
+				usedIDs[id] = true
+				txt := strings.TrimSpace(collectPlainText(c))
+				if txt != "" {
+					toc = append(toc, TOCEntry{
+						Level: lvl,
+						ID:    id,
+						Text:  txt,
+					})
+				}
+				anchor := &html.Node{
+					Type:     html.ElementNode,
+					DataAtom: atom.A,
+					Data:     "a",
+					Attr: []html.Attribute{
+						{Key: "class", Val: "heading-anchor"},
+						{Key: "href", Val: "#" + id},
+						{Key: "aria-label", Val: "本节链接"},
+					},
+				}
+				anchor.AppendChild(&html.Node{Type: html.TextNode, Data: "#"})
+				c.AppendChild(anchor)
+
+			case "table":
+				walk(c, false)
+				wrap := &html.Node{
+					Type:     html.ElementNode,
+					DataAtom: atom.Div,
+					Data:     "div",
+					Attr:     []html.Attribute{{Key: "class", Val: "table-wrap"}},
+				}
+				n.InsertBefore(wrap, c)
+				n.RemoveChild(c)
+				wrap.AppendChild(c)
+				c = next
+				continue
+
+			case "blockquote":
+				walk(c, false)
+				if kind, ok := transformCallout(c); ok {
+					calloutDiv := buildCalloutNode(kind, c)
+					n.InsertBefore(calloutDiv, c)
+					n.RemoveChild(c)
+				}
+				c = next
+				continue
+
+			case "img":
+				setAttr(c, "loading", "lazy")
+
+			case "a":
+				href := strings.TrimSpace(getAttr(c, "href"))
+				lowerHref := strings.ToLower(href)
+				if strings.HasPrefix(lowerHref, "http://") || strings.HasPrefix(lowerHref, "https://") {
+					setAttr(c, "target", "_blank")
+					setAttr(c, "rel", "noopener noreferrer")
+				}
+
+			case "li":
+				if first := firstElementChild(c); first != nil && strings.EqualFold(first.Data, "input") && strings.EqualFold(getAttr(first, "type"), "checkbox") {
+					addCSSClass(c, "task-list-item")
+				}
+
+			case "p":
+				walk(c, false)
+				if fig := maybeConvertImageParagraphToFigure(c); fig != nil {
+					n.InsertBefore(fig, c)
+					n.RemoveChild(c)
+				}
+				c = next
+				continue
+			}
+
+			walk(c, false)
+			c = next
+		}
+	}
+
+	walk(root, false)
+
+	if len(toc) > 0 {
+		minLevel := toc[0].Level
+		for _, e := range toc[1:] {
+			if e.Level < minLevel {
+				minLevel = e.Level
+			}
+		}
+		for i := range toc {
+			d := toc[i].Level - minLevel
+			if d < 0 {
+				d = 0
+			}
+			if d > 2 {
+				d = 2
+			}
+			toc[i].Depth = d
+		}
+	}
+
+	var out bytes.Buffer
+	for c := root.FirstChild; c != nil; c = c.NextSibling {
+		if err := html.Render(&out, c); err != nil {
+			return "", nil, err
+		}
+	}
+	return out.String(), toc, nil
+}
+
+func transformCallout(bq *html.Node) (string, bool) {
+	first := firstElementChild(bq)
+	if first == nil || !strings.EqualFold(first.Data, "p") {
+		return "", false
+	}
+	firstText := first.FirstChild
+	if firstText == nil || firstText.Type != html.TextNode {
+		return "", false
+	}
+	m := calloutMarkerRE.FindStringSubmatchIndex(firstText.Data)
+	if m == nil {
+		return "", false
+	}
+	kind := strings.ToLower(firstText.Data[m[2]:m[3]])
+	rest := firstText.Data[m[1]:]
+	firstText.Data = rest
+	if rest == "" {
+		next := firstText.NextSibling
+		first.RemoveChild(firstText)
+		if next != nil && next.Type == html.ElementNode && strings.EqualFold(next.Data, "br") {
+			first.RemoveChild(next)
+		}
+	}
+	if strings.TrimSpace(collectPlainText(first)) == "" && firstElementChild(first) == nil {
+		bq.RemoveChild(first)
+	}
+	return kind, true
+}
+
+func buildCalloutNode(kind string, src *html.Node) *html.Node {
+	titleText := calloutTitles[kind]
+	if titleText == "" {
+		titleText = strings.ToUpper(kind)
+	}
+	container := &html.Node{
+		Type:     html.ElementNode,
+		DataAtom: atom.Div,
+		Data:     "div",
+		Attr:     []html.Attribute{{Key: "class", Val: "callout callout-" + kind}},
+	}
+	titleDiv := &html.Node{
+		Type:     html.ElementNode,
+		DataAtom: atom.Div,
+		Data:     "div",
+		Attr:     []html.Attribute{{Key: "class", Val: "callout-title"}},
+	}
+	titleDiv.AppendChild(&html.Node{Type: html.TextNode, Data: titleText})
+
+	bodyDiv := &html.Node{
+		Type:     html.ElementNode,
+		DataAtom: atom.Div,
+		Data:     "div",
+		Attr:     []html.Attribute{{Key: "class", Val: "callout-body"}},
+	}
+	for c := src.FirstChild; c != nil; {
+		next := c.NextSibling
+		src.RemoveChild(c)
+		bodyDiv.AppendChild(c)
+		c = next
+	}
+	container.AppendChild(titleDiv)
+	container.AppendChild(bodyDiv)
+	return container
+}
+
+func maybeConvertImageParagraphToFigure(p *html.Node) *html.Node {
+	var img *html.Node
+	for c := p.FirstChild; c != nil; c = c.NextSibling {
+		if c.Type == html.TextNode && strings.TrimSpace(c.Data) == "" {
+			continue
+		}
+		if c.Type == html.ElementNode && strings.EqualFold(c.Data, "img") && img == nil {
+			img = c
+			continue
+		}
+		return nil
+	}
+	if img == nil {
+		return nil
+	}
+	alt := strings.TrimSpace(getAttr(img, "alt"))
+	if !isMeaningfulAlt(alt) {
+		return nil
+	}
+	p.RemoveChild(img)
+	fig := &html.Node{
+		Type:     html.ElementNode,
+		DataAtom: atom.Figure,
+		Data:     "figure",
+		Attr:     []html.Attribute{{Key: "class", Val: "md-figure"}},
+	}
+	capNode := &html.Node{
+		Type:     html.ElementNode,
+		DataAtom: atom.Figcaption,
+		Data:     "figcaption",
+	}
+	capNode.AppendChild(&html.Node{Type: html.TextNode, Data: alt})
+	fig.AppendChild(img)
+	fig.AppendChild(capNode)
+	return fig
+}
+
+func isMeaningfulAlt(alt string) bool {
+	if alt == "" {
+		return false
+	}
+	lower := strings.ToLower(strings.TrimSpace(alt))
+	if genericAltNames[lower] {
+		return false
+	}
+	if imageFilenameRE.MatchString(lower) && !strings.Contains(lower, " ") {
+		return false
+	}
+	return true
+}
+
+func firstElementChild(n *html.Node) *html.Node {
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		if c.Type == html.ElementNode {
+			return c
+		}
+	}
+	return nil
+}
+
+func collectPlainText(n *html.Node) string {
+	var b strings.Builder
+	var walk func(cur *html.Node)
+	walk = func(cur *html.Node) {
+		for c := cur.FirstChild; c != nil; c = c.NextSibling {
+			if c.Type == html.TextNode {
+				b.WriteString(c.Data)
+			} else if c.Type == html.ElementNode && !hasCSSClass(c, "heading-anchor") {
+				walk(c)
+			}
+		}
+	}
+	walk(n)
+	return b.String()
+}
+
+func getAttr(n *html.Node, key string) string {
+	for _, a := range n.Attr {
+		if strings.EqualFold(a.Key, key) {
+			return a.Val
+		}
+	}
+	return ""
+}
+
+func setAttr(n *html.Node, key, val string) {
+	for i, a := range n.Attr {
+		if strings.EqualFold(a.Key, key) {
+			n.Attr[i].Val = val
+			return
+		}
+	}
+	n.Attr = append(n.Attr, html.Attribute{Key: key, Val: val})
+}
+
+func hasCSSClass(n *html.Node, cls string) bool {
+	for _, tok := range strings.Fields(getAttr(n, "class")) {
+		if tok == cls {
+			return true
+		}
+	}
+	return false
+}
+
+func addCSSClass(n *html.Node, cls string) {
+	if hasCSSClass(n, cls) {
+		return
+	}
+	cur := strings.TrimSpace(getAttr(n, "class"))
+	if cur == "" {
+		setAttr(n, "class", cls)
+	} else {
+		setAttr(n, "class", cur+" "+cls)
+	}
 }

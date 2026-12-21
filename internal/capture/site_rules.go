@@ -20,6 +20,7 @@ var builtinSiteRules = []SiteRule{
 		Name:            "GitHub / Gist",
 		Hosts:           []string{"github.com", "gist.github.com"},
 		ContentSelector: "article.markdown-body",
+		RemoveSelectors: []string{"a.anchor", ".markdown-heading a.anchor", "clipboard-copy", ".zeroclipboard-container"},
 	},
 	{
 		Name:            "掘金 (Juejin)",

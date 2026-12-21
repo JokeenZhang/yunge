@@ -1,4 +1,5 @@
 {{define "content"}}
+<div id="reading-progress" class="reading-progress" aria-hidden="true"></div>
 {{if .Flash}}
 <div class="flash">{{.Flash}}</div>
 {{end}}
@@ -55,7 +56,7 @@
 <div class="reader-grid">
   <div>
     <div id="mode-md-panel" class="reader-article">
-      <h1>{{.Article.Title}}</h1>
+      <h1 class="reader-title">{{.Article.Title}}</h1>
       <div class="meta-row" style="margin-bottom:22px; padding-bottom:14px; border-bottom:1px solid var(--border);">
         <span>{{.Article.SiteHost}}</span>
         {{if .Article.Author}}<span>作者：{{.Article.Author}}</span>{{end}}
@@ -102,8 +103,8 @@
       <div class="nav-label" style="padding:0 0 8px;">目录</div>
       <ul class="toc-list">
         {{range .TOC}}
-        <li class="{{if eq .Level 3}}toc-h3{{end}}">
-          <a href="#{{.ID}}">{{.Text}}</a>
+        <li class="toc-d{{.Depth}}">
+          <a href="#{{.ID}}" data-toc-link="{{.ID}}">{{.Text}}</a>
         </li>
         {{end}}
       </ul>
@@ -112,10 +113,16 @@
 
     <div class="card">
       <div class="nav-label" style="padding:0 0 8px;">阅读状态</div>
-      <div style="display:flex; gap:6px; flex-wrap:wrap;" data-read-group="{{.Article.ID}}">
+      <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:10px;" data-read-group="{{.Article.ID}}">
         <button type="button" class="btn btn-sm {{if eq .Article.ReadStatus "unread"}}active{{end}}" data-ajax-read-set="{{.Article.ID}}" data-status="unread">未读</button>
         <button type="button" class="btn btn-sm {{if eq .Article.ReadStatus "reading"}}active{{end}}" data-ajax-read-set="{{.Article.ID}}" data-status="reading">阅读中</button>
         <button type="button" class="btn btn-sm {{if eq .Article.ReadStatus "read"}}active{{end}}" data-ajax-read-set="{{.Article.ID}}" data-status="read">已读</button>
+      </div>
+      <div class="nav-label" style="padding:0 0 6px;">正文字号</div>
+      <div class="seg-group" role="group" aria-label="正文字号">
+        <button type="button" class="btn btn-sm" data-font-size="sm">小</button>
+        <button type="button" class="btn btn-sm active" data-font-size="md">中</button>
+        <button type="button" class="btn btn-sm" data-font-size="lg">大</button>
       </div>
     </div>
 
@@ -138,6 +145,9 @@
         {{end}}
 
         <div class="nav-label" style="padding:0 0 6px;">个人笔记（Markdown）</div>
+        {{if .NoteHTML}}
+        <div class="note-preview reader-body">{{.NoteHTML}}</div>
+        {{end}}
         <textarea name="user_note" rows="5" placeholder="记录你的阅读摘录与想法…" style="margin-bottom:10px;">{{.Article.UserNote}}</textarea>
         <button type="submit" class="btn btn-primary btn-sm" style="width:100%;">保存笔记</button>
       </form>

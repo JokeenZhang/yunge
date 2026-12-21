@@ -447,3 +447,37 @@ func TestCanonicalizeURL(t *testing.T) {
 		t.Fatalf("unexpected canonical url %q", got)
 	}
 }
+
+func TestCodeLangDetectionAndGitHubAnchorRemoval(t *testing.T) {
+	rawHTML := `<html><body><article class="markdown-body">
+		<div class="markdown-heading"><h2>Heading</h2><a class="anchor" href="#heading"></a></div>
+		<div class="highlight highlight-source-kotlin"><pre><span>fun main() {}</span></pre></div>
+		<pre data-lang="go"><code>package main</code></pre>
+		<pre class="brush: cpp; title: test">int main() { return 0; }</pre>
+		<div class="highlight highlight-source-shell"><pre>echo ok</pre></div>
+		<p>` + strings.Repeat("GitHub markdown body content for extraction quality gate. ", 6) + `</p>
+	</article></body></html>`
+
+	pre, err := PreprocessHTML(rawHTML, "https://github.com/org/repo/blob/main/README.md")
+	if err != nil {
+		t.Fatalf("preprocess: %v", err)
+	}
+	for _, want := range []string{
+		`class="language-kotlin"`,
+		`class="language-go"`,
+		`class="language-cpp"`,
+		`class="language-bash"`,
+	} {
+		if !strings.Contains(pre.HTML, want) {
+			t.Fatalf("expected preprocessed HTML to contain %s, got:\n%s", want, pre.HTML)
+		}
+	}
+
+	ext, err := ExtractAndLocalize(context.Background(), pre, "https://github.com/org/repo/blob/main/README.md", meta.SiteConfig{}, nil, nil, "YungeTest/1.0", nil)
+	if err != nil {
+		t.Fatalf("extract github: %v", err)
+	}
+	if strings.Contains(ext.ArticleMD, "[](#heading)") {
+		t.Fatalf("expected GitHub anchor link removed from markdown, got:\n%s", ext.ArticleMD)
+	}
+}

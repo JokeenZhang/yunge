@@ -519,6 +519,122 @@
     });
   }
 
+  function setupCodeCopy() {
+    document.querySelectorAll("[data-copy-code]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var box = btn.closest(".code-block, .math-block");
+        if (!box) {
+          return;
+        }
+        var codeEl = box.querySelector("pre code");
+        var text = codeEl ? codeEl.textContent : "";
+        if (!text) {
+          return;
+        }
+        function markCopied() {
+          var orig = btn.dataset.origText || btn.textContent;
+          btn.dataset.origText = orig;
+          btn.textContent = "已复制 ✓";
+          setTimeout(function () {
+            btn.textContent = orig;
+          }, 1800);
+        }
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          navigator.clipboard.writeText(text).then(markCopied).catch(function () {
+            fallbackCopy(text, markCopied);
+          });
+        } else {
+          fallbackCopy(text, markCopied);
+        }
+      });
+    });
+
+    function fallbackCopy(text, done) {
+      var ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        if (document.execCommand("copy")) {
+          done();
+        }
+      } catch (e) {}
+      document.body.removeChild(ta);
+    }
+  }
+
+  function setupReadingProgress() {
+    var bar = document.getElementById("reading-progress");
+    if (!bar) {
+      return;
+    }
+    function update() {
+      var doc = document.documentElement;
+      var max = doc.scrollHeight - window.innerHeight;
+      var pct = max > 0 ? Math.min(100, Math.max(0, (window.scrollY / max) * 100)) : 0;
+      bar.style.width = pct.toFixed(1) + "%";
+    }
+    window.addEventListener("scroll", update, { passive: true });
+    window.addEventListener("resize", update, { passive: true });
+    update();
+  }
+
+  function setupTOCScrollSpy() {
+    var links = Array.from(document.querySelectorAll("[data-toc-link]"));
+    if (links.length === 0 || typeof IntersectionObserver === "undefined") {
+      return;
+    }
+    var headings = links
+      .map(function (a) { return document.getElementById(a.getAttribute("data-toc-link")); })
+      .filter(Boolean);
+    if (headings.length === 0) {
+      return;
+    }
+    function setActive(id) {
+      links.forEach(function (a) {
+        a.classList.toggle("active", a.getAttribute("data-toc-link") === id);
+      });
+    }
+    var observer = new IntersectionObserver(function (entries) {
+      entries.forEach(function (entry) {
+        if (entry.isIntersecting && entry.target && entry.target.id) {
+          setActive(entry.target.id);
+        }
+      });
+    }, { rootMargin: "-10% 0px -75% 0px", threshold: 0 });
+    headings.forEach(function (h) { observer.observe(h); });
+  }
+
+  function setupFontSizeControl() {
+    var body = document.querySelector("#mode-md-panel .reader-body");
+    var btns = Array.from(document.querySelectorAll("[data-font-size]"));
+    if (!body || btns.length === 0) {
+      return;
+    }
+    function apply(size) {
+      if (size !== "sm" && size !== "md" && size !== "lg") {
+        size = "md";
+      }
+      body.classList.remove("font-sm", "font-md", "font-lg");
+      body.classList.add("font-" + size);
+      btns.forEach(function (b) {
+        b.classList.toggle("active", b.getAttribute("data-font-size") === size);
+      });
+      try { localStorage.setItem("yunge_font_size", size); } catch (e) {}
+    }
+    var saved = "md";
+    try { saved = localStorage.getItem("yunge_font_size") || "md"; } catch (e) {}
+    apply(saved);
+    btns.forEach(function (b) {
+      b.addEventListener("click", function () {
+        apply(b.getAttribute("data-font-size"));
+      });
+    });
+  }
+
   document.addEventListener("DOMContentLoaded", function () {
     setupThemeToggle();
     setupFlashDismiss();
@@ -532,5 +648,9 @@
     setupSelectorTester();
     setupMobileDrawer();
     setupKeyboardShortcuts();
+    setupCodeCopy();
+    setupReadingProgress();
+    setupTOCScrollSpy();
+    setupFontSizeControl();
   });
 })();

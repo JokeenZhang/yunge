@@ -25,13 +25,27 @@ type PreprocessResult struct {
 }
 
 var (
-	langClassRE    = regexp.MustCompile(`(?i)(?:language|lang)-([a-z0-9_+#-]+)`)
+	langClassRE       = regexp.MustCompile(`(?i)(?:language|lang)-([a-z0-9_+#-]+)`)
+	ghHighlightLangRE = regexp.MustCompile(`(?i)\bhighlight-source-([a-z0-9_+#-]+)\b`)
+	wpBrushLangRE     = regexp.MustCompile(`(?i)\bbrush:\s*([a-z0-9_+#-]+)`)
+	langAliases       = map[string]string{
+		"js":     "javascript",
+		"ts":     "typescript",
+		"shell":  "bash",
+		"sh":     "bash",
+		"zsh":    "bash",
+		"c++":    "cpp",
+		"py":     "python",
+		"golang": "go",
+		"yml":    "yaml",
+		"md":     "markdown",
+	}
 	knownLangNames = map[string]bool{
 		"go": true, "golang": true, "rust": true, "python": true, "py": true,
 		"javascript": true, "js": true, "typescript": true, "ts": true,
 		"bash": true, "sh": true, "shell": true, "zsh": true, "sql": true,
 		"json": true, "yaml": true, "yml": true, "toml": true, "xml": true,
-		"html": true, "css": true, "c": true, "cpp": true, "java": true,
+		"html": true, "css": true, "c": true, "cpp": true, "c++": true, "java": true,
 		"kotlin": true, "swift": true, "ruby": true, "php": true, "dockerfile": true,
 		"markdown": true, "md": true, "text": true, "plaintext": true, "diff": true,
 		"nginx": true, "ini": true, "protobuf": true, "proto": true,
@@ -183,6 +197,9 @@ func PreprocessHTML(rawHTML string, baseURL string) (PreprocessResult, error) {
 			if lang == "" {
 				lang = detectLangFromClasses(pre.Parent().AttrOr("class", ""))
 			}
+			if lang == "" {
+				lang = detectLangFromDataAttrs(code, pre, pre.Parent())
+			}
 			if lang != "" {
 				code.SetAttr("class", "language-"+lang)
 			}
@@ -190,6 +207,9 @@ func PreprocessHTML(rawHTML string, baseURL string) (PreprocessResult, error) {
 		}
 		if lang == "" {
 			lang = detectLangFromClasses(pre.Parent().AttrOr("class", ""))
+		}
+		if lang == "" {
+			lang = detectLangFromDataAttrs(pre, pre.Parent())
 		}
 		cls := ""
 		if lang != "" {
@@ -322,19 +342,50 @@ func resolveURL(base *url.URL, raw string) string {
 	return base.ResolveReference(ref).String()
 }
 
+func normalizeLangName(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	if mapped, ok := langAliases[s]; ok {
+		return mapped
+	}
+	return s
+}
+
+func detectLangFromDataAttrs(sels ...*goquery.Selection) string {
+	for _, s := range sels {
+		if s == nil || s.Length() == 0 {
+			continue
+		}
+		for _, attr := range []string{"data-lang", "data-language"} {
+			if v := normalizeLangName(s.AttrOr(attr, "")); v != "" {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
 func detectLangFromClasses(cls string) string {
 	if cls == "" {
 		return ""
 	}
 	if m := langClassRE.FindStringSubmatch(cls); len(m) == 2 {
-		return strings.ToLower(m[1])
+		return normalizeLangName(m[1])
+	}
+	if m := ghHighlightLangRE.FindStringSubmatch(cls); len(m) == 2 {
+		return normalizeLangName(m[1])
+	}
+	if m := wpBrushLangRE.FindStringSubmatch(cls); len(m) == 2 {
+		return normalizeLangName(m[1])
 	}
 	for _, token := range strings.Fields(strings.ToLower(cls)) {
 		if token == "highlight" || token == "hljs" || token == "chroma" {
 			continue
 		}
 		if knownLangNames[token] {
-			return token
+			return normalizeLangName(token)
 		}
 	}
 	return ""

@@ -1001,11 +1001,18 @@ func (h *Handler) ArticlePage(w http.ResponseWriter, r *http.Request) {
 	if adjErr != nil {
 		h.logger.Warn("load adjacent articles failed", "article_id", id, "err", adjErr)
 	}
+	var noteHTML template.HTML
+	if strings.TrimSpace(art.UserNote) != "" {
+		if renderedNote, _, nErr := RenderMarkdown(art.UserNote, art.ID); nErr == nil {
+			noteHTML = renderedNote
+		}
+	}
 	h.exec(w, "article.html", map[string]any{
 		"Title":           art.Title + " · 芸阁",
 		"Sidebar":         sidebar,
 		"Article":         art,
 		"BodyHTML":        renderedHTML,
+		"NoteHTML":        noteHTML,
 		"TOC":             toc,
 		"CleanURL":        "/vault/clean/" + art.ID + "/a/b/clean.html",
 		"Collections":     allCols,
