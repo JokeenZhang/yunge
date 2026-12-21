@@ -318,6 +318,16 @@ textarea:focus {
   margin: 0 0 12px;
 }
 
+.reader-body a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.reader-body a:hover {
+  color: #1d4ed8;
+}
+
 .reader-body img {
   max-width: 100%;
   height: auto;

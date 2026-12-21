@@ -15,8 +15,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/yunge-org/yunge/internal/capture"
 	"github.com/yunge-org/yunge/internal/db/meta"
 	"github.com/yunge-org/yunge/internal/db/search"
+	"github.com/yunge-org/yunge/internal/discovery"
 	"github.com/yunge-org/yunge/internal/logging"
 	"github.com/yunge-org/yunge/internal/queue"
 	"github.com/yunge-org/yunge/internal/server/api"
@@ -47,6 +49,8 @@ func New(
 	searchDB *search.DB,
 	scheduler *queue.Scheduler,
 	runner *queue.Runner,
+	pipeline *capture.Pipeline,
+	disc *discovery.Engine,
 	vaultDir string,
 	apiToken string,
 	logger *slog.Logger,
@@ -59,8 +63,8 @@ func New(
 		logger.Warn("YUNGE_API_TOKEN is unset; running WITHOUT authentication (local development only)")
 	}
 
-	apiH := api.NewHandler(metaDB, searchDB, scheduler, runner, vaultDir, logger)
-	uiH, err := ui.NewHandler(metaDB, searchDB, scheduler, runner, vaultDir, authEnabled, logger)
+	apiH := api.NewHandler(metaDB, searchDB, scheduler, runner, pipeline, disc, vaultDir, logger)
+	uiH, err := ui.NewHandler(metaDB, searchDB, scheduler, runner, pipeline, disc, vaultDir, authEnabled, logger)
 	if err != nil {
 		return nil, fmt.Errorf("init ui handler: %w", err)
 	}
@@ -86,10 +90,18 @@ func New(
 
 	// REST API routes (Bearer token or valid UI session cookie).
 	mux.Handle("POST /api/v1/articles", s.requireAPIAuth(http.HandlerFunc(apiH.EnqueueArticles)))
+	mux.Handle("POST /api/v1/ingest/clip", s.requireAPIAuth(http.HandlerFunc(apiH.IngestClip)))
 	mux.Handle("GET /api/v1/articles", s.requireAPIAuth(http.HandlerFunc(apiH.ListArticles)))
 	mux.Handle("GET /api/v1/articles/{id}", s.requireAPIAuth(http.HandlerFunc(apiH.GetArticle)))
 	mux.Handle("PATCH /api/v1/articles/{id}", s.requireAPIAuth(http.HandlerFunc(apiH.UpdateArticle)))
+	mux.Handle("POST /api/v1/articles/{id}/recapture", s.requireAPIAuth(http.HandlerFunc(apiH.RecaptureArticle)))
+	mux.Handle("POST /api/v1/articles/{id}/check-origin", s.requireAPIAuth(http.HandlerFunc(apiH.CheckArticleOrigin)))
+	mux.Handle("GET /api/v1/articles/{id}/export", s.requireAPIAuth(http.HandlerFunc(apiH.ExportArticle)))
 	mux.Handle("GET /api/v1/search", s.requireAPIAuth(http.HandlerFunc(apiH.Search)))
+
+	mux.Handle("POST /api/v1/sites/discover", s.requireAPIAuth(http.HandlerFunc(apiH.DiscoverSite)))
+	mux.Handle("POST /api/v1/sites/discover/{batch_id}/commit", s.requireAPIAuth(http.HandlerFunc(apiH.CommitDiscoveryBatch)))
+	mux.Handle("POST /api/v1/sites/test-selector", s.requireAPIAuth(http.HandlerFunc(apiH.TestSelector)))
 
 	mux.Handle("GET /api/v1/site-groups", s.requireAPIAuth(http.HandlerFunc(apiH.ListSiteGroups)))
 	mux.Handle("POST /api/v1/site-groups", s.requireAPIAuth(http.HandlerFunc(apiH.CreateSiteGroup)))
@@ -99,6 +111,27 @@ func New(
 	mux.Handle("GET /api/v1/sites", s.requireAPIAuth(http.HandlerFunc(apiH.ListSites)))
 	mux.Handle("GET /api/v1/sites/{id}", s.requireAPIAuth(http.HandlerFunc(apiH.GetSite)))
 	mux.Handle("PATCH /api/v1/sites/{id}", s.requireAPIAuth(http.HandlerFunc(apiH.UpdateSite)))
+	mux.Handle("POST /api/v1/sites/{id}/sync", s.requireAPIAuth(http.HandlerFunc(apiH.SyncSite)))
+	mux.Handle("POST /api/v1/sites/{id}/test-selector", s.requireAPIAuth(http.HandlerFunc(apiH.TestSelector)))
+	// Dispatch /api/v1/sites/{id}/{action} to avoid Go ServeMux ambiguity between
+	// /sites/discover/{batch_id} and /sites/{id}/favicon or /sites/{id}/export.
+	mux.HandleFunc("GET /api/v1/sites/{id}/{action}", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		action := r.PathValue("action")
+		switch {
+		case id == "discover":
+			s.requireAPIAuth(http.HandlerFunc(apiH.GetDiscoveryBatch)).ServeHTTP(w, r)
+		case action == "favicon":
+			s.requireUIAuth(http.HandlerFunc(apiH.SiteFavicon)).ServeHTTP(w, r)
+		case action == "export":
+			s.requireAPIAuth(http.HandlerFunc(apiH.ExportSite)).ServeHTTP(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	mux.Handle("POST /api/v1/import/bookmarks", s.requireAPIAuth(http.HandlerFunc(apiH.ImportBookmarks)))
+	mux.Handle("POST /api/v1/import/linkding", s.requireAPIAuth(http.HandlerFunc(apiH.ImportLinkding)))
 
 	mux.Handle("GET /api/v1/collections", s.requireAPIAuth(http.HandlerFunc(apiH.ListCollections)))
 	mux.Handle("POST /api/v1/collections", s.requireAPIAuth(http.HandlerFunc(apiH.CreateCollection)))
@@ -119,6 +152,16 @@ func New(
 	mux.Handle("POST /capture", s.requireUIAuth(http.HandlerFunc(uiH.CaptureSubmit)))
 	mux.Handle("GET /articles/{id}", s.requireUIAuth(http.HandlerFunc(uiH.ArticlePage)))
 	mux.Handle("POST /articles/{id}/update", s.requireUIAuth(http.HandlerFunc(uiH.ArticleUpdate)))
+	mux.Handle("POST /articles/{id}/recapture", s.requireUIAuth(http.HandlerFunc(uiH.RecaptureSubmit)))
+	mux.Handle("POST /articles/{id}/check-origin", s.requireUIAuth(http.HandlerFunc(uiH.CheckOriginSubmit)))
+	mux.Handle("GET /sites/{id}", s.requireUIAuth(http.HandlerFunc(uiH.SiteHomePage)))
+	mux.Handle("POST /sites/{id}/sync", s.requireUIAuth(http.HandlerFunc(uiH.SiteSyncSubmit)))
+	mux.Handle("GET /discover", s.requireUIAuth(http.HandlerFunc(uiH.DiscoverPage)))
+	mux.Handle("POST /discover", s.requireUIAuth(http.HandlerFunc(uiH.DiscoverSubmit)))
+	mux.Handle("POST /discover/{batch_id}/commit", s.requireUIAuth(http.HandlerFunc(uiH.DiscoverCommitSubmit)))
+	mux.Handle("GET /import", s.requireUIAuth(http.HandlerFunc(uiH.ImportPage)))
+	mux.Handle("POST /import/bookmarks", s.requireUIAuth(http.HandlerFunc(uiH.ImportBookmarksSubmit)))
+	mux.Handle("POST /import/linkding", s.requireUIAuth(http.HandlerFunc(uiH.ImportLinkdingSubmit)))
 	mux.Handle("GET /jobs", s.requireUIAuth(http.HandlerFunc(uiH.JobsPage)))
 	mux.Handle("POST /jobs/{id}/retry", s.requireUIAuth(http.HandlerFunc(uiH.RetryJobSubmit)))
 	mux.Handle("GET /manage", s.requireUIAuth(http.HandlerFunc(uiH.SitesPage)))

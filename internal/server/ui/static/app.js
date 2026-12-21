@@ -51,8 +51,41 @@
     });
   }
 
+  function setupQueueAutoRefresh() {
+    var badge = document.getElementById("sidebar-job-count");
+    if (!badge) {
+      return;
+    }
+    var initial = parseInt(badge.textContent || "0", 10);
+    if (!initial || initial <= 0) {
+      return;
+    }
+    var timer = setInterval(function () {
+      fetch("/api/v1/jobs?status=running", { credentials: "same-origin" })
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (running) {
+          return fetch("/api/v1/jobs?status=queued", { credentials: "same-origin" })
+            .then(function (r) { return r.ok ? r.json() : null; })
+            .then(function (queued) {
+              var rc = running && running.items ? running.items.length : 0;
+              var qc = queued && queued.items ? queued.items.length : 0;
+              var total = rc + qc;
+              badge.textContent = String(total);
+              if (total === 0) {
+                clearInterval(timer);
+                if (location.pathname === "/" || location.pathname === "/jobs") {
+                  location.reload();
+                }
+              }
+            });
+        })
+        .catch(function () {});
+    }, 2000);
+  }
+
   document.addEventListener("DOMContentLoaded", function () {
     setupModeSwitch();
     setupLightbox();
+    setupQueueAutoRefresh();
   });
 })();

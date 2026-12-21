@@ -1,0 +1,33 @@
+{{define "content"}}
+<div class="topbar">
+  <h2 style="margin:0; font-size:18px;">书签单向导入</h2>
+</div>
+
+{{if .Flash}}
+<div class="flash">{{.Flash}}</div>
+{{end}}
+{{if .FlashError}}
+<div class="flash flash-err">{{.FlashError}}</div>
+{{end}}
+
+<div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(300px, 1fr)); gap:16px;">
+  <div class="card">
+    <h3 style="margin:0 0 8px; font-size:15px;">上传 Netscape bookmarks.html</h3>
+    <p class="muted" style="margin:0 0 12px;">支持从 Chrome / Firefox / Safari 导出的标准 HTML 书签文件，导入后按低优先级批量入队抓取。</p>
+    <form method="post" action="/import/bookmarks" enctype="multipart/form-data" style="display:flex; flex-direction:column; gap:10px;">
+      <input type="file" name="file" accept=".html,.htm" required>
+      <button type="submit" class="btn btn-primary" style="align-self:flex-start;">上传并入队</button>
+    </form>
+  </div>
+
+  <div class="card">
+    <h3 style="margin:0 0 8px; font-size:15px;">从 Linkding API 单向拉取</h3>
+    <p class="muted" style="margin:0 0 12px;">填写自托管 Linkding 地址与 API Token，仅只读拉取书签列表。</p>
+    <form method="post" action="/import/linkding" style="display:flex; flex-direction:column; gap:10px;">
+      <input type="url" name="base_url" placeholder="https://linkding.example.com" required>
+      <input type="password" name="api_token" placeholder="Linkding API Token">
+      <button type="submit" class="btn btn-primary" style="align-self:flex-start;">拉取并入队</button>
+    </form>
+  </div>
+</div>
+{{end}}

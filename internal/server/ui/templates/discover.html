@@ -1,0 +1,94 @@
+{{define "content"}}
+<div class="topbar">
+  <h2 style="margin:0; font-size:18px;">整站历史发现（Dry-Run）</h2>
+</div>
+
+{{if .Flash}}
+<div class="flash">{{.Flash}}</div>
+{{end}}
+{{if .FlashError}}
+<div class="flash flash-err">{{.FlashError}}</div>
+{{end}}
+
+<div class="card">
+  <p class="muted" style="margin:0 0 10px;">
+    支持独立博客主页（自动探测 Sitemap / 归档分页 / RSS）以及 <strong>GitHub 仓库主页</strong>（自动发现仓库内全部 Markdown 笔记）。
+  </p>
+  <form method="post" action="/discover" style="display:flex; gap:8px;">
+    <input type="url" name="url" placeholder="https://example.com 或 https://github.com/owner/repo/tree/master" required>
+    <button type="submit" class="btn btn-primary">开始探测</button>
+  </form>
+</div>
+
+{{if .Batch}}
+<div class="card">
+  <h3 style="margin:0 0 8px; font-size:16px;">候选预览：{{.Batch.Site.Title}}（共 {{.Batch.Total}} 条）</h3>
+  <form method="post" action="/discover/{{.Batch.BatchID}}/commit">
+    <div style="overflow-x:auto; margin-bottom:14px;">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>选择</th>
+            <th>路径前缀</th>
+            <th>总计</th>
+            <th>待抓</th>
+            <th>已归档</th>
+            <th>样例 URL</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .Batch.Clusters}}
+          <tr>
+            <td>
+              <input type="checkbox" name="prefixes" value="{{.PathPrefix}}" {{if .DefaultSelected}}checked{{end}}>
+            </td>
+            <td><code>{{.PathPrefix}}</code></td>
+            <td>{{.TotalCount}}</td>
+            <td>{{.PendingCount}}</td>
+            <td>{{.ArchivedCount}}</td>
+            <td class="muted" style="font-size:12px; max-width:420px; word-break:break-all;">
+              {{range .SampleURLs}}<div>{{.}}</div>{{end}}
+            </td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+
+    <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:10px; margin-bottom:12px;">
+      <div>
+        <div class="nav-label" style="padding:0 0 4px;">博主展示名称</div>
+        <input type="text" name="title" value="{{.Batch.Site.Title}}">
+      </div>
+      <div>
+        <div class="nav-label" style="padding:0 0 4px;">归入博主分组</div>
+        <select name="group_id">
+          <option value="">不分组</option>
+          {{range .Groups}}
+          <option value="{{.ID}}">{{if .Icon}}{{.Icon}} {{end}}{{.Name}}</option>
+          {{end}}
+        </select>
+      </div>
+      <div>
+        <div class="nav-label" style="padding:0 0 4px;">正文选择器（可选）</div>
+        <input type="text" name="content_selector" value="{{.DefaultSelector}}" placeholder="如 article.post">
+      </div>
+      <div>
+        <div class="nav-label" style="padding:0 0 4px;">包含正则（可选）</div>
+        <input type="text" name="include_regex" placeholder="如 /posts/">
+      </div>
+      <div>
+        <div class="nav-label" style="padding:0 0 4px;">排除正则（可选）</div>
+        <input type="text" name="exclude_regex" placeholder="如 /drafts/">
+      </div>
+      <label style="display:flex; align-items:center; gap:6px; padding-top:20px;">
+        <input type="checkbox" name="sync_enabled" value="1">
+        开启增量同步追踪
+      </label>
+    </div>
+
+    <button type="submit" class="btn btn-primary">确认并批量入队收割</button>
+  </form>
+</div>
+{{end}}
+{{end}}

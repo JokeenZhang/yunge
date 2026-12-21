@@ -9,7 +9,20 @@
     <button type="button" id="mode-md-btn" class="btn btn-sm active">纯净图文</button>
     <button type="button" id="mode-clean-btn" class="btn btn-sm">语义原貌</button>
   </div>
-  <div style="display:flex; gap:8px; align-items:center;">
+  <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+    <a class="btn btn-sm" href="/api/v1/articles/{{.Article.ID}}/export?format=zip">导出 ZIP</a>
+    <form method="post" action="/articles/{{.Article.ID}}/check-origin">
+      <button type="submit" class="btn btn-sm">检测存活</button>
+    </form>
+    <form method="post" action="/articles/{{.Article.ID}}/recapture">
+      <button type="submit" class="btn btn-sm">重抓</button>
+    </form>
+    {{if .RendererEnabled}}
+    <form method="post" action="/articles/{{.Article.ID}}/recapture">
+      <input type="hidden" name="engine" value="browser">
+      <button type="submit" class="btn btn-sm">L2 浏览器重抓</button>
+    </form>
+    {{end}}
     <a class="btn btn-sm" href="{{.Article.OriginalURL}}" target="_blank" rel="noopener noreferrer">打开原站</a>
     <form method="post" action="/articles/{{.Article.ID}}/update">
       <input type="hidden" name="action" value="toggle_star">
@@ -30,9 +43,7 @@
         {{if .Article.PublishedAt}}<span>发布：{{shortDate .Article.PublishedAt}}</span>{{end}}
         <span>字数：{{.Article.WordCount}}</span>
         <span class="badge">{{archiveLabel .Article.ArchiveStatus}}</span>
-        {{if or (eq .Article.OriginStatus "dead_404") (eq .Article.OriginStatus "dead_dns")}}
-        <span class="badge badge-danger">原站已失联</span>
-        {{end}}
+        <span class="badge">{{originLabel .Article.OriginStatus}}</span>
       </div>
       <div class="reader-body">
         {{.BodyHTML}}

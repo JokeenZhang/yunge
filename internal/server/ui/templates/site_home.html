@@ -1,0 +1,62 @@
+{{define "content"}}
+{{if .Flash}}
+<div class="flash">{{.Flash}}</div>
+{{end}}
+
+<div class="card">
+  <div class="topbar" style="margin-bottom:8px;">
+    <div style="display:flex; align-items:center; gap:10px;">
+      {{if .Site.FaviconBlobSHA256}}
+      <img src="/api/v1/sites/{{.Site.ID}}/favicon" alt="" style="width:28px; height:28px; border-radius:6px;">
+      {{end}}
+      <div>
+        <h2 style="margin:0; font-size:20px;">{{.Site.Title}}</h2>
+        <div class="muted" style="font-size:12px;">
+          <a href="{{.Site.BaseURL}}" target="_blank" rel="noopener noreferrer" style="text-decoration:underline;">{{.Site.BaseURL}}</a>
+          · 已归档 {{.Site.ArticleCount}} 篇
+          {{if .Site.LastDiscoveredAt}}· 上次发现 {{shortDate .Site.LastDiscoveredAt}}{{end}}
+        </div>
+      </div>
+    </div>
+    <div style="display:flex; gap:8px; flex-wrap:wrap;">
+      <form method="post" action="/sites/{{.Site.ID}}/sync">
+        <button type="submit" class="btn btn-sm btn-primary">增量检查新文章</button>
+      </form>
+      <a class="btn btn-sm" href="/api/v1/sites/{{.Site.ID}}/export?format=zip">导出整站 ZIP</a>
+      <a class="btn btn-sm" href="/manage">规则管理</a>
+    </div>
+  </div>
+
+  <form method="get" action="/sites/{{.Site.ID}}" style="display:flex; gap:8px; flex-wrap:wrap; margin-top:10px;">
+    <input type="text" name="q" value="{{.SearchQ}}" placeholder="在当前博主文章内搜索…" style="max-width:280px;">
+    <button type="submit" class="btn btn-sm">筛选</button>
+    <a class="btn btn-sm {{if eq .Filter ""}}active{{end}}" href="/sites/{{.Site.ID}}">全部</a>
+    <a class="btn btn-sm {{if eq .Filter "starred"}}active{{end}}" href="/sites/{{.Site.ID}}?filter=starred">仅看星标</a>
+    <a class="btn btn-sm {{if eq .Filter "unread"}}active{{end}}" href="/sites/{{.Site.ID}}?filter=unread">仅看未读</a>
+  </form>
+</div>
+
+{{range .Years}}
+<div class="card" style="padding:0;">
+  <div style="padding:10px 16px; border-bottom:1px solid var(--border); font-weight:700; font-size:14px;">{{.Year}}</div>
+  {{range .Articles}}
+  <a class="article-card" href="/articles/{{.ID}}">
+    <div class="article-title">
+      {{if .IsStarred}}<span class="badge badge-star">★</span> {{end}}
+      {{.Title}}
+    </div>
+    <div class="meta-row">
+      {{if .PublishedAt}}<span>{{shortDate .PublishedAt}}</span>{{else}}<span>{{shortDate .CreatedAt}}</span>{{end}}
+      <span>{{.WordCount}} 字</span>
+      <span class="badge">{{readLabel .ReadStatus}}</span>
+      {{if or (eq .OriginStatus "dead_404") (eq .OriginStatus "dead_dns")}}
+      <span class="badge badge-danger">原站已失联</span>
+      {{end}}
+    </div>
+  </a>
+  {{end}}
+</div>
+{{else}}
+<div class="card empty-state">该博主暂无归档文章，可点击上方「增量检查新文章」开始收割。</div>
+{{end}}
+{{end}}

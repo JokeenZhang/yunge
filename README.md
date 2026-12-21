@@ -1,17 +1,16 @@
 # 芸阁 (Yunge)
 
-面向 NAS 自托管、纯 Go（`CGO_ENABLED=0`）构建的独立个人博客剪藏与离线归档系统。
+面向 NAS 自托管、纯 Go（`CGO_ENABLED=0`）构建的独立个人博客批量剪藏与离线归档系统。
 
 ## 核心特性
 
-- **文件系统为第一真相源**：每篇文章以固定 4 层目录明文落盘为 `article.md`（带 YAML Frontmatter）、去毒语义正文 `clean.html` 与 `meta.json`，所有图片经全局 CAS 内容寻址池（`_blobs/xx/yy/<sha256>.<ext>`）去重存储；SQLite 索引可随时通过 `yunge rebuild-index` 无损重建。
-- **低内存稳跑**：双 SQLite（`meta.sqlite` + `search.sqlite` FTS5 trigram）显式限制页缓存，配合 `GOMEMLIMIT=384MiB`、`GOGC=50` 及短生命周期 `cwebp`/`gif2webp` 子进程转码，日常阅读常驻内存极低。
-- **安全防线**：Socket 级 `net.Dialer.Control` 防 SSRF（防 DNS Rebinding）、逐跳重定向校验、HTML/SVG 去毒、响应体与解压炸弹限制、图片像素炸弹预检，以及 `clean.html` 预览强制 CSP `sandbox`。
-- **100% 离线 Web UI**：全部 CSS/JS 静态资源经 `go:embed` 内嵌，无外部 CDN 依赖；内置智能视图、博主分组、专题合集、标签、全文检索、双模式阅读器（纯净图文 / 语义原貌）、星标/阅读状态与个人批注同步。
+- **文件系统为第一真相源**：每篇文章以固定 4 层目录明文落盘为 `article.md`（带 YAML Frontmatter）、去毒语义正文 `clean.html` 与 `meta.json`，所有图片经全局 CAS 内容寻址池（`_blobs/xx/yy/<sha256>.<ext>`）去重存储；SQLite 索引可随时通过 `yunge rebuild-index`（含热层与冷层 `.vpack`）无损重建。
+- **整站历史发现与 GitHub 仓库适配**：支持 Sitemap（递归含 `.xml.gz`）→ 同域名归档分页 → RSS/Atom 三级探测，内置路径前缀聚类 Dry-Run 筛选与本地化 Favicon；对 GitHub 仓库主页（如 `github.com/owner/repo/tree/master`）自动识别 `article.markdown-body` 并批量发现仓库内全部 Markdown 文档。
+- **三级获取与质量门禁**：L1 静态直抓（`Referer` 401/403 剥离重试）→ 质量门禁自动降级 L2 隔离 Playwright 渲染容器（`renderer/`，拦截图片二进制流零二次请求）→ L3 Chrome Manifest V3 扩展直推（`extension/`，对接 `/api/v1/ingest/clip`）。
+- **低内存稳跑与冷层治理**：双 SQLite（`meta.sqlite` + `search.sqlite` FTS5 trigram）显式限制页缓存，配合 `GOMEMLIMIT=384MiB`、`GOGC=50` 及短生命周期 `cwebp`/`gif2webp` 子进程；支持 `yunge pack-cold` 按站/年将旧文章打包为 O(1) 随机读取的 Zstd `.vpack` 及 `yunge gc` 离线 CAS 回收。
+- **安全防线与 100% 离线 Web UI**：Socket 级 `net.Dialer.Control` 防 SSRF（防 DNS Rebinding）、逐跳重定向校验、HTML/XML SVG 去毒、响应/解压/像素炸弹限制、`clean.html` CSP 沙箱预览、零外链 CDN 内嵌 UI（智能视图、博主分组与专属时间轴主页、专题合集、双模式阅读器、便携 ZIP 导出、书签导入）。
 
-## 快速开始
-
-### CLI 子命令
+## CLI 子命令
 
 ```bash
 # 启动 Web UI + REST API + 抓取队列 + FTS5 异步索引器
@@ -20,32 +19,34 @@ YUNGE_API_TOKEN=change-me ./yunge serve
 # 立即剪藏单篇文章
 ./yunge capture https://example.com/posts/hello
 
-# 仅依据 vault/ 目录无损重建 meta.sqlite 与 search.sqlite
+# 对博客主页或 GitHub 仓库执行 Dry-Run 发现
+./yunge discover https://github.com/leavesczy/AndroidGuide/tree/master
+
+# 无损重建 meta.sqlite 与 search.sqlite（临时库构建完原子替换）
 ./yunge rebuild-index
 
-# 探测本机 /healthz（供 Docker healthcheck 使用）
+# 冷归档打包（默认超过 90 天）
+./yunge pack-cold -days 90 -dry-run
+
+# 离线 CAS 垃圾回收
+./yunge gc -grace-hours 24 -dry-run
+
+# 从 Netscape bookmarks.html 导入待抓队列
+./yunge import-bookmarks bookmarks.html
+
+# 探测本机 /healthz（Docker healthcheck）
 ./yunge healthcheck
 ```
 
-### 环境变量
+## 部署
 
-| 变量 | 默认值 | 说明 |
-| :--- | :--- | :--- |
-| `YUNGE_LISTEN_ADDR` | `:8080` | HTTP 监听地址 |
-| `YUNGE_DB_DIR` | `./data/db` | `meta.sqlite` 与 `search.sqlite` 目录（建议放本地 SSD） |
-| `YUNGE_DATA_DIR` | `./data/vault` | 归档 `vault/` 目录 |
-| `YUNGE_API_TOKEN` | 空（仅本地开发免鉴权） | Bearer Token 与 Web UI 登录密码 |
-| `YUNGE_WORKERS` | `2` | 抓取队列并发 Worker 数（单域名硬锁并发=1） |
-| `YUNGE_LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
-| `YUNGE_LOG_FORMAT` | `text` | `text` / `json` |
-| `YUNGE_LOG_FILE` | 空 | 可选日志文件轮转路径（10 MB × 3） |
-| `YUNGE_CWEBP_PATH` | `cwebp` | 可选 `cwebp` 路径（缺失时平滑降级保留原图） |
-| `YUNGE_GIF2WEBP_PATH` | `gif2webp` | 可选 `gif2webp` 路径 |
-| `YUNGE_CONFIG_FILE` | 空 | 可选 YAML 配置文件路径 |
+参考 [deploy/Dockerfile](deploy/Dockerfile)、[deploy/docker-compose.yml](deploy/docker-compose.yml)（Playwright 渲染容器位于 `profiles: ["browser"]`）以及 [extension/README.md](extension/README.md)。
 
-### Docker 部署
-
-参考 [deploy/Dockerfile](deploy/Dockerfile) 与 [deploy/docker-compose.yml](deploy/docker-compose.yml)。镜像内置 `libwebp-tools`，默认以非 root UID `1000:1000`、只读根文件系统及 `cap_drop: ALL` 运行。
+```bash
+docker compose -f deploy/docker-compose.yml up -d
+# 按需启用 L2 浏览器渲染容器
+docker compose -f deploy/docker-compose.yml --profile browser up -d
+```
 
 ## 开发与测试
 

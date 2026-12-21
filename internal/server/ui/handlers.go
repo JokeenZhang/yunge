@@ -15,10 +15,13 @@ import (
 	"unicode/utf8"
 
 	"github.com/yunge-org/yunge/internal/capture"
+	"github.com/yunge-org/yunge/internal/connectors"
 	"github.com/yunge-org/yunge/internal/db/meta"
 	"github.com/yunge-org/yunge/internal/db/search"
+	"github.com/yunge-org/yunge/internal/discovery"
 	"github.com/yunge-org/yunge/internal/logging"
 	"github.com/yunge-org/yunge/internal/queue"
+	"github.com/yunge-org/yunge/internal/security"
 	"github.com/yunge-org/yunge/internal/vault"
 )
 
@@ -31,6 +34,8 @@ type Handler struct {
 	searchDB    *search.DB
 	scheduler   *queue.Scheduler
 	runner      *queue.Runner
+	pipeline    *capture.Pipeline
+	discovery   *discovery.Engine
 	vaultDir    string
 	authEnabled bool
 	logger      *slog.Logger
@@ -64,12 +69,20 @@ type SearchItem struct {
 	Snippet template.HTML
 }
 
+// YearGroup groups a blogger's articles under a publication year heading.
+type YearGroup struct {
+	Year     string
+	Articles []meta.Article
+}
+
 // NewHandler parses embedded HTML templates and configures static asset serving.
 func NewHandler(
 	metaDB *meta.DB,
 	searchDB *search.DB,
 	scheduler *queue.Scheduler,
 	runner *queue.Runner,
+	pipeline *capture.Pipeline,
+	disc *discovery.Engine,
 	vaultDir string,
 	authEnabled bool,
 	logger *slog.Logger,
@@ -119,9 +132,23 @@ func NewHandler(
 				return "待处理"
 			}
 		},
+		"originLabel": func(status string) string {
+			switch status {
+			case "alive":
+				return "原站可访问"
+			case "redirected":
+				return "原站已重定向"
+			case "dead_404":
+				return "原站已失联 (404)"
+			case "dead_dns":
+				return "原站域名失效"
+			default:
+				return "未检测"
+			}
+		},
 	}
 
-	pages := []string{"list.html", "article.html", "jobs.html", "sites.html", "login.html"}
+	pages := []string{"list.html", "article.html", "jobs.html", "sites.html", "site_home.html", "discover.html", "import.html", "login.html"}
 	tmpls := make(map[string]*template.Template, len(pages))
 	for _, p := range pages {
 		files := []string{"templates/layout.html", "templates/" + p}
@@ -145,6 +172,8 @@ func NewHandler(
 		searchDB:    searchDB,
 		scheduler:   scheduler,
 		runner:      runner,
+		pipeline:    pipeline,
+		discovery:   disc,
 		vaultDir:    vaultDir,
 		authEnabled: authEnabled,
 		logger:      logger,
@@ -230,7 +259,6 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			for _, a := range arts {
-				// FTS snippet() escapes content and wraps matches with <mark>.
 				items = append(items, SearchItem{
 					Article: a,
 					Snippet: template.HTML(sanitizeSnippetHTML(snips[a.ID])),
@@ -310,6 +338,248 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// SiteHomePage renders the dedicated blogger timeline page (/sites/{id}).
+func (h *Handler) SiteHomePage(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := r.PathValue("id")
+	site, err := h.metaDB.GetSite(ctx, id)
+	if errors.Is(err, meta.ErrNotFound) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	filter := strings.TrimSpace(r.URL.Query().Get("filter"))
+
+	f := meta.ArticleFilter{
+		SiteID:    site.ID,
+		QueryLike: q,
+		Limit:     100,
+	}
+	if filter == "starred" {
+		b := true
+		f.IsStarred = &b
+	} else if filter == "unread" {
+		f.ReadStatus = "unread"
+	}
+
+	page, err := h.metaDB.ListArticles(ctx, f)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+
+	// Group articles by publication year (fallback created_at).
+	var yearOrder []string
+	byYear := make(map[string][]meta.Article)
+	for _, a := range page.Items {
+		yr := "未标注日期"
+		src := a.PublishedAt
+		if src == "" {
+			src = a.CreatedAt
+		}
+		if len(src) >= 4 {
+			yr = src[:4]
+		}
+		if _, ok := byYear[yr]; !ok {
+			yearOrder = append(yearOrder, yr)
+		}
+		byYear[yr] = append(byYear[yr], a)
+	}
+	years := make([]YearGroup, 0, len(yearOrder))
+	for _, yr := range yearOrder {
+		years = append(years, YearGroup{Year: yr, Articles: byYear[yr]})
+	}
+
+	sidebar, err := h.buildSidebar(ctx, "", site.ID, "", "")
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	groups, _ := h.metaDB.ListSiteGroups(ctx)
+
+	h.exec(w, "site_home.html", map[string]any{
+		"Title":   site.Title + " · 芸阁",
+		"Sidebar": sidebar,
+		"Site":    site,
+		"Groups":  groups,
+		"Years":   years,
+		"SearchQ": q,
+		"Filter":  filter,
+		"Flash":   strings.TrimSpace(r.URL.Query().Get("msg")),
+	})
+}
+
+// SiteSyncSubmit handles POST /sites/{id}/sync triggering incremental site discovery.
+func (h *Handler) SiteSyncSubmit(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	site, err := h.metaDB.GetSite(r.Context(), id)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	job, err := h.scheduler.Enqueue(r.Context(), "discover_site", site.BaseURL, site.ID, "", queue.PrioritySiteHarvest)
+	if err != nil {
+		http.Redirect(w, r, "/sites/"+id+"?msg="+urlQueryEscape("触发同步失败："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	if h.runner != nil {
+		h.runner.NotifyJob()
+	}
+	http.Redirect(w, r, "/sites/"+id+"?msg="+urlQueryEscape(fmt.Sprintf("已加入增量发现任务 #%d", job.ID)), http.StatusSeeOther)
+}
+
+// DiscoverPage renders the Dry-Run whole-site or GitHub repo discovery wizard.
+func (h *Handler) DiscoverPage(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	sidebar, err := h.buildSidebar(ctx, "discover", "", "", "")
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	batchID := strings.TrimSpace(r.URL.Query().Get("batch_id"))
+	var batch *meta.DiscoveryBatchView
+	if batchID != "" {
+		if view, bErr := h.metaDB.GetDiscoveryBatch(ctx, batchID, false); bErr == nil {
+			batch = &view
+		}
+	}
+	groups, _ := h.metaDB.ListSiteGroups(ctx)
+	defaultSelector := ""
+	if batch != nil {
+		defaultSelector = batch.Site.Config.ContentSelector
+		if defaultSelector == "" {
+			defaultSelector = capture.DefaultContentSelector(batch.Site.Host)
+		}
+	}
+
+	h.exec(w, "discover.html", map[string]any{
+		"Title":           "整站历史发现 · 芸阁",
+		"Sidebar":         sidebar,
+		"Batch":           batch,
+		"Groups":          groups,
+		"DefaultSelector": defaultSelector,
+		"Flash":           strings.TrimSpace(r.URL.Query().Get("msg")),
+		"FlashError":      strings.TrimSpace(r.URL.Query().Get("err")),
+	})
+}
+
+// DiscoverSubmit handles POST /discover running Dry-Run discovery.
+func (h *Handler) DiscoverSubmit(w http.ResponseWriter, r *http.Request) {
+	if h.discovery == nil {
+		http.Redirect(w, r, "/discover?err="+urlQueryEscape("发现引擎未初始化"), http.StatusSeeOther)
+		return
+	}
+	_ = r.ParseForm()
+	entryURL := strings.TrimSpace(r.FormValue("url"))
+	view, err := h.discovery.Discover(r.Context(), entryURL)
+	if err != nil {
+		http.Redirect(w, r, "/discover?err="+urlQueryEscape("发现失败："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, "/discover?batch_id="+urlQueryEscape(view.BatchID)+"&msg="+urlQueryEscape(fmt.Sprintf("共发现 %d 个候选链接，请勾选前缀并确认入队", view.Total)), http.StatusSeeOther)
+}
+
+// DiscoverCommitSubmit handles POST /discover/{batch_id}/commit.
+func (h *Handler) DiscoverCommitSubmit(w http.ResponseWriter, r *http.Request) {
+	batchID := r.PathValue("batch_id")
+	_ = r.ParseForm()
+	prefixes := r.Form["prefixes"]
+	res, err := h.discovery.Commit(r.Context(), batchID, discovery.CommitRequest{
+		SelectedPrefixes: prefixes,
+		IncludeRegex:     strings.TrimSpace(r.FormValue("include_regex")),
+		ExcludeRegex:     strings.TrimSpace(r.FormValue("exclude_regex")),
+		GroupID:          strings.TrimSpace(r.FormValue("group_id")),
+		Title:            strings.TrimSpace(r.FormValue("title")),
+		ContentSelector:  strings.TrimSpace(r.FormValue("content_selector")),
+		SyncEnabled:      r.FormValue("sync_enabled") == "1",
+	})
+	if err != nil {
+		http.Redirect(w, r, "/discover?batch_id="+urlQueryEscape(batchID)+"&err="+urlQueryEscape("提交失败："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	if h.runner != nil && res.EnqueuedCount > 0 {
+		h.runner.NotifyJob()
+	}
+	http.Redirect(w, r, "/sites/"+res.SiteID+"?msg="+urlQueryEscape(fmt.Sprintf("已批量入队 %d 篇文章（跳过 %d）", res.EnqueuedCount, res.SkippedCount)), http.StatusSeeOther)
+}
+
+// ImportPage renders the Netscape bookmarks.html and Linkding import UI.
+func (h *Handler) ImportPage(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	sidebar, err := h.buildSidebar(ctx, "import", "", "", "")
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	h.exec(w, "import.html", map[string]any{
+		"Title":      "书签导入 · 芸阁",
+		"Sidebar":    sidebar,
+		"Flash":      strings.TrimSpace(r.URL.Query().Get("msg")),
+		"FlashError": strings.TrimSpace(r.URL.Query().Get("err")),
+	})
+}
+
+// ImportBookmarksSubmit handles POST /import/bookmarks.
+func (h *Handler) ImportBookmarksSubmit(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, security.MaxHTMLBytes)
+	if err := r.ParseMultipartForm(4 << 20); err != nil {
+		http.Redirect(w, r, "/import?err="+urlQueryEscape("上传格式错误"), http.StatusSeeOther)
+		return
+	}
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}()
+	file, _, err := r.FormFile("file")
+	if err != nil {
+		http.Redirect(w, r, "/import?err="+urlQueryEscape("请选择 bookmarks.html 文件"), http.StatusSeeOther)
+		return
+	}
+	defer func() { _ = file.Close() }()
+	items, err := connectors.ParseNetscapeBookmarks(file)
+	if err != nil {
+		http.Redirect(w, r, "/import?err="+urlQueryEscape(err.Error()), http.StatusSeeOther)
+		return
+	}
+	queued := 0
+	for _, it := range items {
+		if _, err := h.scheduler.Enqueue(r.Context(), "capture_static", it.URL, "", "", queue.PrioritySiteHarvest); err == nil {
+			queued++
+		}
+	}
+	if h.runner != nil && queued > 0 {
+		h.runner.NotifyJob()
+	}
+	http.Redirect(w, r, "/import?msg="+urlQueryEscape(fmt.Sprintf("已解析 %d 条书签，入队 %d 篇", len(items), queued)), http.StatusSeeOther)
+}
+
+// ImportLinkdingSubmit handles POST /import/linkding.
+func (h *Handler) ImportLinkdingSubmit(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	baseURL := strings.TrimSpace(r.FormValue("base_url"))
+	token := strings.TrimSpace(r.FormValue("api_token"))
+	items, err := connectors.FetchLinkdingBookmarks(r.Context(), baseURL, token, nil)
+	if err != nil {
+		http.Redirect(w, r, "/import?err="+urlQueryEscape("拉取 Linkding 失败："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	queued := 0
+	for _, it := range items {
+		if _, err := h.scheduler.Enqueue(r.Context(), "capture_static", it.URL, "", "", queue.PrioritySiteHarvest); err == nil {
+			queued++
+		}
+	}
+	if h.runner != nil && queued > 0 {
+		h.runner.NotifyJob()
+	}
+	http.Redirect(w, r, "/import?msg="+urlQueryEscape(fmt.Sprintf("已从 Linkding 拉取 %d 条书签，入队 %d 篇", len(items), queued)), http.StatusSeeOther)
+}
+
 // CaptureSubmit handles quick URL submission from the Web UI top bar.
 func (h *Handler) CaptureSubmit(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
@@ -371,15 +641,57 @@ func (h *Handler) ArticlePage(w http.ResponseWriter, r *http.Request) {
 		h.logger.Warn("list collections for article sidebar failed", "err", err)
 	}
 	h.exec(w, "article.html", map[string]any{
-		"Title":       art.Title + " · 芸阁",
-		"Sidebar":     sidebar,
-		"Article":     art,
-		"BodyHTML":    renderedHTML,
-		"TOC":         toc,
-		"CleanURL":    "/vault/clean/" + art.ID + "/a/b/clean.html",
-		"Collections": allCols,
-		"Flash":       strings.TrimSpace(r.URL.Query().Get("msg")),
+		"Title":           art.Title + " · 芸阁",
+		"Sidebar":         sidebar,
+		"Article":         art,
+		"BodyHTML":        renderedHTML,
+		"TOC":             toc,
+		"CleanURL":        "/vault/clean/" + art.ID + "/a/b/clean.html",
+		"Collections":     allCols,
+		"RendererEnabled": h.pipeline != nil && h.pipeline.RendererEnabled(),
+		"Flash":           strings.TrimSpace(r.URL.Query().Get("msg")),
 	})
+}
+
+// RecaptureSubmit handles POST /articles/{id}/recapture from the reader page.
+func (h *Handler) RecaptureSubmit(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	art, err := h.metaDB.GetArticle(r.Context(), id)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	_ = r.ParseForm()
+	jobType := "capture_static"
+	label := "已加入重新抓取队列"
+	if r.FormValue("engine") == "browser" {
+		jobType = "capture_browser"
+		label = "已加入 L2 浏览器重抓队列"
+	}
+	if _, err := h.scheduler.Enqueue(r.Context(), jobType, art.CanonicalURL, art.SiteID, art.ID, queue.PriorityManual); err != nil {
+		http.Redirect(w, r, "/articles/"+id+"?msg="+urlQueryEscape("重抓入队失败："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	if h.runner != nil {
+		h.runner.NotifyJob()
+	}
+	http.Redirect(w, r, "/articles/"+id+"?msg="+urlQueryEscape(label), http.StatusSeeOther)
+}
+
+// CheckOriginSubmit handles POST /articles/{id}/check-origin from the reader page.
+func (h *Handler) CheckOriginSubmit(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	art, err := h.metaDB.GetArticle(r.Context(), id)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	status, code, _ := h.pipeline.CheckOrigin(r.Context(), art.OriginalURL)
+	_ = h.metaDB.UpdateArticleOriginStatus(r.Context(), art.ID, status, meta.NowRFC3339())
+	if updated, gErr := h.metaDB.GetArticle(r.Context(), art.ID); gErr == nil {
+		_ = vault.SyncArticleMeta(h.vaultDir, updated)
+	}
+	http.Redirect(w, r, "/articles/"+id+"?msg="+urlQueryEscape(fmt.Sprintf("原站检测结果：%s (HTTP %d)", status, code)), http.StatusSeeOther)
 }
 
 // ArticleUpdate handles POST /articles/{id}/update from the reader sidebar form.
@@ -534,18 +846,25 @@ func (h *Handler) CreateCollectionSubmit(w http.ResponseWriter, r *http.Request)
 func (h *Handler) UpdateSiteSubmit(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	_ = r.ParseForm()
-	title := strings.TrimSpace(r.FormValue("title"))
-	mode := strings.TrimSpace(r.FormValue("mode"))
-	groupID := strings.TrimSpace(r.FormValue("group_id"))
-	selector := strings.TrimSpace(r.FormValue("content_selector"))
-
 	existing, err := h.metaDB.GetSite(r.Context(), id)
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
+
+	title := existing.Title
+	if v := strings.TrimSpace(r.FormValue("title")); v != "" {
+		title = v
+	}
+	mode := existing.Mode
+	if v := strings.TrimSpace(r.FormValue("mode")); v == "adhoc" || v == "tracked" {
+		mode = v
+	}
+	groupID := strings.TrimSpace(r.FormValue("group_id"))
 	cfg := existing.Config
-	cfg.ContentSelector = selector
+	if _, ok := r.Form["content_selector"]; ok {
+		cfg.ContentSelector = strings.TrimSpace(r.FormValue("content_selector"))
+	}
 
 	updated, err := h.metaDB.UpdateSite(r.Context(), id, meta.SitePatch{
 		Title:   &title,
@@ -566,7 +885,11 @@ func (h *Handler) UpdateSiteSubmit(w http.ResponseWriter, r *http.Request) {
 	if err := vault.SyncSiteMeta(h.vaultDir, updated, gName, gIcon); err != nil {
 		h.logger.Error("sync site.json failed", "site_id", id, "err", err)
 	}
-	http.Redirect(w, r, "/manage?msg="+urlQueryEscape("已更新博主设置"), http.StatusSeeOther)
+	ret := strings.TrimSpace(r.FormValue("return_to"))
+	if ret == "" || !strings.HasPrefix(ret, "/") || strings.HasPrefix(ret, "//") || strings.HasPrefix(ret, "/\\") {
+		ret = "/manage"
+	}
+	http.Redirect(w, r, ret+"?msg="+urlQueryEscape("已更新博主设置"), http.StatusSeeOther)
 }
 
 func (h *Handler) buildSidebar(ctx context.Context, view, siteID, colID, tag string) (SidebarData, error) {

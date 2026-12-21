@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,8 +12,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/yunge-org/yunge/internal/capture"
 	"github.com/yunge-org/yunge/internal/db/meta"
 	"github.com/yunge-org/yunge/internal/db/search"
+	"github.com/yunge-org/yunge/internal/discovery"
+	"github.com/yunge-org/yunge/internal/media"
 	"github.com/yunge-org/yunge/internal/queue"
 	"github.com/yunge-org/yunge/internal/vault"
 )
@@ -37,7 +41,10 @@ func newTestServer(t *testing.T, token string) (*Server, *meta.DB, *search.DB, s
 		_ = metaDB.Close()
 	})
 	sched := queue.NewScheduler(metaDB)
-	srv, err := New(metaDB, searchDB, sched, nil, vaultDir, token, nil)
+	store := media.NewStore(vaultDir, metaDB, media.NewTranscoder("missing", "missing", nil), nil)
+	pipeline := capture.NewPipeline(vaultDir, metaDB, store, "", "YungeTest/1.0", nil)
+	disc := discovery.NewEngine(metaDB, store, sched, vaultDir, "YungeTest/1.0", nil)
+	srv, err := New(metaDB, searchDB, sched, nil, pipeline, disc, vaultDir, token, nil)
 	if err != nil {
 		t.Fatalf("new server: %v", err)
 	}
@@ -246,5 +253,39 @@ func TestAuthHealthzAndAPI(t *testing.T) {
 	}
 	if !strings.Contains(uiRec.Body.String(), "Intro") {
 		t.Fatalf("ui article page missing rendered heading")
+	}
+
+	// Blogger dedicated home page renders cleanly.
+	siteReq := httptest.NewRequest(http.MethodGet, "/sites/"+site.ID, nil)
+	siteReq.Header.Set("Authorization", "Bearer secret-token-123")
+	siteRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(siteRec, siteReq)
+	if siteRec.Code != http.StatusOK || !strings.Contains(siteRec.Body.String(), "Hello Yunge") {
+		t.Fatalf("site home page failed: status=%d", siteRec.Code)
+	}
+
+	// Portable ZIP export returns application/zip payload.
+	expReq := httptest.NewRequest(http.MethodGet, "/api/v1/articles/"+art.ID+"/export?format=zip", nil)
+	expReq.Header.Set("Authorization", "Bearer secret-token-123")
+	expRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(expRec, expReq)
+	if expRec.Code != http.StatusOK || !strings.Contains(expRec.Header().Get("Content-Type"), "application/zip") {
+		t.Fatalf("article zip export failed: status=%d ct=%q", expRec.Code, expRec.Header().Get("Content-Type"))
+	}
+
+	// L3 extension multipart clip ingest endpoint.
+	var mp bytes.Buffer
+	mw := multipart.NewWriter(&mp)
+	_ = mw.WriteField("url", "https://clip.example.com/post")
+	_ = mw.WriteField("title", "Clipped Post")
+	_ = mw.WriteField("html", `<html><body><article><p>`+strings.Repeat("Extension clipped content paragraph. ", 8)+`</p></article></body></html>`)
+	_ = mw.Close()
+	clipReq := httptest.NewRequest(http.MethodPost, "/api/v1/ingest/clip", &mp)
+	clipReq.Header.Set("Authorization", "Bearer secret-token-123")
+	clipReq.Header.Set("Content-Type", mw.FormDataContentType())
+	clipRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(clipRec, clipReq)
+	if clipRec.Code != http.StatusCreated {
+		t.Fatalf("clip ingest failed: status=%d body=%s", clipRec.Code, clipRec.Body.String())
 	}
 }

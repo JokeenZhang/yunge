@@ -16,8 +16,10 @@ import (
 
 	"github.com/yunge-org/yunge/internal/capture"
 	"github.com/yunge-org/yunge/internal/config"
+	"github.com/yunge-org/yunge/internal/connectors"
 	"github.com/yunge-org/yunge/internal/db/meta"
 	"github.com/yunge-org/yunge/internal/db/search"
+	"github.com/yunge-org/yunge/internal/discovery"
 	"github.com/yunge-org/yunge/internal/logging"
 	"github.com/yunge-org/yunge/internal/media"
 	"github.com/yunge-org/yunge/internal/queue"
@@ -39,8 +41,16 @@ func main() {
 		err = runServe(args)
 	case "capture":
 		err = runCapture(args)
+	case "discover":
+		err = runDiscover(args)
 	case "rebuild-index":
 		err = runRebuildIndex(args)
+	case "gc":
+		err = runGC(args)
+	case "pack-cold":
+		err = runPackCold(args)
+	case "import-bookmarks":
+		err = runImportBookmarks(args)
 	case "healthcheck":
 		err = runHealthcheck(args)
 	case "-h", "--help", "help":
@@ -61,10 +71,14 @@ func printUsage() {
 	fmt.Println("Usage: yunge <command> [flags]")
 	fmt.Println()
 	fmt.Println("Commands:")
-	fmt.Println("  serve          Start the web UI, REST API, capture workers, and FTS5 indexer")
-	fmt.Println("  capture <url>  Capture a single article immediately via L1 static pipeline")
-	fmt.Println("  rebuild-index  Rebuild meta.sqlite and search.sqlite from vault/ files")
-	fmt.Println("  healthcheck    Probe local /healthz endpoint (for Docker healthcheck)")
+	fmt.Println("  serve              Start Web UI, REST API, capture workers, and FTS5 indexer")
+	fmt.Println("  capture <url>      Capture a single article immediately via L1 static pipeline")
+	fmt.Println("  discover <url>     Run Dry-Run site or GitHub repo article discovery")
+	fmt.Println("  rebuild-index      Rebuild meta.sqlite and search.sqlite from vault/ (hot + cold)")
+	fmt.Println("  gc                 Garbage-collect unreferenced CAS blobs under vault/_blobs/")
+	fmt.Println("  pack-cold          Pack older hot articles into seekable Zstd .vpack cold storage")
+	fmt.Println("  import-bookmarks   Enqueue URLs from a Netscape bookmarks.html file")
+	fmt.Println("  healthcheck        Probe local /healthz endpoint (for Docker healthcheck)")
 }
 
 func loadRuntime(configFile string) (config.Config, *slog.Logger, io.Closer, error) {
@@ -114,15 +128,37 @@ func runServe(args []string) error {
 	mediaStore := media.NewStore(cfg.DataDir, metaDB, transcoder, logger)
 	pipeline := capture.NewPipeline(cfg.DataDir, metaDB, mediaStore, cfg.RendererURL, cfg.UserAgent, logger)
 	sched := queue.NewScheduler(metaDB)
+	disc := discovery.NewEngine(metaDB, mediaStore, sched, cfg.DataDir, cfg.UserAgent, logger)
 	runner := queue.NewRunner(sched, pipeline, metaDB, searchDB, cfg.DataDir, cfg.Workers, logger)
 	pipeline.SetOnArchived(runner.NotifyFTS)
+
+	// Wire discover_site background jobs so incremental sync auto-enqueues new articles.
+	runner.SetDiscoverFunc(func(ctx context.Context, targetURL, siteID string) (int, error) {
+		view, dErr := disc.Discover(ctx, targetURL)
+		if dErr != nil {
+			return 0, dErr
+		}
+		if siteID != "" {
+			if s, sErr := metaDB.GetSite(ctx, siteID); sErr == nil && s.SyncEnabled {
+				res, cErr := disc.Commit(ctx, view.BatchID, discovery.CommitRequest{
+					GroupID:     s.GroupID,
+					SyncEnabled: true,
+				})
+				if cErr != nil {
+					return 0, cErr
+				}
+				return res.EnqueuedCount, nil
+			}
+		}
+		return 0, nil
+	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
 	runner.Start(ctx)
 
-	srv, err := server.New(metaDB, searchDB, sched, runner, cfg.DataDir, cfg.APIToken, logger)
+	srv, err := server.New(metaDB, searchDB, sched, runner, pipeline, disc, cfg.DataDir, cfg.APIToken, logger)
 	if err != nil {
 		stop()
 		runner.Wait()
@@ -218,6 +254,151 @@ func runCapture(args []string) error {
 	if res.QualityIssue != nil {
 		fmt.Printf("Notice:   [%s] %s\n", res.QualityIssue.Code, res.QualityIssue.Message)
 	}
+	return nil
+}
+
+func runDiscover(args []string) error {
+	fs := flag.NewFlagSet("discover", flag.ContinueOnError)
+	cfgFile := fs.String("config", "", "optional YAML config file path")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("missing target URL: yunge discover <url>")
+	}
+	targetURL := strings.TrimSpace(fs.Arg(0))
+
+	cfg, logger, closer, err := loadRuntime(*cfgFile)
+	if err != nil {
+		return err
+	}
+	if closer != nil {
+		defer func() { _ = closer.Close() }()
+	}
+	if err := vault.Init(cfg.DataDir); err != nil {
+		return err
+	}
+	metaDB, err := meta.Open(cfg.MetaDBPath())
+	if err != nil {
+		return err
+	}
+	defer func() { _ = metaDB.Close() }()
+
+	transcoder := media.NewTranscoder(cfg.CWebPPath, cfg.Gif2WebPPath, logger)
+	mediaStore := media.NewStore(cfg.DataDir, metaDB, transcoder, logger)
+	disc := discovery.NewEngine(metaDB, mediaStore, queue.NewScheduler(metaDB), cfg.DataDir, cfg.UserAgent, logger)
+
+	view, err := disc.Discover(context.Background(), targetURL)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Batch: %s\nSite:  %s (%s)\nTotal: %d candidates\n\n", view.BatchID, view.Site.Title, view.Site.SiteKey, view.Total)
+	for _, cl := range view.Clusters {
+		fmt.Printf("  %-35s total=%-4d pending=%-4d archived=%-4d default=%v\n", cl.PathPrefix, cl.TotalCount, cl.PendingCount, cl.ArchivedCount, cl.DefaultSelected)
+	}
+	return nil
+}
+
+func runGC(args []string) error {
+	fs := flag.NewFlagSet("gc", flag.ContinueOnError)
+	cfgFile := fs.String("config", "", "optional YAML config file path")
+	dryRun := fs.Bool("dry-run", false, "report unreferenced blobs without deleting")
+	graceHours := fs.Int("grace-hours", 24, "minimum blob age in hours before deletion")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, _, closer, err := loadRuntime(*cfgFile)
+	if err != nil {
+		return err
+	}
+	if closer != nil {
+		defer func() { _ = closer.Close() }()
+	}
+	metaDB, err := meta.Open(cfg.MetaDBPath())
+	if err != nil {
+		return err
+	}
+	defer func() { _ = metaDB.Close() }()
+
+	stats, err := vault.RunGC(context.Background(), cfg.DataDir, metaDB, *graceHours, *dryRun)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("GC complete (dry_run=%v): referenced=%d scanned=%d deleted=%d reclaimed_bytes=%d\n",
+		stats.DryRun, stats.ReferencedBlobs, stats.ScannedFiles, stats.DeletedFiles, stats.ReclaimedBytes)
+	return nil
+}
+
+func runPackCold(args []string) error {
+	fs := flag.NewFlagSet("pack-cold", flag.ContinueOnError)
+	cfgFile := fs.String("config", "", "optional YAML config file path")
+	dryRun := fs.Bool("dry-run", false, "report articles eligible for cold packing without modifying vault")
+	olderDays := fs.Int("days", 90, "pack hot articles older than this many days")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, _, closer, err := loadRuntime(*cfgFile)
+	if err != nil {
+		return err
+	}
+	if closer != nil {
+		defer func() { _ = closer.Close() }()
+	}
+	metaDB, err := meta.Open(cfg.MetaDBPath())
+	if err != nil {
+		return err
+	}
+	defer func() { _ = metaDB.Close() }()
+
+	stats, err := vault.PackCold(context.Background(), cfg.DataDir, metaDB, *olderDays, *dryRun)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Pack-cold complete (dry_run=%v): packs=%d packed=%d skipped=%d bytes_before=%d bytes_after=%d\n",
+		*dryRun, stats.Packs, stats.PackedCount, stats.Skipped, stats.BytesBefore, stats.BytesAfter)
+	return nil
+}
+
+func runImportBookmarks(args []string) error {
+	fs := flag.NewFlagSet("import-bookmarks", flag.ContinueOnError)
+	cfgFile := fs.String("config", "", "optional YAML config file path")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("missing path: yunge import-bookmarks <bookmarks.html>")
+	}
+	path := fs.Arg(0)
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	items, err := connectors.ParseNetscapeBookmarks(f)
+	if err != nil {
+		return err
+	}
+	cfg, _, closer, err := loadRuntime(*cfgFile)
+	if err != nil {
+		return err
+	}
+	if closer != nil {
+		defer func() { _ = closer.Close() }()
+	}
+	metaDB, err := meta.Open(cfg.MetaDBPath())
+	if err != nil {
+		return err
+	}
+	defer func() { _ = metaDB.Close() }()
+
+	sched := queue.NewScheduler(metaDB)
+	queued := 0
+	for _, it := range items {
+		if _, err := sched.Enqueue(context.Background(), "capture_static", it.URL, "", "", queue.PrioritySiteHarvest); err == nil {
+			queued++
+		}
+	}
+	fmt.Printf("Imported bookmarks: discovered=%d queued=%d\n", len(items), queued)
 	return nil
 }
 

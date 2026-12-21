@@ -4,8 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -13,12 +19,17 @@ import (
 	"unicode/utf8"
 
 	"github.com/yunge-org/yunge/internal/capture"
+	"github.com/yunge-org/yunge/internal/connectors"
 	"github.com/yunge-org/yunge/internal/db/meta"
 	"github.com/yunge-org/yunge/internal/db/search"
+	"github.com/yunge-org/yunge/internal/discovery"
 	"github.com/yunge-org/yunge/internal/logging"
 	"github.com/yunge-org/yunge/internal/queue"
+	"github.com/yunge-org/yunge/internal/security"
 	"github.com/yunge-org/yunge/internal/vault"
 )
+
+const maxClipMultipartBytes int64 = 64 << 20
 
 // Handler implements Yunge's REST API endpoints.
 type Handler struct {
@@ -26,6 +37,8 @@ type Handler struct {
 	searchDB  *search.DB
 	scheduler *queue.Scheduler
 	runner    *queue.Runner
+	pipeline  *capture.Pipeline
+	discovery *discovery.Engine
 	vaultDir  string
 	startedAt time.Time
 	logger    *slog.Logger
@@ -37,6 +50,8 @@ func NewHandler(
 	searchDB *search.DB,
 	scheduler *queue.Scheduler,
 	runner *queue.Runner,
+	pipeline *capture.Pipeline,
+	disc *discovery.Engine,
 	vaultDir string,
 	logger *slog.Logger,
 ) *Handler {
@@ -48,6 +63,8 @@ func NewHandler(
 		searchDB:  searchDB,
 		scheduler: scheduler,
 		runner:    runner,
+		pipeline:  pipeline,
+		discovery: disc,
 		vaultDir:  vaultDir,
 		startedAt: time.Now().UTC(),
 		logger:    logger,
@@ -80,6 +97,7 @@ func (h *Handler) Healthz(w http.ResponseWriter, r *http.Request) {
 			"num_gc":           ms.NumGC,
 		},
 		"goroutines": runtime.NumGoroutine(),
+		"renderer":   h.pipeline != nil && h.pipeline.RendererEnabled(),
 	})
 }
 
@@ -133,6 +151,420 @@ func (h *Handler) EnqueueArticles(w http.ResponseWriter, r *http.Request) {
 		"queued": len(jobs),
 		"jobs":   jobs,
 	})
+}
+
+var apiBlobFileRE = regexp.MustCompile(`^[0-9a-f]{64}\.[a-z0-9]{1,8}$`)
+
+// IngestClip handles POST /api/v1/ingest/clip from the L3 Chrome extension.
+func (h *Handler) IngestClip(w http.ResponseWriter, r *http.Request) {
+	if h.pipeline == nil {
+		writeError(w, http.StatusServiceUnavailable, "capture pipeline unavailable")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxClipMultipartBytes)
+	if err := r.ParseMultipartForm(16 << 20); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "clip payload too large")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "invalid multipart payload")
+		return
+	}
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}()
+	pageURL := strings.TrimSpace(r.FormValue("url"))
+	title := strings.TrimSpace(r.FormValue("title"))
+	htmlStr := r.FormValue("html")
+	if pageURL == "" || htmlStr == "" {
+		writeError(w, http.StatusBadRequest, "url and html are required")
+		return
+	}
+
+	assets := make(map[string]capture.PreloadedAsset)
+	if r.MultipartForm != nil {
+		assetURLs := r.MultipartForm.Value["asset_urls[]"]
+		files := r.MultipartForm.File["assets[]"]
+		var total int64
+		for i, fh := range files {
+			if i >= len(assetURLs) || total >= security.MaxArticleTotalBytes {
+				break
+			}
+			f, err := fh.Open()
+			if err != nil {
+				continue
+			}
+			data, err := io.ReadAll(io.LimitReader(f, security.MaxImageBytes+1))
+			_ = f.Close()
+			if err != nil || int64(len(data)) > security.MaxImageBytes {
+				continue
+			}
+			if total+int64(len(data)) > security.MaxArticleTotalBytes {
+				continue
+			}
+			total += int64(len(data))
+			assets[assetURLs[i]] = capture.PreloadedAsset{
+				Data:     data,
+				MimeType: fh.Header.Get("Content-Type"),
+			}
+		}
+	}
+
+	res, err := h.pipeline.IngestClip(r.Context(), capture.ClipIngestRequest{
+		URL:     pageURL,
+		Title:   title,
+		HTML:    htmlStr,
+		Assets:  assets,
+		StageID: meta.NewID(),
+	})
+	if err != nil {
+		h.logger.Error("clip ingest failed", "url", logging.RedactURL(pageURL), "err", err)
+		writeError(w, http.StatusBadRequest, "failed to ingest clip")
+		return
+	}
+	if h.runner != nil {
+		h.runner.NotifyFTS()
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"article": res.Article,
+	})
+}
+
+// DiscoverSite handles POST /api/v1/sites/discover for Dry-Run whole-site or GitHub repo discovery.
+func (h *Handler) DiscoverSite(w http.ResponseWriter, r *http.Request) {
+	if h.discovery == nil {
+		writeError(w, http.StatusServiceUnavailable, "discovery engine unavailable")
+		return
+	}
+	var req struct {
+		URL string `json:"url"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	view, err := h.discovery.Discover(r.Context(), req.URL)
+	if err != nil {
+		h.logger.Warn("discover failed", "url", logging.RedactURL(req.URL), "err", err)
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
+}
+
+// GetDiscoveryBatch handles GET /api/v1/sites/discover/{batch_id}.
+func (h *Handler) GetDiscoveryBatch(w http.ResponseWriter, r *http.Request) {
+	batchID := r.PathValue("batch_id")
+	if batchID == "" {
+		batchID = r.PathValue("action")
+	}
+	include := r.URL.Query().Get("include_candidates") != "0"
+	view, err := h.metaDB.GetDiscoveryBatch(r.Context(), batchID, include)
+	if errors.Is(err, meta.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "discovery batch not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load discovery batch")
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
+}
+
+// CommitDiscoveryBatch handles POST /api/v1/sites/discover/{batch_id}/commit.
+func (h *Handler) CommitDiscoveryBatch(w http.ResponseWriter, r *http.Request) {
+	if h.discovery == nil {
+		writeError(w, http.StatusServiceUnavailable, "discovery engine unavailable")
+		return
+	}
+	batchID := r.PathValue("batch_id")
+	var req discovery.CommitRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	res, err := h.discovery.Commit(r.Context(), batchID, req)
+	if errors.Is(err, meta.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "discovery batch not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if h.runner != nil && res.EnqueuedCount > 0 {
+		h.runner.NotifyJob()
+	}
+	writeJSON(w, http.StatusAccepted, res)
+}
+
+// SyncSite handles POST /api/v1/sites/{id}/sync triggering incremental discovery.
+func (h *Handler) SyncSite(w http.ResponseWriter, r *http.Request) {
+	site, err := h.metaDB.GetSite(r.Context(), r.PathValue("id"))
+	if errors.Is(err, meta.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "site not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load site")
+		return
+	}
+	job, err := h.scheduler.Enqueue(r.Context(), "discover_site", site.BaseURL, site.ID, "", queue.PrioritySiteHarvest)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to enqueue sync job")
+		return
+	}
+	if h.runner != nil {
+		h.runner.NotifyJob()
+	}
+	writeJSON(w, http.StatusAccepted, job)
+}
+
+// TestSelector handles POST /api/v1/sites/test-selector or /api/v1/sites/{id}/test-selector.
+func (h *Handler) TestSelector(w http.ResponseWriter, r *http.Request) {
+	if h.pipeline == nil {
+		writeError(w, http.StatusServiceUnavailable, "capture pipeline unavailable")
+		return
+	}
+	var req struct {
+		URL      string `json:"url"`
+		Selector string `json:"content_selector"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	preview, err := h.pipeline.TestContentSelector(r.Context(), req.URL, req.Selector)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, preview)
+}
+
+// SiteFavicon serves the localized CAS favicon stored for a site.
+func (h *Handler) SiteFavicon(w http.ResponseWriter, r *http.Request) {
+	site, err := h.metaDB.GetSite(r.Context(), r.PathValue("id"))
+	if err != nil || site.FaviconBlobSHA256 == "" {
+		http.NotFound(w, r)
+		return
+	}
+	blob, err := h.metaDB.GetBlob(r.Context(), site.FaviconBlobSHA256)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	sha := strings.ToLower(blob.SHA256)
+	ext := strings.ToLower(blob.Ext)
+	fileName := sha + "." + ext
+	if len(sha) != 64 || !apiBlobFileRE.MatchString(fileName) {
+		http.NotFound(w, r)
+		return
+	}
+	abs := filepath.Join(h.vaultDir, "_blobs", sha[:2], sha[2:4], fileName)
+	if _, err := os.Stat(abs); err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "private, max-age=604800")
+	if blob.Ext == "svg" {
+		w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'")
+	}
+	http.ServeFile(w, r, abs)
+}
+
+// RecaptureArticle handles POST /api/v1/articles/{id}/recapture (?engine=static|browser).
+func (h *Handler) RecaptureArticle(w http.ResponseWriter, r *http.Request) {
+	art, err := h.metaDB.GetArticle(r.Context(), r.PathValue("id"))
+	if errors.Is(err, meta.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "article not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load article")
+		return
+	}
+	jobType := "capture_static"
+	if strings.EqualFold(r.URL.Query().Get("engine"), "browser") {
+		jobType = "capture_browser"
+	}
+	job, err := h.scheduler.Enqueue(r.Context(), jobType, art.CanonicalURL, art.SiteID, art.ID, queue.PriorityManual)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to enqueue recapture")
+		return
+	}
+	if h.runner != nil {
+		h.runner.NotifyJob()
+	}
+	writeJSON(w, http.StatusAccepted, job)
+}
+
+// CheckArticleOrigin handles POST /api/v1/articles/{id}/check-origin.
+func (h *Handler) CheckArticleOrigin(w http.ResponseWriter, r *http.Request) {
+	art, err := h.metaDB.GetArticle(r.Context(), r.PathValue("id"))
+	if errors.Is(err, meta.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "article not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load article")
+		return
+	}
+	status, code, _ := h.pipeline.CheckOrigin(r.Context(), art.OriginalURL)
+	nowStr := meta.NowRFC3339()
+	if err := h.metaDB.UpdateArticleOriginStatus(r.Context(), art.ID, status, nowStr); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to update origin status")
+		return
+	}
+	if updated, gErr := h.metaDB.GetArticle(r.Context(), art.ID); gErr == nil {
+		_ = vault.SyncArticleMeta(h.vaultDir, updated)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"article_id":    art.ID,
+		"origin_status": status,
+		"http_status":   code,
+		"checked_at":    nowStr,
+	})
+}
+
+// ExportArticle handles GET /api/v1/articles/{id}/export?format=zip.
+func (h *Handler) ExportArticle(w http.ResponseWriter, r *http.Request) {
+	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
+	if format != "" && format != "zip" {
+		writeError(w, http.StatusBadRequest, "only format=zip is currently supported")
+		return
+	}
+	art, err := h.metaDB.GetArticle(r.Context(), r.PathValue("id"))
+	if errors.Is(err, meta.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "article not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load article")
+		return
+	}
+	fname := vault.SanitizeSlug(art.Title) + ".zip"
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="article.zip"; filename*=UTF-8''%s`, url.PathEscape(fname)))
+	if err := vault.ExportArticleZIP(w, h.vaultDir, art); err != nil {
+		h.logger.Error("export article zip failed", "article_id", art.ID, "err", err)
+	}
+}
+
+// ExportSite handles GET /api/v1/sites/{id}/export?format=zip.
+func (h *Handler) ExportSite(w http.ResponseWriter, r *http.Request) {
+	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
+	if format != "" && format != "zip" {
+		writeError(w, http.StatusBadRequest, "only format=zip is currently supported")
+		return
+	}
+	site, err := h.metaDB.GetSite(r.Context(), r.PathValue("id"))
+	if errors.Is(err, meta.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "site not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load site")
+		return
+	}
+	var all []meta.Article
+	ct, cid := "", ""
+	for {
+		page, lErr := h.metaDB.ListArticles(r.Context(), meta.ArticleFilter{
+			SiteID:     site.ID,
+			CursorTime: ct,
+			CursorID:   cid,
+			Limit:      100,
+		})
+		if lErr != nil {
+			break
+		}
+		all = append(all, page.Items...)
+		if !page.HasMore || page.NextCursor == "" {
+			break
+		}
+		ct, cid, lErr = meta.DecodeCursor(page.NextCursor)
+		if lErr != nil {
+			break
+		}
+	}
+	fname := vault.SanitizeSiteKey(site.SiteKey) + ".zip"
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, fname))
+	if err := vault.ExportSiteZIP(w, h.vaultDir, site, all); err != nil {
+		h.logger.Error("export site zip failed", "site_id", site.ID, "err", err)
+	}
+}
+
+// ImportBookmarks handles POST /api/v1/import/bookmarks (Netscape bookmarks.html upload).
+func (h *Handler) ImportBookmarks(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, security.MaxHTMLBytes)
+	if err := r.ParseMultipartForm(4 << 20); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "bookmarks file too large")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "invalid multipart upload")
+		return
+	}
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}()
+	file, _, err := r.FormFile("file")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bookmarks file field is required")
+		return
+	}
+	defer func() { _ = file.Close() }()
+	items, err := connectors.ParseNetscapeBookmarks(file)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	queued := 0
+	for _, it := range items {
+		if _, err := h.scheduler.Enqueue(r.Context(), "capture_static", it.URL, "", "", queue.PrioritySiteHarvest); err == nil {
+			queued++
+		}
+	}
+	if h.runner != nil && queued > 0 {
+		h.runner.NotifyJob()
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"discovered": len(items), "queued": queued})
+}
+
+// ImportLinkding handles POST /api/v1/import/linkding pulling bookmarks from a Linkding instance.
+func (h *Handler) ImportLinkding(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		BaseURL  string `json:"base_url"`
+		APIToken string `json:"api_token"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	items, err := connectors.FetchLinkdingBookmarks(r.Context(), req.BaseURL, req.APIToken, nil)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	queued := 0
+	for _, it := range items {
+		if _, err := h.scheduler.Enqueue(r.Context(), "capture_static", it.URL, "", "", queue.PrioritySiteHarvest); err == nil {
+			queued++
+		}
+	}
+	if h.runner != nil && queued > 0 {
+		h.runner.NotifyJob()
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"discovered": len(items), "queued": queued})
 }
 
 // ListArticles handles GET /api/v1/articles with cursor pagination and filters.
@@ -195,12 +627,15 @@ func (h *Handler) GetArticle(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to fetch article")
 		return
 	}
-	mdBytes, _ := vault.ReadArticleFile(h.vaultDir, art.VaultRelPath, "article.md")
+	mdBytes, err := vault.ReadArticleFile(h.vaultDir, art.VaultRelPath, "article.md")
+	if err != nil {
+		h.logger.Warn("read article.md failed in api", "article_id", id, "err", err)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"article":    art,
-		"markdown":   string(mdBytes),
-		"clean_url":  "/vault/clean/" + art.ID + "/a/b/clean.html",
-		"has_clean":  art.VaultRelPath != "",
+		"article":   art,
+		"markdown":  string(mdBytes),
+		"clean_url": "/vault/clean/" + art.ID + "/a/b/clean.html",
+		"has_clean": art.VaultRelPath != "",
 	})
 }
 
@@ -391,7 +826,7 @@ func (h *Handler) GetSite(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s)
 }
 
-// UpdateSite handles PATCH /api/v1/sites/{id} and syncs site.json for tracked sites.
+// UpdateSite handles PATCH /api/v1/sites/{id} and syncs site.json.
 func (h *Handler) UpdateSite(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var req struct {

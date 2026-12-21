@@ -57,16 +57,22 @@
         <details class="group-details" open>
           <summary>{{if .Group.Icon}}{{.Group.Icon}} {{end}}{{.Group.Name}}</summary>
           {{range .Sites}}
-          <a class="nav-item {{if eq $.Sidebar.ActiveSiteID .ID}}active{{end}}" href="/?site_id={{.ID}}">
-            <span>{{.Title}}</span>
+          <a class="nav-item {{if eq $.Sidebar.ActiveSiteID .ID}}active{{end}}" href="/sites/{{.ID}}">
+            <span>
+              {{if .FaviconBlobSHA256}}<img class="site-fav" src="/api/v1/sites/{{.ID}}/favicon" alt="">{{end}}{{.Title}}
+              {{if gt .OriginDeadCount 0}}<span class="badge badge-danger" style="font-size:10px;">失联</span>{{end}}
+            </span>
             <span class="nav-count">{{.ArticleCount}}</span>
           </a>
           {{end}}
         </details>
         {{end}}
         {{range .Sidebar.UngroupedSites}}
-        <a class="nav-item {{if eq $.Sidebar.ActiveSiteID .ID}}active{{end}}" href="/?site_id={{.ID}}">
-          <span>{{.Title}}</span>
+        <a class="nav-item {{if eq $.Sidebar.ActiveSiteID .ID}}active{{end}}" href="/sites/{{.ID}}">
+          <span>
+            {{if .FaviconBlobSHA256}}<img class="site-fav" src="/api/v1/sites/{{.ID}}/favicon" alt="">{{end}}{{.Title}}
+            {{if gt .OriginDeadCount 0}}<span class="badge badge-danger" style="font-size:10px;">失联</span>{{end}}
+          </span>
           <span class="nav-count">{{.ArticleCount}}</span>
         </a>
         {{end}}
@@ -89,7 +95,7 @@
       <div class="nav-section">
         <div class="nav-label">标签</div>
         {{range .Sidebar.Tags}}
-        <a class="nav-item {{if eq $.Sidebar.ActiveTag .Name}}active{{end}}" href="/?tag={{.Name}}">
+        <a class="nav-item {{if eq $.Sidebar.ActiveTag .Name}}active{{end}}" href="/?tag={{.Name | urlquery}}">
           <span># {{.Name}}</span>
           <span class="nav-count">{{.ArticleCount}}</span>
         </a>
@@ -99,12 +105,18 @@
 
       <div class="nav-section">
         <div class="nav-label">运维管理</div>
+        <a class="nav-item {{if eq .Sidebar.ActiveView "discover"}}active{{end}}" href="/discover">
+          <span>整站历史发现</span>
+        </a>
         <a class="nav-item {{if eq .Sidebar.ActiveView "jobs"}}active{{end}}" href="/jobs">
           <span>抓取队列</span>
-          <span class="nav-count">{{.Sidebar.Counts.QueuedJobs}}</span>
+          <span class="nav-count" id="sidebar-job-count">{{.Sidebar.Counts.QueuedJobs}}</span>
         </a>
         <a class="nav-item {{if eq .Sidebar.ActiveView "sites"}}active{{end}}" href="/manage">
           <span>博主与合集</span>
+        </a>
+        <a class="nav-item {{if eq .Sidebar.ActiveView "import"}}active{{end}}" href="/import">
+          <span>书签导入</span>
         </a>
       </div>
     </aside>
