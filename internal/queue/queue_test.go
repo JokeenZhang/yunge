@@ -382,3 +382,89 @@ func TestListJobsPagePaginationAndCounts(t *testing.T) {
 		t.Fatalf("unexpected dead_letter page: %+v", dl)
 	}
 }
+
+func TestJobsHostSummariesSmartOrderAndBatchControls(t *testing.T) {
+	dir := t.TempDir()
+	metaDB, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+
+	ctx := context.Background()
+	sched := NewScheduler(metaDB)
+
+	// Host alpha: 1 done (old), 1 done (new), 1 dead_letter, 2 queued (IDs ascending), 1 running.
+	alphaDoneOld, _ := sched.Enqueue(ctx, "capture_static", "https://alpha.example.com/done-old", "", "", PrioritySiteHarvest)
+	alphaDoneNew, _ := sched.Enqueue(ctx, "capture_static", "https://alpha.example.com/done-new", "", "", PrioritySiteHarvest)
+	alphaDead, _ := sched.Enqueue(ctx, "capture_static", "https://alpha.example.com/dead", "", "", PrioritySiteHarvest)
+	alphaQ1, _ := sched.Enqueue(ctx, "capture_static", "https://alpha.example.com/q-first", "", "", PrioritySiteHarvest)
+	alphaQ2, _ := sched.Enqueue(ctx, "capture_static", "https://alpha.example.com/q-second", "", "", PrioritySiteHarvest)
+	alphaRun, _ := sched.Enqueue(ctx, "capture_static", "https://alpha.example.com/running", "", "", PrioritySiteHarvest)
+	// Host beta: 1 done only (inactive host should sort after active host).
+	betaDone, _ := sched.Enqueue(ctx, "capture_static", "https://beta.example.com/done", "", "", PrioritySiteHarvest)
+
+	exec := func(q string, args ...any) {
+		if _, err := metaDB.WritePool().ExecContext(ctx, q, args...); err != nil {
+			t.Fatalf("exec %q: %v", q, err)
+		}
+	}
+	exec(`UPDATE crawl_jobs SET status='done', finished_at='2026-12-21T10:00:00Z' WHERE id=?`, alphaDoneOld.ID)
+	exec(`UPDATE crawl_jobs SET status='done', finished_at='2026-12-21T12:00:00Z' WHERE id=?`, alphaDoneNew.ID)
+	exec(`UPDATE crawl_jobs SET status='dead_letter' WHERE id=?`, alphaDead.ID)
+	exec(`UPDATE crawl_jobs SET status='running' WHERE id=?`, alphaRun.ID)
+	exec(`UPDATE crawl_jobs SET status='done', finished_at='2026-12-21T11:00:00Z' WHERE id=?`, betaDone.ID)
+
+	// Host summaries: active host alpha sorts first with running URL and 40% done (2/5).
+	hosts, err := sched.GetHostJobSummaries(ctx)
+	if err != nil || len(hosts) != 2 {
+		t.Fatalf("hosts=%+v err=%v", hosts, err)
+	}
+	if hosts[0].Host != "alpha.example.com" || hosts[0].CurrentJobID != alphaRun.ID || hosts[0].ActiveCount != 3 {
+		t.Fatalf("unexpected top host summary: %+v", hosts[0])
+	}
+	if hosts[1].Host != "beta.example.com" || hosts[1].PercentDone != 100 {
+		t.Fatalf("unexpected second host summary: %+v", hosts[1])
+	}
+
+	// Smart ordering on all: running -> dead_letter -> queued (ASC) -> done (finished_at DESC).
+	allPage, err := sched.ListJobsPage(ctx, JobFilter{Page: 1, Limit: 20})
+	if err != nil {
+		t.Fatalf("list smart all: %v", err)
+	}
+	wantIDs := []int64{alphaRun.ID, alphaDead.ID, alphaQ1.ID, alphaQ2.ID, alphaDoneNew.ID, betaDone.ID, alphaDoneOld.ID}
+	if len(allPage.Items) != len(wantIDs) {
+		t.Fatalf("expected %d items, got %d", len(wantIDs), len(allPage.Items))
+	}
+	for i, wid := range wantIDs {
+		if allPage.Items[i].ID != wid {
+			t.Fatalf("pos %d: expected job #%d, got #%d", i, wid, allPage.Items[i].ID)
+		}
+	}
+
+	// Host + query filter.
+	fq, err := sched.ListJobsPage(ctx, JobFilter{Host: "alpha.example.com", Query: "q-sec", Page: 1, Limit: 10})
+	if err != nil || fq.TotalFiltered != 1 || fq.Items[0].ID != alphaQ2.ID {
+		t.Fatalf("unexpected filtered query page: %+v err=%v", fq, err)
+	}
+
+	// Cancel single queued job.
+	if _, err := sched.CancelJob(ctx, alphaQ1.ID); err != nil {
+		t.Fatalf("cancel single job: %v", err)
+	}
+	// Cancel remaining queued jobs on alpha only (cancels alphaQ2).
+	nCanceled, err := sched.CancelQueuedJobs(ctx, "alpha.example.com")
+	if err != nil || nCanceled != 1 {
+		t.Fatalf("expected 1 canceled queued job, got %d err=%v", nCanceled, err)
+	}
+	// Retry all dead jobs on alpha (retries alphaDead).
+	nRetried, err := sched.RetryAllDeadJobs(ctx, "alpha.example.com")
+	if err != nil || nRetried != 1 {
+		t.Fatalf("expected 1 retried dead job, got %d err=%v", nRetried, err)
+	}
+	// Clear finished/canceled rows on alpha (alphaDoneOld, alphaDoneNew, alphaQ1, alphaQ2 = 4 rows).
+	nCleared, err := sched.ClearFinishedJobs(ctx, "alpha.example.com")
+	if err != nil || nCleared != 4 {
+		t.Fatalf("expected 4 cleared finished jobs, got %d err=%v", nCleared, err)
+	}
+}

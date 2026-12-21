@@ -75,6 +75,14 @@ type YearGroup struct {
 	Articles []meta.Article
 }
 
+// PageNavItem represents a single button or ellipsis inside numbered pagination controls.
+type PageNavItem struct {
+	Label    string
+	URL      string
+	Active   bool
+	Ellipsis bool
+}
+
 // NewHandler parses embedded HTML templates and configures static asset serving.
 func NewHandler(
 	metaDB *meta.DB,
@@ -371,12 +379,21 @@ func (h *Handler) SiteHomePage(w http.ResponseWriter, r *http.Request) {
 	}
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	filter := strings.TrimSpace(r.URL.Query().Get("filter"))
+	year := strings.TrimSpace(r.URL.Query().Get("year"))
+	cursor := strings.TrimSpace(r.URL.Query().Get("cursor"))
 
 	f := meta.ArticleFilter{
 		SiteID:    site.ID,
 		QueryLike: q,
-		Limit:     100,
+		Year:      year,
+		Limit:     50,
 		SortBy:    "published",
+	}
+	if cursor != "" {
+		if ct, cid, decErr := meta.DecodeCursor(cursor); decErr == nil {
+			f.CursorTime = ct
+			f.CursorID = cid
+		}
 	}
 	if filter == "starred" {
 		b := true
@@ -389,6 +406,10 @@ func (h *Handler) SiteHomePage(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
+	}
+	yearCounts, err := h.metaDB.ListSiteYears(ctx, site.ID)
+	if err != nil {
+		h.logger.Warn("list site years failed", "site_id", site.ID, "err", err)
 	}
 
 	// Group articles by publication year (fallback created_at).
@@ -413,6 +434,27 @@ func (h *Handler) SiteHomePage(w http.ResponseWriter, r *http.Request) {
 		years = append(years, YearGroup{Year: yr, Articles: byYear[yr]})
 	}
 
+	nextURL := ""
+	if page.HasMore && page.NextCursor != "" {
+		np := r.URL.Query()
+		np.Set("cursor", page.NextCursor)
+		nextURL = "/sites/" + site.ID + "?" + np.Encode()
+	}
+	firstParams := url.Values{}
+	if q != "" {
+		firstParams.Set("q", q)
+	}
+	if filter != "" {
+		firstParams.Set("filter", filter)
+	}
+	if year != "" {
+		firstParams.Set("year", year)
+	}
+	firstURL := "/sites/" + site.ID
+	if enc := firstParams.Encode(); enc != "" {
+		firstURL += "?" + enc
+	}
+
 	sidebar, err := h.buildSidebar(ctx, "", site.ID, "", "")
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
@@ -421,14 +463,20 @@ func (h *Handler) SiteHomePage(w http.ResponseWriter, r *http.Request) {
 	groups, _ := h.metaDB.ListSiteGroups(ctx)
 
 	h.exec(w, "site_home.html", map[string]any{
-		"Title":   site.Title + " · 芸阁",
-		"Sidebar": sidebar,
-		"Site":    site,
-		"Groups":  groups,
-		"Years":   years,
-		"SearchQ": q,
-		"Filter":  filter,
-		"Flash":   strings.TrimSpace(r.URL.Query().Get("msg")),
+		"Title":      site.Title + " · 芸阁",
+		"Sidebar":    sidebar,
+		"Site":       site,
+		"Groups":     groups,
+		"Years":      years,
+		"YearCounts": yearCounts,
+		"ActiveYear": year,
+		"HasMore":    page.HasMore,
+		"NextURL":    nextURL,
+		"HasCursor":  cursor != "",
+		"FirstURL":   firstURL,
+		"SearchQ":    q,
+		"Filter":     filter,
+		"Flash":      strings.TrimSpace(r.URL.Query().Get("msg")),
 	})
 }
 
@@ -860,7 +908,7 @@ func (h *Handler) ArticleUpdate(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/articles/"+id+"?msg="+urlQueryEscape("已保存并同步 meta.json"), http.StatusSeeOther)
 }
 
-// JobsPage displays keyset-paginated crawl jobs with status filters and retry buttons.
+// JobsPage displays host progress summaries, status-aware smart ordering, filters, and numbered pagination.
 func (h *Handler) JobsPage(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	sidebar, err := h.buildSidebar(ctx, "jobs", "", "", "")
@@ -870,61 +918,45 @@ func (h *Handler) JobsPage(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	status := strings.TrimSpace(q.Get("status"))
+	host := strings.TrimSpace(q.Get("host"))
+	searchQ := strings.TrimSpace(q.Get("q"))
 	limit := 50
-	if lim, err := strconv.Atoi(q.Get("limit")); err == nil && lim > 0 {
-		if lim > 200 {
-			lim = 200
-		}
+	if lim, err := strconv.Atoi(q.Get("limit")); err == nil && (lim == 20 || lim == 50 || lim == 100 || lim == 200) {
 		limit = lim
 	}
-	var beforeID, afterID int64
-	if v, err := strconv.ParseInt(q.Get("before_id"), 10, 64); err == nil && v > 0 {
-		beforeID = v
-	}
-	if v, err := strconv.ParseInt(q.Get("after_id"), 10, 64); err == nil && v > 0 {
-		afterID = v
+	pageNum := 1
+	if pg, err := strconv.Atoi(q.Get("page")); err == nil && pg > 0 {
+		pageNum = pg
 	}
 
 	page, err := h.scheduler.ListJobsPage(ctx, queue.JobFilter{
-		Status:   status,
-		BeforeID: beforeID,
-		AfterID:  afterID,
-		Limit:    limit,
+		Status: status,
+		Host:   host,
+		Query:  searchQ,
+		Page:   pageNum,
+		Limit:  limit,
 	})
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 
-	filteredTotal := page.Counts.All
-	switch status {
-	case "queued":
-		filteredTotal = page.Counts.Queued
-	case "running":
-		filteredTotal = page.Counts.Running
-	case "retrying":
-		filteredTotal = page.Counts.Retrying
-	case "done":
-		filteredTotal = page.Counts.Done
-	case "dead_letter":
-		filteredTotal = page.Counts.DeadLetter
-	case "canceled":
-		filteredTotal = page.Counts.Canceled
-	}
-
-	buildJobsURL := func(st string, bID, aID int64) string {
+	buildJobsURL := func(st, hst, sq string, pg, lim int) string {
 		params := url.Values{}
 		if st != "" {
 			params.Set("status", st)
 		}
-		if limit != 50 {
-			params.Set("limit", strconv.Itoa(limit))
+		if hst != "" {
+			params.Set("host", hst)
 		}
-		if bID > 0 {
-			params.Set("before_id", strconv.FormatInt(bID, 10))
+		if sq != "" {
+			params.Set("q", sq)
 		}
-		if aID > 0 {
-			params.Set("after_id", strconv.FormatInt(aID, 10))
+		if lim != 50 {
+			params.Set("limit", strconv.Itoa(lim))
+		}
+		if pg > 1 {
+			params.Set("page", strconv.Itoa(pg))
 		}
 		if enc := params.Encode(); enc != "" {
 			return "/jobs?" + enc
@@ -932,51 +964,174 @@ func (h *Handler) JobsPage(w http.ResponseWriter, r *http.Request) {
 		return "/jobs"
 	}
 
-	var firstID, lastID int64
-	if len(page.Items) > 0 {
-		firstID = page.Items[0].ID
-		lastID = page.Items[len(page.Items)-1].ID
-	}
+	pageItems := buildPageNav(page.Page, page.TotalPages, func(p int) string {
+		return buildJobsURL(status, host, searchQ, p, limit)
+	})
 
 	h.exec(w, "jobs.html", map[string]any{
 		"Title":         "抓取队列 · 芸阁",
 		"Sidebar":       sidebar,
 		"Jobs":          page.Items,
 		"Counts":        page.Counts,
+		"Hosts":         page.Hosts,
 		"ActiveStatus":  status,
-		"FilteredTotal": filteredTotal,
+		"ActiveHost":    host,
+		"SearchQ":       searchQ,
+		"Limit":         limit,
+		"Page":          page.Page,
+		"TotalPages":    page.TotalPages,
+		"FilteredTotal": page.TotalFiltered,
 		"HasPrev":       page.HasPrev,
 		"HasMore":       page.HasMore,
-		"FirstPageURL":  buildJobsURL(status, 0, 0),
-		"PrevPageURL":   buildJobsURL(status, 0, page.PrevAfterID),
-		"NextPageURL":   buildJobsURL(status, page.NextBeforeID, 0),
-		"StatusURLAll":  buildJobsURL("", 0, 0),
-		"StatusURLQ":    buildJobsURL("queued", 0, 0),
-		"StatusURLRun":  buildJobsURL("running", 0, 0),
-		"StatusURLRet":  buildJobsURL("retrying", 0, 0),
-		"StatusURLDone": buildJobsURL("done", 0, 0),
-		"StatusURLDead": buildJobsURL("dead_letter", 0, 0),
-		"FirstID":       firstID,
-		"LastID":        lastID,
+		"PageItems":     pageItems,
+		"CurrentURL":    buildJobsURL(status, host, searchQ, page.Page, limit),
+		"FirstPageURL":  buildJobsURL(status, host, searchQ, 1, limit),
+		"PrevPageURL":   buildJobsURL(status, host, searchQ, page.Page-1, limit),
+		"NextPageURL":   buildJobsURL(status, host, searchQ, page.Page+1, limit),
+		"LastPageURL":   buildJobsURL(status, host, searchQ, page.TotalPages, limit),
+		"StatusURLAll":  buildJobsURL("", host, searchQ, 1, limit),
+		"StatusURLQ":    buildJobsURL("queued", host, searchQ, 1, limit),
+		"StatusURLRun":  buildJobsURL("running", host, searchQ, 1, limit),
+		"StatusURLRet":  buildJobsURL("retrying", host, searchQ, 1, limit),
+		"StatusURLDone": buildJobsURL("done", host, searchQ, 1, limit),
+		"StatusURLDead": buildJobsURL("dead_letter", host, searchQ, 1, limit),
+		"StatusURLCan":  buildJobsURL("canceled", host, searchQ, 1, limit),
 		"Flash":         strings.TrimSpace(q.Get("msg")),
 	})
 }
 
+func buildPageNav(current, total int, urlFor func(int) string) []PageNavItem {
+	if total <= 1 {
+		return nil
+	}
+	seen := make(map[int]bool)
+	var pages []int
+	add := func(p int) {
+		if p >= 1 && p <= total && !seen[p] {
+			seen[p] = true
+			pages = append(pages, p)
+		}
+	}
+	add(1)
+	for p := current - 2; p <= current+2; p++ {
+		add(p)
+	}
+	add(total)
+
+	var out []PageNavItem
+	prev := 0
+	for _, p := range pages {
+		if prev > 0 && p-prev > 1 {
+			out = append(out, PageNavItem{Label: "…", Ellipsis: true})
+		}
+		out = append(out, PageNavItem{
+			Label:  strconv.Itoa(p),
+			URL:    urlFor(p),
+			Active: p == current,
+		})
+		prev = p
+	}
+	return out
+}
+
+func safeJobsReturnURL(raw, msg string) string {
+	ret := strings.TrimSpace(raw)
+	if ret == "" || !strings.HasPrefix(ret, "/jobs") || strings.HasPrefix(ret, "//") || strings.HasPrefix(ret, "/\\") {
+		ret = "/jobs"
+	}
+	u, err := url.Parse(ret)
+	if err != nil {
+		return "/jobs?msg=" + urlQueryEscape(msg)
+	}
+	q := u.Query()
+	q.Set("msg", msg)
+	u.RawQuery = q.Encode()
+	return u.RequestURI()
+}
+
 // RetryJobSubmit handles POST /jobs/{id}/retry.
 func (h *Handler) RetryJobSubmit(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	ret := r.FormValue("return_to")
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil {
 		http.Error(w, "invalid job id", http.StatusBadRequest)
 		return
 	}
 	if _, err := h.scheduler.RetryJob(r.Context(), id); err != nil {
-		http.Redirect(w, r, "/jobs?msg="+urlQueryEscape("该任务当前不可重试"), http.StatusSeeOther)
+		http.Redirect(w, r, safeJobsReturnURL(ret, "该任务当前不可重试"), http.StatusSeeOther)
 		return
 	}
 	if h.runner != nil {
 		h.runner.NotifyJob()
 	}
-	http.Redirect(w, r, "/jobs?msg="+urlQueryEscape(fmt.Sprintf("任务 #%d 已重新入队", id)), http.StatusSeeOther)
+	http.Redirect(w, r, safeJobsReturnURL(ret, fmt.Sprintf("任务 #%d 已重新入队", id)), http.StatusSeeOther)
+}
+
+// CancelJobSubmit handles POST /jobs/{id}/cancel.
+func (h *Handler) CancelJobSubmit(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	ret := r.FormValue("return_to")
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		http.Error(w, "invalid job id", http.StatusBadRequest)
+		return
+	}
+	if _, err := h.scheduler.CancelJob(r.Context(), id); err != nil {
+		http.Redirect(w, r, safeJobsReturnURL(ret, "该任务当前不可取消"), http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, safeJobsReturnURL(ret, fmt.Sprintf("已取消任务 #%d", id)), http.StatusSeeOther)
+}
+
+// CancelQueuedSubmit handles POST /jobs/cancel-queued.
+func (h *Handler) CancelQueuedSubmit(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	ret := r.FormValue("return_to")
+	host := strings.TrimSpace(r.FormValue("host"))
+	n, err := h.scheduler.CancelQueuedJobs(r.Context(), host)
+	if err != nil {
+		http.Redirect(w, r, safeJobsReturnURL(ret, "取消排队失败："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	if host != "" {
+		http.Redirect(w, r, safeJobsReturnURL(ret, fmt.Sprintf("已取消 %s 的 %d 条排队任务", host, n)), http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, safeJobsReturnURL(ret, fmt.Sprintf("已取消 %d 条排队任务", n)), http.StatusSeeOther)
+}
+
+// RetryDeadSubmit handles POST /jobs/retry-dead.
+func (h *Handler) RetryDeadSubmit(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	ret := r.FormValue("return_to")
+	host := strings.TrimSpace(r.FormValue("host"))
+	n, err := h.scheduler.RetryAllDeadJobs(r.Context(), host)
+	if err != nil {
+		http.Redirect(w, r, safeJobsReturnURL(ret, "重试死信失败："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	if h.runner != nil && n > 0 {
+		h.runner.NotifyJob()
+	}
+	if host != "" {
+		http.Redirect(w, r, safeJobsReturnURL(ret, fmt.Sprintf("已重新入队 %s 的 %d 条死信任务", host, n)), http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, safeJobsReturnURL(ret, fmt.Sprintf("已重新入队 %d 条死信任务", n)), http.StatusSeeOther)
+}
+
+// ClearFinishedSubmit handles POST /jobs/clear-finished.
+func (h *Handler) ClearFinishedSubmit(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	ret := r.FormValue("return_to")
+	host := strings.TrimSpace(r.FormValue("host"))
+	n, err := h.scheduler.ClearFinishedJobs(r.Context(), host)
+	if err != nil {
+		http.Redirect(w, r, safeJobsReturnURL(ret, "清理记录失败："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, safeJobsReturnURL(ret, fmt.Sprintf("已清理 %d 条已完成/已取消记录（不影响已归档文章）", n)), http.StatusSeeOther)
 }
 
 // SitesPage manages blogger groups, tracked sites, and collections.

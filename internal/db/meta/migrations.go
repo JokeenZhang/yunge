@@ -198,4 +198,12 @@ CREATE INDEX IF NOT EXISTS idx_jobs_status_id
 	ON crawl_jobs(status, id DESC);
 `,
 	},
+	{
+		version: 4,
+		sql: `
+-- Composite index for per-host job summaries and host-filtered queue queries
+CREATE INDEX IF NOT EXISTS idx_jobs_host_status_id
+	ON crawl_jobs(target_host, status, id);
+`,
+	},
 }

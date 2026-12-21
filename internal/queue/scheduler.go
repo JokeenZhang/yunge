@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 
@@ -460,22 +461,47 @@ type JobStatusCounts struct {
 	Canceled   int `json:"canceled"`
 }
 
-// JobFilter configures keyset pagination and status filtering for crawl_jobs.
+// JobFilter configures keyset or page-number pagination and filtering for crawl_jobs.
 type JobFilter struct {
 	Status   string
+	Host     string
+	Query    string
 	BeforeID int64
 	AfterID  int64
+	Page     int
 	Limit    int
 }
 
-// JobListPage is a keyset-paginated slice of crawl jobs with global status counts.
+// HostJobSummary summarizes queue progress and the active/next job for a single host.
+type HostJobSummary struct {
+	Host          string `json:"host"`
+	Total         int    `json:"total"`
+	Queued        int    `json:"queued"`
+	Running       int    `json:"running"`
+	Retrying      int    `json:"retrying"`
+	Done          int    `json:"done"`
+	DeadLetter    int    `json:"dead_letter"`
+	Canceled      int    `json:"canceled"`
+	ActiveCount   int    `json:"active_count"`
+	PercentDone   int    `json:"percent_done"`
+	CurrentJobID  int64  `json:"current_job_id,omitempty"`
+	CurrentURL    string `json:"current_url,omitempty"`
+	CurrentStatus string `json:"current_status,omitempty"`
+}
+
+// JobListPage is a paginated slice of crawl jobs with global status and host summaries.
 type JobListPage struct {
-	Items        []meta.CrawlJob `json:"items"`
-	NextBeforeID int64           `json:"next_before_id,omitempty"`
-	PrevAfterID  int64           `json:"prev_after_id,omitempty"`
-	HasMore      bool            `json:"has_more"`
-	HasPrev      bool            `json:"has_prev"`
-	Counts       JobStatusCounts `json:"counts"`
+	Items         []meta.CrawlJob  `json:"items"`
+	NextBeforeID  int64            `json:"next_before_id,omitempty"`
+	PrevAfterID   int64            `json:"prev_after_id,omitempty"`
+	HasMore       bool             `json:"has_more"`
+	HasPrev       bool             `json:"has_prev"`
+	Page          int              `json:"page,omitempty"`
+	Limit         int              `json:"limit"`
+	TotalFiltered int              `json:"total_filtered"`
+	TotalPages    int              `json:"total_pages"`
+	Counts        JobStatusCounts  `json:"counts"`
+	Hosts         []HostJobSummary `json:"hosts"`
 }
 
 var validJobStatuses = map[string]bool{
@@ -521,7 +547,103 @@ func (s *Scheduler) GetJobStatusCounts(ctx context.Context) (JobStatusCounts, er
 	return c, rows.Err()
 }
 
-// ListJobsPage returns crawl jobs ordered newest-first (id DESC) using primary-key keyset pagination.
+// GetHostJobSummaries aggregates crawl_jobs progress per target_host and identifies the active or next job.
+func (s *Scheduler) GetHostJobSummaries(ctx context.Context) ([]HostJobSummary, error) {
+	rows, err := s.metaDB.ReadPool().QueryContext(
+		ctx,
+		`SELECT target_host, status, COUNT(*) FROM crawl_jobs GROUP BY target_host, status`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	byHost := make(map[string]*HostJobSummary)
+	for rows.Next() {
+		var host, status string
+		var n int
+		if err := rows.Scan(&host, &status, &n); err != nil {
+			return nil, err
+		}
+		hs := byHost[host]
+		if hs == nil {
+			hs = &HostJobSummary{Host: host}
+			byHost[host] = hs
+		}
+		hs.Total += n
+		switch status {
+		case "queued":
+			hs.Queued = n
+		case "running":
+			hs.Running = n
+		case "retrying":
+			hs.Retrying = n
+		case "done":
+			hs.Done = n
+		case "dead_letter":
+			hs.DeadLetter = n
+		case "canceled":
+			hs.Canceled = n
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	out := make([]HostJobSummary, 0, len(byHost))
+	for _, hs := range byHost {
+		hs.ActiveCount = hs.Queued + hs.Running + hs.Retrying
+		denom := hs.Total - hs.Canceled
+		if denom > 0 {
+			pct := (hs.Done * 100) / denom
+			if pct > 100 {
+				pct = 100
+			}
+			if pct < 0 {
+				pct = 0
+			}
+			hs.PercentDone = pct
+		}
+		if hs.ActiveCount > 0 {
+			var curID int64
+			var curURL, curStatus string
+			err := s.metaDB.ReadPool().QueryRowContext(
+				ctx,
+				`SELECT id, target_url, status
+				 FROM crawl_jobs
+				 WHERE target_host = ? AND status IN ('running', 'retrying', 'queued')
+				 ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'retrying' THEN 1 ELSE 2 END, priority ASC, id ASC
+				 LIMIT 1`,
+				hs.Host,
+			).Scan(&curID, &curURL, &curStatus)
+			if err == nil {
+				hs.CurrentJobID = curID
+				hs.CurrentURL = curURL
+				hs.CurrentStatus = curStatus
+			}
+		}
+		out = append(out, *hs)
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		if (out[i].ActiveCount > 0) != (out[j].ActiveCount > 0) {
+			return out[i].ActiveCount > 0
+		}
+		if out[i].Total != out[j].Total {
+			return out[i].Total > out[j].Total
+		}
+		return out[i].Host < out[j].Host
+	})
+	return out, nil
+}
+
+func escapeJobLike(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
+}
+
+// ListJobsPage returns crawl jobs with either page-number smart ordering (Page > 0)
+// or primary-key keyset pagination (Page <= 0).
 func (s *Scheduler) ListJobsPage(ctx context.Context, f JobFilter) (JobListPage, error) {
 	if f.Limit <= 0 {
 		f.Limit = 50
@@ -533,12 +655,20 @@ func (s *Scheduler) ListJobsPage(ctx context.Context, f JobFilter) (JobListPage,
 	if err != nil {
 		return JobListPage{}, err
 	}
+	hosts, err := s.GetHostJobSummaries(ctx)
+	if err != nil {
+		return JobListPage{}, err
+	}
 	page := JobListPage{
 		Items:  []meta.CrawlJob{},
+		Limit:  f.Limit,
 		Counts: counts,
+		Hosts:  hosts,
 	}
 
 	status := strings.TrimSpace(f.Status)
+	host := strings.TrimSpace(f.Host)
+	query := strings.TrimSpace(f.Query)
 	if status != "" && !validJobStatuses[status] {
 		return page, nil
 	}
@@ -557,13 +687,114 @@ SELECT j.id, j.job_type,
        j.last_http_status, j.last_error, j.created_at, COALESCE(j.finished_at, '')
 FROM crawl_jobs j`
 
-	var where []string
-	var args []any
+	var baseWhere []string
+	var baseArgs []any
 	if status != "" {
-		where = append(where, "j.status = ?")
-		args = append(args, status)
+		baseWhere = append(baseWhere, "j.status = ?")
+		baseArgs = append(baseArgs, status)
+	}
+	if host != "" {
+		baseWhere = append(baseWhere, "j.target_host = ?")
+		baseArgs = append(baseArgs, host)
+	}
+	if query != "" {
+		pat := "%" + escapeJobLike(query) + "%"
+		baseWhere = append(baseWhere, `(j.target_url LIKE ? ESCAPE '\' OR j.target_host LIKE ? ESCAPE '\')`)
+		baseArgs = append(baseArgs, pat, pat)
 	}
 
+	countSQL := "SELECT COUNT(*) FROM crawl_jobs j"
+	if len(baseWhere) > 0 {
+		countSQL += " WHERE " + strings.Join(baseWhere, " AND ")
+	}
+	if err := s.metaDB.ReadPool().QueryRowContext(ctx, countSQL, baseArgs...).Scan(&page.TotalFiltered); err != nil {
+		return JobListPage{}, err
+	}
+	if page.TotalFiltered > 0 {
+		page.TotalPages = (page.TotalFiltered + f.Limit - 1) / f.Limit
+	}
+
+	// Page-number mode with intuitive status-aware ordering.
+	if f.Page > 0 {
+		pageNum := f.Page
+		maxPage := page.TotalPages
+		if maxPage < 1 {
+			maxPage = 1
+		}
+		if pageNum > maxPage {
+			pageNum = maxPage
+		}
+		page.Page = pageNum
+		offset := (pageNum - 1) * f.Limit
+
+		var orderBy string
+		switch status {
+		case "queued":
+			orderBy = " ORDER BY j.priority ASC, j.id ASC"
+		case "done":
+			orderBy = " ORDER BY COALESCE(j.finished_at, j.created_at) DESC, j.id DESC"
+		case "":
+			orderBy = ` ORDER BY
+				CASE j.status
+					WHEN 'running' THEN 0
+					WHEN 'retrying' THEN 1
+					WHEN 'dead_letter' THEN 2
+					WHEN 'queued' THEN 3
+					WHEN 'done' THEN 4
+					ELSE 5
+				END ASC,
+				CASE WHEN j.status = 'queued' THEN j.priority ELSE 0 END ASC,
+				CASE WHEN j.status = 'queued' THEN j.id ELSE 0 END ASC,
+				CASE WHEN j.status != 'queued' THEN COALESCE(j.finished_at, j.created_at) ELSE '' END DESC,
+				j.id DESC`
+		default:
+			orderBy = " ORDER BY j.id DESC"
+		}
+
+		q := selectCols
+		if len(baseWhere) > 0 {
+			q += " WHERE " + strings.Join(baseWhere, " AND ")
+		}
+		q += orderBy + " LIMIT ? OFFSET ?"
+		args := append(append([]any{}, baseArgs...), f.Limit, offset)
+
+		rows, err := s.metaDB.ReadPool().QueryContext(ctx, q, args...)
+		if err != nil {
+			return JobListPage{}, err
+		}
+		defer rows.Close()
+
+		var out []meta.CrawlJob
+		for rows.Next() {
+			var j meta.CrawlJob
+			var statusCode sql.NullInt64
+			if err := rows.Scan(
+				&j.ID, &j.JobType, &j.ArticleID, &j.SiteID,
+				&j.TargetURL, &j.TargetHost, &j.Priority, &j.Status,
+				&j.Attempt, &j.MaxAttempts, &j.RunAfter, &j.LockedBy,
+				&j.LeaseExpiresAt, &statusCode, &j.LastError, &j.CreatedAt, &j.FinishedAt,
+			); err != nil {
+				return JobListPage{}, err
+			}
+			if statusCode.Valid {
+				j.LastHTTPStatus = int(statusCode.Int64)
+			}
+			out = append(out, j)
+		}
+		if err := rows.Err(); err != nil {
+			return JobListPage{}, err
+		}
+		if out != nil {
+			page.Items = out
+		}
+		page.HasPrev = pageNum > 1
+		page.HasMore = page.TotalPages > 0 && pageNum < page.TotalPages
+		return page, nil
+	}
+
+	// Keyset cursor mode (Page <= 0).
+	where := append([]string{}, baseWhere...)
+	args := append([]any{}, baseArgs...)
 	backward := f.AfterID > 0
 	if backward {
 		where = append(where, "j.id > ?")
@@ -618,16 +849,10 @@ FROM crawl_jobs j`
 
 	existsQuery := func(op string, id int64) (bool, error) {
 		var exists int
-		var eq string
-		var eArgs []any
-		if status != "" {
-			eq = fmt.Sprintf("SELECT EXISTS(SELECT 1 FROM crawl_jobs WHERE status = ? AND id %s ?)", op)
-			eArgs = []any{status, id}
-		} else {
-			eq = fmt.Sprintf("SELECT EXISTS(SELECT 1 FROM crawl_jobs WHERE id %s ?)", op)
-			eArgs = []any{id}
-		}
-		if err := s.metaDB.ReadPool().QueryRowContext(ctx, eq, eArgs...).Scan(&exists); err != nil {
+		ew := append(append([]string{}, baseWhere...), fmt.Sprintf("j.id %s ?", op))
+		ea := append(append([]any{}, baseArgs...), id)
+		eq := "SELECT EXISTS(SELECT 1 FROM crawl_jobs j WHERE " + strings.Join(ew, " AND ") + ")"
+		if err := s.metaDB.ReadPool().QueryRowContext(ctx, eq, ea...).Scan(&exists); err != nil {
 			return false, err
 		}
 		return exists != 0, nil
@@ -656,19 +881,7 @@ FROM crawl_jobs j`
 				}
 				page.HasPrev = prev
 			} else {
-				var exists int
-				var eq string
-				var eArgs []any
-				if status != "" {
-					eq = "SELECT EXISTS(SELECT 1 FROM crawl_jobs WHERE status = ?)"
-					eArgs = []any{status}
-				} else {
-					eq = "SELECT EXISTS(SELECT 1 FROM crawl_jobs)"
-				}
-				if err := s.metaDB.ReadPool().QueryRowContext(ctx, eq, eArgs...).Scan(&exists); err != nil {
-					return JobListPage{}, err
-				}
-				page.HasPrev = exists != 0
+				page.HasPrev = page.TotalFiltered > 0
 			}
 		}
 	}
@@ -685,6 +898,108 @@ FROM crawl_jobs j`
 		}
 	}
 	return page, nil
+}
+
+// CancelJob cancels a single queued or retrying job.
+func (s *Scheduler) CancelJob(ctx context.Context, id int64) (meta.CrawlJob, error) {
+	nowStr := s.nowFn().Format(time.RFC3339Nano)
+	res, err := s.metaDB.WritePool().ExecContext(
+		ctx,
+		`UPDATE crawl_jobs
+		 SET status = 'canceled', locked_by = NULL, lease_expires_at = NULL, finished_at = ?
+		 WHERE id = ? AND status IN ('queued', 'retrying')`,
+		nowStr, id,
+	)
+	if err != nil {
+		return meta.CrawlJob{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return meta.CrawlJob{}, meta.ErrNotFound
+	}
+	return s.GetJob(ctx, id)
+}
+
+// CancelQueuedJobs cancels all queued or retrying jobs, optionally scoped to one host.
+func (s *Scheduler) CancelQueuedJobs(ctx context.Context, host string) (int64, error) {
+	nowStr := s.nowFn().Format(time.RFC3339Nano)
+	host = strings.TrimSpace(host)
+	var res sql.Result
+	var err error
+	if host != "" {
+		res, err = s.metaDB.WritePool().ExecContext(
+			ctx,
+			`UPDATE crawl_jobs
+			 SET status = 'canceled', locked_by = NULL, lease_expires_at = NULL, finished_at = ?
+			 WHERE target_host = ? AND status IN ('queued', 'retrying')`,
+			nowStr, host,
+		)
+	} else {
+		res, err = s.metaDB.WritePool().ExecContext(
+			ctx,
+			`UPDATE crawl_jobs
+			 SET status = 'canceled', locked_by = NULL, lease_expires_at = NULL, finished_at = ?
+			 WHERE status IN ('queued', 'retrying')`,
+			nowStr,
+		)
+	}
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// RetryAllDeadJobs resets all dead_letter jobs back to queued, optionally scoped to one host.
+func (s *Scheduler) RetryAllDeadJobs(ctx context.Context, host string) (int64, error) {
+	nowStr := s.nowFn().Format(time.RFC3339Nano)
+	host = strings.TrimSpace(host)
+	var res sql.Result
+	var err error
+	if host != "" {
+		res, err = s.metaDB.WritePool().ExecContext(
+			ctx,
+			`UPDATE crawl_jobs
+			 SET status = 'queued', attempt = 0, run_after = ?, locked_by = NULL,
+			     lease_expires_at = NULL, last_error = '', finished_at = NULL
+			 WHERE target_host = ? AND status = 'dead_letter'`,
+			nowStr, host,
+		)
+	} else {
+		res, err = s.metaDB.WritePool().ExecContext(
+			ctx,
+			`UPDATE crawl_jobs
+			 SET status = 'queued', attempt = 0, run_after = ?, locked_by = NULL,
+			     lease_expires_at = NULL, last_error = '', finished_at = NULL
+			 WHERE status = 'dead_letter'`,
+			nowStr,
+		)
+	}
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// ClearFinishedJobs deletes done and canceled rows from crawl_jobs without touching archived articles.
+func (s *Scheduler) ClearFinishedJobs(ctx context.Context, host string) (int64, error) {
+	host = strings.TrimSpace(host)
+	var res sql.Result
+	var err error
+	if host != "" {
+		res, err = s.metaDB.WritePool().ExecContext(
+			ctx,
+			`DELETE FROM crawl_jobs WHERE target_host = ? AND status IN ('done', 'canceled')`,
+			host,
+		)
+	} else {
+		res, err = s.metaDB.WritePool().ExecContext(
+			ctx,
+			`DELETE FROM crawl_jobs WHERE status IN ('done', 'canceled')`,
+		)
+	}
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 // ListJobs returns recent crawl jobs ordered by newest first.

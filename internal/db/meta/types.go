@@ -137,6 +137,13 @@ type ArticleFilter struct {
 	CursorID      string
 	Limit         int
 	SortBy        string
+	Year          string
+}
+
+// SiteYearCount represents the article count for a single publication year on a site.
+type SiteYearCount struct {
+	Year  string `json:"year"`
+	Count int    `json:"count"`
 }
 
 // ArticleListPage is a cursor-paginated batch of articles.

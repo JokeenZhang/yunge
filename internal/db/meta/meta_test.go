@@ -201,3 +201,56 @@ func TestSortByArchivedKeysetPagination(t *testing.T) {
 		t.Fatalf("unexpected archived page 2: %+v", p2)
 	}
 }
+
+func TestListSiteYearsAndYearFilter(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+
+	site, err := db.UpsertSite(ctx, Site{
+		SiteKey: "years.example.com",
+		Host:    "years.example.com",
+		Title:   "Years Blog",
+		BaseURL: "https://years.example.com",
+		Mode:    "tracked",
+	})
+	if err != nil {
+		t.Fatalf("upsert site: %v", err)
+	}
+	entries := []struct {
+		hash string
+		pub  string
+	}{
+		{"yh1", "2024-05-01T00:00:00Z"},
+		{"yh2", "2025-01-10T00:00:00Z"},
+		{"yh3", "2025-11-20T00:00:00Z"},
+	}
+	for _, e := range entries {
+		if _, err := db.UpsertArticle(ctx, Article{
+			SiteID:        site.ID,
+			OriginalURL:   "https://years.example.com/" + e.hash,
+			CanonicalURL:  "https://years.example.com/" + e.hash,
+			URLHash:       e.hash,
+			Title:         "Post " + e.hash,
+			PublishedAt:   e.pub,
+			ArchiveStatus: "archived",
+		}); err != nil {
+			t.Fatalf("upsert %s: %v", e.hash, err)
+		}
+	}
+
+	years, err := db.ListSiteYears(ctx, site.ID)
+	if err != nil {
+		t.Fatalf("list site years: %v", err)
+	}
+	if len(years) != 2 || years[0].Year != "2025" || years[0].Count != 2 || years[1].Year != "2024" || years[1].Count != 1 {
+		t.Fatalf("unexpected site years: %+v", years)
+	}
+
+	filtered, err := db.ListArticles(ctx, ArticleFilter{SiteID: site.ID, Year: "2025", Limit: 10})
+	if err != nil {
+		t.Fatalf("filter by year: %v", err)
+	}
+	if len(filtered.Items) != 2 || filtered.Items[0].URLHash != "yh3" || filtered.Items[1].URLHash != "yh2" {
+		t.Fatalf("unexpected 2025 articles: %+v", filtered.Items)
+	}
+}

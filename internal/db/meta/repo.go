@@ -633,6 +633,10 @@ func (d *DB) ListArticles(ctx context.Context, f ArticleFilter) (ArticleListPage
 		where = append(where, "a.site_id = ?")
 		args = append(args, f.SiteID)
 	}
+	if f.Year != "" {
+		where = append(where, "SUBSTR(COALESCE(a.published_at, a.created_at), 1, 4) = ?")
+		args = append(args, f.Year)
+	}
 	if f.GroupID != "" {
 		where = append(where, "s.group_id = ?")
 		args = append(args, f.GroupID)
@@ -1185,6 +1189,33 @@ func (d *DB) ReplaceArticleBlobs(ctx context.Context, articleID string, refs []A
 		}
 	}
 	return tx.Commit()
+}
+
+// ListSiteYears returns publication-year counts for a site ordered newest-first.
+func (d *DB) ListSiteYears(ctx context.Context, siteID string) ([]SiteYearCount, error) {
+	rows, err := d.read.QueryContext(
+		ctx,
+		`SELECT SUBSTR(COALESCE(published_at, created_at), 1, 4) AS yr, COUNT(*)
+		 FROM articles
+		 WHERE site_id = ?
+		 GROUP BY yr
+		 ORDER BY yr DESC`,
+		siteID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list site years: %w", err)
+	}
+	defer rows.Close()
+
+	var out []SiteYearCount
+	for rows.Next() {
+		var yc SiteYearCount
+		if err := rows.Scan(&yc.Year, &yc.Count); err != nil {
+			return nil, err
+		}
+		out = append(out, yc)
+	}
+	return out, rows.Err()
 }
 
 // GetViewCounts returns counts for sidebar smart views.

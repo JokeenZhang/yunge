@@ -51,6 +51,55 @@
     });
   }
 
+  function updateJobsLiveUI(data) {
+    if (!data || !data.counts) {
+      return;
+    }
+    var counts = data.counts;
+    ["all", "queued", "running", "retrying", "done", "dead_letter", "canceled"].forEach(function (k) {
+      var el = document.querySelector('[data-job-count="' + k + '"]');
+      if (el && typeof counts[k] === "number") {
+        el.textContent = String(counts[k]);
+      }
+    });
+    if (!Array.isArray(data.hosts)) {
+      return;
+    }
+    data.hosts.forEach(function (h) {
+      var pctEl = document.querySelector('[data-host-pct="' + h.host + '"]');
+      if (pctEl) {
+        pctEl.textContent = String(h.percent_done || 0) + "%";
+      }
+      var barEl = document.querySelector('[data-host-bar="' + h.host + '"]');
+      if (barEl) {
+        barEl.style.width = String(h.percent_done || 0) + "%";
+        if ((h.active_count || 0) === 0) {
+          barEl.classList.add("done");
+        } else {
+          barEl.classList.remove("done");
+        }
+      }
+      var statsEl = document.querySelector('[data-host-stats="' + h.host + '"]');
+      if (statsEl) {
+        var parts = ["完成 " + (h.done || 0), "排队 " + (h.queued || 0)];
+        if (h.running > 0) parts.push("执行中 " + h.running);
+        if (h.retrying > 0) parts.push("重试 " + h.retrying);
+        if (h.dead_letter > 0) parts.push("死信 " + h.dead_letter);
+        if (h.canceled > 0) parts.push("已取消 " + h.canceled);
+        statsEl.textContent = parts.join(" · ");
+      }
+      var curEl = document.querySelector('[data-host-current="' + h.host + '"]');
+      if (curEl) {
+        if (h.current_url) {
+          var prefix = h.current_status === "running" ? "正在抓" : (h.current_status === "retrying" ? "重试中" : "下一条");
+          curEl.textContent = prefix + " #" + h.current_job_id + "：" + h.current_url;
+        } else {
+          curEl.textContent = "已全部处理完毕";
+        }
+      }
+    });
+  }
+
   function setupQueueAutoRefresh() {
     var badge = document.getElementById("sidebar-job-count");
     if (!badge) {
@@ -60,6 +109,7 @@
     if (!initial || initial <= 0) {
       return;
     }
+    var intervalMs = location.pathname === "/jobs" ? 3000 : 2000;
     var timer = setInterval(function () {
       fetch("/api/v1/jobs?limit=1", { credentials: "same-origin" })
         .then(function (r) { return r.ok ? r.json() : null; })
@@ -69,17 +119,18 @@
           }
           var total = (data.counts.queued || 0) + (data.counts.running || 0) + (data.counts.retrying || 0);
           badge.textContent = String(total);
+          if (location.pathname === "/jobs") {
+            updateJobsLiveUI(data);
+          }
           if (total === 0) {
             clearInterval(timer);
-            var isPagedJobs = location.pathname === "/jobs" &&
-              (location.search.indexOf("before_id=") !== -1 || location.search.indexOf("after_id=") !== -1);
-            if (location.pathname === "/" || (location.pathname === "/jobs" && !isPagedJobs)) {
+            if (location.pathname === "/") {
               location.reload();
             }
           }
         })
         .catch(function () {});
-    }, 2000);
+    }, intervalMs);
   }
 
   function setupPrefixSelection() {

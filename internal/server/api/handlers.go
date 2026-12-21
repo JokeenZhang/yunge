@@ -979,15 +979,20 @@ func (h *Handler) RemoveArticleFromCollection(w http.ResponseWriter, r *http.Req
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// ListJobs handles GET /api/v1/jobs with keyset pagination and status counts.
+// ListJobs handles GET /api/v1/jobs with page-number or keyset pagination, filters, counts, and host summaries.
 func (h *Handler) ListJobs(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	f := queue.JobFilter{
 		Status: strings.TrimSpace(q.Get("status")),
+		Host:   strings.TrimSpace(q.Get("host")),
+		Query:  strings.TrimSpace(q.Get("q")),
 		Limit:  50,
 	}
 	if lim, err := strconv.Atoi(q.Get("limit")); err == nil && lim > 0 {
 		f.Limit = lim
+	}
+	if pg, err := strconv.Atoi(q.Get("page")); err == nil && pg > 0 {
+		f.Page = pg
 	}
 	if beforeID, err := strconv.ParseInt(q.Get("before_id"), 10, 64); err == nil && beforeID > 0 {
 		f.BeforeID = beforeID
@@ -1001,6 +1006,75 @@ func (h *Handler) ListJobs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, page)
+}
+
+func readOptionalHost(r *http.Request) string {
+	if h := strings.TrimSpace(r.URL.Query().Get("host")); h != "" {
+		return h
+	}
+	if r.Body == nil || r.ContentLength == 0 {
+		return ""
+	}
+	var body struct {
+		Host string `json:"host"`
+	}
+	_ = json.NewDecoder(http.MaxBytesReader(nil, r.Body, 4096)).Decode(&body)
+	return strings.TrimSpace(body.Host)
+}
+
+// CancelJob handles POST /api/v1/jobs/{id}/cancel.
+func (h *Handler) CancelJob(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid job id")
+		return
+	}
+	job, err := h.scheduler.CancelJob(r.Context(), id)
+	if errors.Is(err, meta.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "cancelable job not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to cancel job")
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
+}
+
+// CancelQueuedJobs handles POST /api/v1/jobs/cancel-queued.
+func (h *Handler) CancelQueuedJobs(w http.ResponseWriter, r *http.Request) {
+	host := readOptionalHost(r)
+	n, err := h.scheduler.CancelQueuedJobs(r.Context(), host)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to cancel queued jobs")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"canceled": n, "host": host})
+}
+
+// RetryDeadJobs handles POST /api/v1/jobs/retry-dead.
+func (h *Handler) RetryDeadJobs(w http.ResponseWriter, r *http.Request) {
+	host := readOptionalHost(r)
+	n, err := h.scheduler.RetryAllDeadJobs(r.Context(), host)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to retry dead jobs")
+		return
+	}
+	if h.runner != nil && n > 0 {
+		h.runner.NotifyJob()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"retried": n, "host": host})
+}
+
+// ClearFinishedJobs handles POST /api/v1/jobs/clear-finished.
+func (h *Handler) ClearFinishedJobs(w http.ResponseWriter, r *http.Request) {
+	host := readOptionalHost(r)
+	n, err := h.scheduler.ClearFinishedJobs(r.Context(), host)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to clear finished jobs")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"cleared": n, "host": host})
 }
 
 // RetryJob handles POST /api/v1/jobs/{id}/retry.

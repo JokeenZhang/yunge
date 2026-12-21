@@ -463,19 +463,43 @@ func TestJobsPaginationAndStatusFilterHTTP(t *testing.T) {
 		}
 	}
 
-	// Page 1 returns 50 rows with next link.
+	// Page 1 returns 50 rows with host progress card, numbered pager, and page jump.
 	p1Req := httptest.NewRequest(http.MethodGet, "/jobs", nil)
 	p1Rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(p1Rec, p1Req)
 	p1Body := p1Rec.Body.String()
-	if p1Rec.Code != http.StatusOK || !strings.Contains(p1Body, "全部 (55)") || !strings.Contains(p1Body, "死信 (5)") {
+	if p1Rec.Code != http.StatusOK || !strings.Contains(p1Body, `data-job-count="all">55</span>`) || !strings.Contains(p1Body, `data-job-count="dead_letter">5</span>`) {
 		t.Fatalf("GET /jobs missing expected counts")
 	}
-	if !strings.Contains(p1Body, "/jobs?before_id=") || !strings.Contains(p1Body, "下一页 →") {
-		t.Fatalf("GET /jobs missing next page link")
+	if !strings.Contains(p1Body, `data-host-card="page.example.com"`) || !strings.Contains(p1Body, "第 1 / 2 页") || !strings.Contains(p1Body, `name="page"`) {
+		t.Fatalf("GET /jobs missing host card or numbered page jump")
+	}
+	if !strings.Contains(p1Body, "下一页 →") || !strings.Contains(p1Body, "/jobs?page=2") {
+		t.Fatalf("GET /jobs missing page 2 link")
+	}
+	// Dead-letter jobs must appear before done jobs on page 1.
+	if strings.Index(p1Body, "badge-danger\">死信") > strings.Index(p1Body, "badge-ok\">已完成") {
+		t.Fatalf("expected dead_letter rows sorted before done rows on page 1")
 	}
 
-	// API keyset pagination returns 20 items, next_before_id, has_more, and counts.
+	// Page 2 shows remaining 5 rows and prev/first links.
+	p2Req := httptest.NewRequest(http.MethodGet, "/jobs?page=2", nil)
+	p2Rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(p2Rec, p2Req)
+	p2Body := p2Rec.Body.String()
+	if p2Rec.Code != http.StatusOK || !strings.Contains(p2Body, "第 2 / 2 页") || !strings.Contains(p2Body, "← 上一页") {
+		t.Fatalf("GET /jobs?page=2 unexpected body")
+	}
+
+	// Host + query + limit filtering.
+	hqReq := httptest.NewRequest(http.MethodGet, "/jobs?host=page.example.com&limit=20", nil)
+	hqRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(hqRec, hqReq)
+	if hqRec.Code != http.StatusOK || !strings.Contains(hqRec.Body.String(), "第 1 / 3 页") {
+		t.Fatalf("GET /jobs?limit=20 expected 3 pages")
+	}
+
+	// API keyset pagination returns 20 items, next_before_id, has_more, counts, and hosts.
 	apiReq := httptest.NewRequest(http.MethodGet, "/api/v1/jobs?limit=20", nil)
 	apiRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(apiRec, apiReq)
@@ -483,24 +507,77 @@ func TestJobsPaginationAndStatusFilterHTTP(t *testing.T) {
 	if err := json.Unmarshal(apiRec.Body.Bytes(), &apiOut); err != nil {
 		t.Fatalf("decode /api/v1/jobs: %v", err)
 	}
-	if len(apiOut.Items) != 20 || !apiOut.HasMore || apiOut.NextBeforeID <= 0 || apiOut.Counts.All != 55 || apiOut.Counts.DeadLetter != 5 {
-		t.Fatalf("unexpected /api/v1/jobs page: len=%d hasMore=%v next=%d counts=%+v", len(apiOut.Items), apiOut.HasMore, apiOut.NextBeforeID, apiOut.Counts)
-	}
-
-	// Page 2 using before_id shows remaining 5 rows and prev link.
-	p2Req := httptest.NewRequest(http.MethodGet, "/jobs?before_id=6", nil)
-	p2Rec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(p2Rec, p2Req)
-	p2Body := p2Rec.Body.String()
-	if p2Rec.Code != http.StatusOK || !strings.Contains(p2Body, "← 上一页") || !strings.Contains(p2Body, "after_id=") {
-		t.Fatalf("GET /jobs?before_id=6 missing prev page link")
+	if len(apiOut.Items) != 20 || !apiOut.HasMore || apiOut.NextBeforeID <= 0 || apiOut.Counts.All != 55 || apiOut.Counts.DeadLetter != 5 || len(apiOut.Hosts) != 1 {
+		t.Fatalf("unexpected /api/v1/jobs page: len=%d hasMore=%v next=%d counts=%+v hosts=%+v", len(apiOut.Items), apiOut.HasMore, apiOut.NextBeforeID, apiOut.Counts, apiOut.Hosts)
 	}
 
 	// Status filter shows only 5 dead_letter rows.
 	dlReq := httptest.NewRequest(http.MethodGet, "/jobs?status=dead_letter", nil)
 	dlRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(dlRec, dlReq)
-	if dlRec.Code != http.StatusOK || !strings.Contains(dlRec.Body.String(), "共 5 条，当前显示 5 条") {
+	if dlRec.Code != http.StatusOK || !strings.Contains(dlRec.Body.String(), "共 5 条 · 第 1 / 1 页") {
 		t.Fatalf("GET /jobs?status=dead_letter unexpected summary")
+	}
+
+	// Queue controls: retry dead, enqueue & cancel single + bulk, clear finished (articles remain untouched).
+	site, _ := metaDB.UpsertSite(ctx, meta.Site{
+		SiteKey: "keep.example.com",
+		Host:    "keep.example.com",
+		Title:   "Keep Blog",
+		BaseURL: "https://keep.example.com",
+		Mode:    "tracked",
+	})
+	keptArt, _ := metaDB.UpsertArticle(ctx, meta.Article{
+		SiteID:        site.ID,
+		OriginalURL:   "https://keep.example.com/a1",
+		CanonicalURL:  "https://keep.example.com/a1",
+		URLHash:       "keep-a1",
+		Title:         "Kept Article",
+		PublishedAt:   "2025-05-01T00:00:00Z",
+		ArchiveStatus: "archived",
+	})
+	retryReq := httptest.NewRequest(http.MethodPost, "/api/v1/jobs/retry-dead", nil)
+	retryRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(retryRec, retryReq)
+	if retryRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/jobs/retry-dead status=%d", retryRec.Code)
+	}
+	cancelReq := httptest.NewRequest(http.MethodPost, "/jobs/cancel-queued", bytes.NewBufferString("return_to=/jobs?status=queued"))
+	cancelReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	cancelRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(cancelRec, cancelReq)
+	if cancelRec.Code != http.StatusSeeOther || !strings.HasPrefix(cancelRec.Header().Get("Location"), "/jobs?") {
+		t.Fatalf("POST /jobs/cancel-queued unexpected redirect: %d %q", cancelRec.Code, cancelRec.Header().Get("Location"))
+	}
+	clearReq := httptest.NewRequest(http.MethodPost, "/api/v1/jobs/clear-finished", nil)
+	clearRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(clearRec, clearReq)
+	if clearRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/jobs/clear-finished status=%d", clearRec.Code)
+	}
+	if _, err := metaDB.GetArticle(ctx, keptArt.ID); err != nil {
+		t.Fatalf("clear-finished must never delete articles: %v", err)
+	}
+
+	// Blogger site home supports year filtering and >50 cursor pagination.
+	for i := 0; i < 55; i++ {
+		if _, err := metaDB.UpsertArticle(ctx, meta.Article{
+			SiteID:        site.ID,
+			OriginalURL:   "https://keep.example.com/p/" + strings.Repeat("a", 1) + string(rune('a'+(i%26))) + string(rune('0'+(i/10))) + string(rune('0'+(i%10))),
+			CanonicalURL:  "https://keep.example.com/p/" + string(rune('a'+(i%26))) + string(rune('0'+(i/10))) + string(rune('0'+(i%10))),
+			URLHash:       "site-pg-" + string(rune('a'+(i/26))) + string(rune('a'+(i%26))) + string(rune('0'+(i%10))),
+			Title:         "Site Post",
+			PublishedAt:   "2024-06-01T00:00:00Z",
+			ArchiveStatus: "archived",
+		}); err != nil {
+			t.Fatalf("seed site article %d: %v", i, err)
+		}
+	}
+	siteReq := httptest.NewRequest(http.MethodGet, "/sites/"+site.ID, nil)
+	siteRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(siteRec, siteReq)
+	siteBody := siteRec.Body.String()
+	if siteRec.Code != http.StatusOK || !strings.Contains(siteBody, "2024 (55)") || !strings.Contains(siteBody, "2025 (1)") || !strings.Contains(siteBody, "加载下一页") {
+		t.Fatalf("GET /sites/{id} missing year tabs or pagination")
 	}
 }

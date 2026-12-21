@@ -29,11 +29,20 @@
 
   <form method="get" action="/sites/{{.Site.ID}}" style="display:flex; gap:8px; flex-wrap:wrap; margin-top:10px;">
     <input type="text" name="q" value="{{.SearchQ}}" placeholder="在当前博主文章内搜索…" style="max-width:280px;">
+    {{if .ActiveYear}}<input type="hidden" name="year" value="{{.ActiveYear}}">{{end}}
     <button type="submit" class="btn btn-sm">筛选</button>
-    <a class="btn btn-sm {{if eq .Filter ""}}active{{end}}" href="/sites/{{.Site.ID}}">全部</a>
-    <a class="btn btn-sm {{if eq .Filter "starred"}}active{{end}}" href="/sites/{{.Site.ID}}?filter=starred">仅看星标</a>
-    <a class="btn btn-sm {{if eq .Filter "unread"}}active{{end}}" href="/sites/{{.Site.ID}}?filter=unread">仅看未读</a>
+    <a class="btn btn-sm {{if eq .Filter ""}}active{{end}}" href="/sites/{{.Site.ID}}{{if .ActiveYear}}?year={{.ActiveYear}}{{end}}">全部</a>
+    <a class="btn btn-sm {{if eq .Filter "starred"}}active{{end}}" href="/sites/{{.Site.ID}}?filter=starred{{if .ActiveYear}}&year={{.ActiveYear}}{{end}}">仅看星标</a>
+    <a class="btn btn-sm {{if eq .Filter "unread"}}active{{end}}" href="/sites/{{.Site.ID}}?filter=unread{{if .ActiveYear}}&year={{.ActiveYear}}{{end}}">仅看未读</a>
   </form>
+  {{if .YearCounts}}
+  <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:10px;">
+    <a class="btn btn-sm {{if eq .ActiveYear ""}}btn-primary{{end}}" href="/sites/{{.Site.ID}}{{if .Filter}}?filter={{.Filter}}{{end}}">全部年份</a>
+    {{range .YearCounts}}
+    <a class="btn btn-sm {{if eq $.ActiveYear .Year}}btn-primary{{end}}" href="/sites/{{$.Site.ID}}?year={{.Year}}{{if $.Filter}}&filter={{$.Filter}}{{end}}">{{.Year}} ({{.Count}})</a>
+    {{end}}
+  </div>
+  {{end}}
 </div>
 
 {{range .Years}}
@@ -58,5 +67,15 @@
 </div>
 {{else}}
 <div class="card empty-state">该博主暂无归档文章，可点击上方「增量检查新文章」开始收割。</div>
+{{end}}
+{{if or .HasCursor .HasMore}}
+<div style="display:flex; justify-content:center; gap:8px; margin-top:16px;">
+  {{if .HasCursor}}
+  <a class="btn btn-sm" href="{{.FirstURL}}">返回第一页</a>
+  {{end}}
+  {{if .HasMore}}
+  <a class="btn btn-sm" href="{{.NextURL}}">加载下一页</a>
+  {{end}}
+</div>
 {{end}}
 {{end}}

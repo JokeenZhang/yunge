@@ -142,6 +142,10 @@ func New(
 
 	mux.Handle("GET /api/v1/jobs", s.requireAPIAuth(http.HandlerFunc(apiH.ListJobs)))
 	mux.Handle("POST /api/v1/jobs/{id}/retry", s.requireAPIAuth(http.HandlerFunc(apiH.RetryJob)))
+	mux.Handle("POST /api/v1/jobs/{id}/cancel", s.requireAPIAuth(http.HandlerFunc(apiH.CancelJob)))
+	mux.Handle("POST /api/v1/jobs/cancel-queued", s.requireAPIAuth(http.HandlerFunc(apiH.CancelQueuedJobs)))
+	mux.Handle("POST /api/v1/jobs/retry-dead", s.requireAPIAuth(http.HandlerFunc(apiH.RetryDeadJobs)))
+	mux.Handle("POST /api/v1/jobs/clear-finished", s.requireAPIAuth(http.HandlerFunc(apiH.ClearFinishedJobs)))
 
 	// Vault blob serving and sandboxed clean.html preview (fixed 4-level path so ../../../../_blobs/... resolves unmodified).
 	mux.Handle("GET /vault/_blobs/{p1}/{p2}/{file}", s.requireUIAuth(http.HandlerFunc(s.serveBlob)))
@@ -164,6 +168,10 @@ func New(
 	mux.Handle("POST /import/linkding", s.requireUIAuth(http.HandlerFunc(uiH.ImportLinkdingSubmit)))
 	mux.Handle("GET /jobs", s.requireUIAuth(http.HandlerFunc(uiH.JobsPage)))
 	mux.Handle("POST /jobs/{id}/retry", s.requireUIAuth(http.HandlerFunc(uiH.RetryJobSubmit)))
+	mux.Handle("POST /jobs/{id}/cancel", s.requireUIAuth(http.HandlerFunc(uiH.CancelJobSubmit)))
+	mux.Handle("POST /jobs/cancel-queued", s.requireUIAuth(http.HandlerFunc(uiH.CancelQueuedSubmit)))
+	mux.Handle("POST /jobs/retry-dead", s.requireUIAuth(http.HandlerFunc(uiH.RetryDeadSubmit)))
+	mux.Handle("POST /jobs/clear-finished", s.requireUIAuth(http.HandlerFunc(uiH.ClearFinishedSubmit)))
 	mux.Handle("GET /manage", s.requireUIAuth(http.HandlerFunc(uiH.SitesPage)))
 	mux.Handle("POST /manage/groups", s.requireUIAuth(http.HandlerFunc(uiH.CreateGroupSubmit)))
 	mux.Handle("POST /manage/collections", s.requireUIAuth(http.HandlerFunc(uiH.CreateCollectionSubmit)))
