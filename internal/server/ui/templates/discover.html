@@ -19,6 +19,11 @@
       <input type="url" name="url" placeholder="https://example.com 或 https://github.com/owner/repo/tree/master" required>
       <button type="submit" class="btn btn-primary">开始探测</button>
     </div>
+    <!-- Opt-in entry-page-only scan for column/archive pages (unchecked by default) -->
+    <label style="display:flex; align-items:center; gap:6px; font-size:13px; color:var(--muted);">
+      <input type="checkbox" name="entry_page_only" value="1">
+      仅发现当前入口页内链接（适合专栏/目录页，如 /Daily/、/archives/）
+    </label>
     <!-- Opt-in recursive GitHub Trees API scan (unchecked by default) -->
     <label style="display:flex; align-items:center; gap:6px; font-size:13px; color:var(--muted);">
       <input type="checkbox" name="recursive_github_tree" value="1">
@@ -56,6 +61,12 @@
 <div class="card">
   <h3 style="margin:0 0 8px; font-size:16px;">候选预览：{{.Batch.Site.Title}}（共 {{.Batch.Total}} 条）</h3>
   <form method="post" action="/discover/{{.Batch.BatchID}}/commit">
+    <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:10px;">
+      <button type="button" class="btn btn-sm" id="prefix-select-all">全选</button>
+      <button type="button" class="btn btn-sm" id="prefix-select-none">全不选</button>
+      <button type="button" class="btn btn-sm" id="prefix-select-default">恢复默认</button>
+      <span class="muted" id="prefix-selected-summary" style="font-size:12px;"></span>
+    </div>
     <div style="overflow-x:auto; margin-bottom:14px;">
       <table class="data-table">
         <thead>
@@ -72,9 +83,9 @@
           {{range .Batch.Clusters}}
           <tr>
             <td>
-              <input type="checkbox" name="prefixes" value="{{.PathPrefix}}" {{if .DefaultSelected}}checked{{end}}>
+              <input type="checkbox" class="prefix-cb" name="prefixes" value="{{.PathPrefix}}" data-pending="{{.PendingCount}}" data-default="{{if .DefaultSelected}}1{{else}}0{{end}}" {{if .DefaultSelected}}checked{{end}}>
             </td>
-            <td><code>{{.PathPrefix}}</code></td>
+            <td><code>{{.PathPrefix}}</code>{{if eq .PathPrefix "/*"}} <span class="muted" style="font-size:11px;">（根目录单段文章）</span>{{end}}</td>
             <td>{{.TotalCount}}</td>
             <td>{{.PendingCount}}</td>
             <td>{{.ArchivedCount}}</td>

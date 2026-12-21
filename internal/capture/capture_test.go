@@ -410,6 +410,31 @@ func TestBuiltinSiteRules(t *testing.T) {
 	}
 }
 
+func TestFrameworkDetectionAndMinuteISODate(t *testing.T) {
+	vpHTML := `<html><head><title>VitePress Doc</title></head><body><aside>Sidebar Nav</aside><main><div class="vp-doc"><h1>Quick Start</h1><a class="header-anchor" href="#quick-start">#</a><p>VitePress documentation body paragraph extracted cleanly via DOM framework rule.</p></div></main></body></html>`
+	pre, err := PreprocessHTML(vpHTML, "https://docs.example.org/guide/")
+	if err != nil {
+		t.Fatalf("preprocess vp: %v", err)
+	}
+	ext, err := ExtractAndLocalize(context.Background(), pre, "https://docs.example.org/guide/", meta.SiteConfig{}, nil, nil, "YungeTest/1.0", nil)
+	if err != nil {
+		t.Fatalf("extract vp: %v", err)
+	}
+	if !strings.Contains(ext.ArticleMD, "VitePress documentation body") || strings.Contains(ext.ArticleMD, "Sidebar Nav") {
+		t.Fatalf("vitepress framework rule failed:\n%s", ext.ArticleMD)
+	}
+
+	bearHTML := `<html><head><title>Bear Post</title></head><body><main><h1>周末流水账</h1><time datetime="2026-12-19T14:00Z">19 Dec, 2026</time><p>` + strings.Repeat("Bear Blog content paragraph with clean semantic markup. ", 6) + `</p></main></body></html>`
+	pre2, _ := PreprocessHTML(bearHTML, "https://blog.example.me/20261219/")
+	ext2, err := ExtractAndLocalize(context.Background(), pre2, "https://blog.example.me/20261219/", meta.SiteConfig{}, nil, nil, "YungeTest/1.0", nil)
+	if err != nil {
+		t.Fatalf("extract bear: %v", err)
+	}
+	if ext2.PublishedAt != "2026-12-19T14:00:00Z" {
+		t.Fatalf("expected minute-precision ISO date normalized to 2026-12-19T14:00:00Z, got %q", ext2.PublishedAt)
+	}
+}
+
 func TestCanonicalizeURL(t *testing.T) {
 	got, host, err := CanonicalizeURL("HTTPS://Blog.Example.COM:443/posts/go/?utm_source=rss&page=2#sec")
 	if err != nil {

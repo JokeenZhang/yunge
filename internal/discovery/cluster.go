@@ -2,6 +2,7 @@ package discovery
 
 import (
 	"net/url"
+	"path"
 	"strings"
 
 	"github.com/yunge-org/yunge/internal/capture"
@@ -17,12 +18,65 @@ var defaultExcludedPrefixes = map[string]bool{
 	"/authors":    true,
 	"/search":     true,
 	"/about":      true,
+	"/about-me":   true,
 	"/contact":    true,
 	"/privacy":    true,
+	"/terms":      true,
+	"/feed":       true,
+	"/rss":        true,
+	"/atom":       true,
+	"/links":      true,
+	"/friends":    true,
+	"/archives":   true,
+	"/archive":    true,
+	"/projects":   true,
+	"/subscribe":  true,
+	"/login":      true,
+	"/signup":     true,
+	"/wp-content": true,
+	"/wp-json":    true,
+	"/assets":     true,
+	"/static":     true,
+	"/sitemap":    true,
 }
 
-// ExtractPathPrefix computes the clustering path prefix for a discovered URL.
-// GitHub repository blob URLs cluster by /<owner>/<repo>/blob/<branch>/<dir>/ (or root branch).
+var nonArticleExts = map[string]bool{
+	".png":   true,
+	".jpg":   true,
+	".jpeg":  true,
+	".gif":   true,
+	".webp":  true,
+	".svg":   true,
+	".ico":   true,
+	".pdf":   true,
+	".zip":   true,
+	".gz":    true,
+	".xml":   true,
+	".json":  true,
+	".css":   true,
+	".js":    true,
+	".woff":  true,
+	".woff2": true,
+	".mp3":   true,
+	".mp4":   true,
+	".txt":   true,
+}
+
+// IsNonArticleAssetURL reports whether the URL path ends with a static media, feed, or archive extension.
+func IsNonArticleAssetURL(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	ext := strings.ToLower(path.Ext(u.Path))
+	return nonArticleExts[ext]
+}
+
+// ExtractPathPrefix computes the clustering path prefix for a discovered URL:
+//   - GitHub blob URLs cluster by /<owner>/<repo>/blob/<branch>/<dir>/ (or root branch).
+//   - Single-segment flat root paths (Bear Blog, Ghost, flat WordPress permalinks)
+//     cluster into "/*" unless the segment is a known excluded utility path.
+//   - Multi-segment paths cluster by their first segment (e.g. /posts/, /2026/).
 func ExtractPathPrefix(rawURL string) string {
 	u, err := url.Parse(rawURL)
 	if err != nil {
@@ -42,14 +96,39 @@ func ExtractPathPrefix(rawURL string) string {
 		}
 		return "/" + owner + "/" + repo + "/blob/"
 	}
+	if len(parts) == 1 {
+		key := "/" + strings.ToLower(parts[0])
+		if defaultExcludedPrefixes[key] {
+			return "/" + parts[0] + "/"
+		}
+		return "/*"
+	}
 	return "/" + parts[0] + "/"
 }
 
 // IsDefaultExcludedPrefix reports whether prefix matches common non-article listing paths.
 func IsDefaultExcludedPrefix(prefix string) bool {
+	if prefix == "/*" {
+		return false
+	}
 	trimmed := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(prefix)), "/")
 	if trimmed == "" {
 		return true
 	}
 	return defaultExcludedPrefixes[trimmed]
+}
+
+// IsTaxonomySitemapURL reports whether a child sitemap URL clearly holds tag, category, or author indexes.
+func IsTaxonomySitemapURL(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	base := strings.ToLower(path.Base(u.Path))
+	for _, token := range []string{"tag-sitemap", "post_tag-sitemap", "category-sitemap", "author-sitemap", "taxonomy-sitemap"} {
+		if strings.Contains(base, token) {
+			return true
+		}
+	}
+	return false
 }

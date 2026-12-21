@@ -83,9 +83,57 @@
     }, 2000);
   }
 
+  function setupPrefixSelection() {
+    var boxes = Array.from(document.querySelectorAll("input.prefix-cb"));
+    var summary = document.getElementById("prefix-selected-summary");
+    if (boxes.length === 0) {
+      return;
+    }
+    function updateSummary() {
+      if (!summary) {
+        return;
+      }
+      var count = 0;
+      var pending = 0;
+      boxes.forEach(function (cb) {
+        if (cb.checked) {
+          count += 1;
+          pending += parseInt(cb.getAttribute("data-pending") || "0", 10);
+        }
+      });
+      summary.textContent = "已选 " + count + " 个前缀（约 " + pending + " 篇待抓）";
+    }
+    boxes.forEach(function (cb) {
+      cb.addEventListener("change", updateSummary);
+    });
+    var btnAll = document.getElementById("prefix-select-all");
+    var btnNone = document.getElementById("prefix-select-none");
+    var btnDef = document.getElementById("prefix-select-default");
+    if (btnAll) {
+      btnAll.addEventListener("click", function () {
+        boxes.forEach(function (cb) { cb.checked = true; });
+        updateSummary();
+      });
+    }
+    if (btnNone) {
+      btnNone.addEventListener("click", function () {
+        boxes.forEach(function (cb) { cb.checked = false; });
+        updateSummary();
+      });
+    }
+    if (btnDef) {
+      btnDef.addEventListener("click", function () {
+        boxes.forEach(function (cb) { cb.checked = cb.getAttribute("data-default") === "1"; });
+        updateSummary();
+      });
+    }
+    updateSummary();
+  }
+
   document.addEventListener("DOMContentLoaded", function () {
     setupModeSwitch();
     setupLightbox();
     setupQueueAutoRefresh();
+    setupPrefixSelection();
   });
 })();

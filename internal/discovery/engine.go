@@ -29,12 +29,13 @@ import (
 )
 
 const (
-	maxDiscoveryURLs    = 2000
+	maxDiscoveryURLs    = 5000
+	maxExcludedPerPref  = 20
 	maxSitemapDepth     = 3
-	maxSitemapFetches   = 25
+	maxSitemapFetches   = 40
 	maxFeedFetches      = 5
 	maxArchiveDepth     = 5
-	maxSitemapXMLBytes  = 15 << 20
+	maxSitemapXMLBytes  = 25 << 20
 	maxPaginationVisits = 40
 )
 
@@ -55,6 +56,7 @@ type Engine struct {
 // DiscoverOptions controls optional discovery behaviors (all disabled by default).
 type DiscoverOptions struct {
 	RecursiveGitHubTree bool `json:"recursive_github_tree"`
+	EntryPageOnly       bool `json:"entry_page_only"`
 }
 
 // NewEngine creates a discovery engine protected by the SSRF-safe HTTP client.
@@ -165,12 +167,14 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 
 	batchID := meta.NewID()
 	seen := make(map[string]meta.DiscoveryCandidate)
+	excludedCounts := make(map[string]int)
+	activeCount := 0
 	addCandidate := func(rawURL, via, lastMod string) {
-		if len(seen) >= maxDiscoveryURLs {
-			return
-		}
 		canon, cHost, cErr := capture.CanonicalizeURL(rawURL)
 		if cErr != nil || cHost != host {
+			return
+		}
+		if IsNonArticleAssetURL(canon) {
 			return
 		}
 		hash := capture.URLHash(canon)
@@ -178,10 +182,29 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 			return
 		}
 		prefix := ExtractPathPrefix(canon)
-		decision := "pending"
 		if IsDefaultExcludedPrefix(prefix) {
-			decision = "excluded"
+			// Cap stored excluded samples per prefix so massive /tags/ indexes never starve real articles.
+			if excludedCounts[prefix] >= maxExcludedPerPref {
+				return
+			}
+			excludedCounts[prefix]++
+			seen[hash] = meta.DiscoveryCandidate{
+				SiteID:        site.ID,
+				BatchID:       batchID,
+				URL:           canon,
+				CanonicalURL:  canon,
+				URLHash:       hash,
+				PathPrefix:    prefix,
+				DiscoveredVia: via,
+				LastMod:       strings.TrimSpace(lastMod),
+				Decision:      "excluded",
+			}
+			return
 		}
+		if activeCount >= maxDiscoveryURLs {
+			return
+		}
+		activeCount++
 		seen[hash] = meta.DiscoveryCandidate{
 			SiteID:        site.ID,
 			BatchID:       batchID,
@@ -191,7 +214,7 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 			PathPrefix:    prefix,
 			DiscoveredVia: via,
 			LastMod:       strings.TrimSpace(lastMod),
-			Decision:      decision,
+			Decision:      "pending",
 		}
 	}
 
@@ -211,12 +234,15 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 				e.logger.Warn("github recursive tree API failed", "owner", owner, "repo", repo, "err", err)
 			}
 		}
+	} else if opts.EntryPageOnly {
+		// Entry-page-only mode: skip site-wide sitemaps/RSS and collect only links inside the submitted page/column.
+		e.discoverEntryPage(ctx, site.ID, canonEntry, baseOrigin, host, site.Title, addCandidate)
 	} else {
 		// Tier 1: robots.txt & sitemap.xml recursion.
 		sitemaps := e.findSitemapURLs(ctx, baseOrigin, site.Config.SitemapURL)
 		smVisited := make(map[string]bool)
 		for _, sm := range sitemaps {
-			if len(seen) >= maxDiscoveryURLs || len(smVisited) >= maxSitemapFetches {
+			if activeCount >= maxDiscoveryURLs || len(smVisited) >= maxSitemapFetches {
 				break
 			}
 			e.walkSitemap(ctx, sm, host, 0, smVisited, addCandidate)
@@ -236,7 +262,7 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 				feedURLs = append([]string{site.Config.RSSURL}, feedURLs...)
 			}
 			for i, fURL := range feedURLs {
-				if i >= maxFeedFetches || len(seen) >= maxDiscoveryURLs {
+				if i >= maxFeedFetches || activeCount >= maxDiscoveryURLs {
 					break
 				}
 				e.discoverFeed(ctx, fURL, addCandidate)
@@ -246,8 +272,8 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 		}
 
 		// Tier 2: same-host archive pagination crawl when sitemap yielded few articles.
-		if len(seen) < 5 {
-			seeds := []string{canonEntry, baseOrigin + "/archives", baseOrigin + "/posts", baseOrigin + "/blog"}
+		if activeCount < 5 {
+			seeds := []string{canonEntry, baseOrigin + "/archives", baseOrigin + "/archive", baseOrigin + "/posts", baseOrigin + "/blog", baseOrigin + "/articles"}
 			e.crawlArchives(ctx, seeds, host, addCandidate)
 		}
 	}
@@ -604,6 +630,9 @@ func (e *Engine) walkSitemap(ctx context.Context, smURL, targetHost string, dept
 	var idx sitemapIndexXML
 	if err := xml.Unmarshal(data, &idx); err == nil && len(idx.Sitemaps) > 0 {
 		for _, sm := range idx.Sitemaps {
+			if IsTaxonomySitemapURL(sm.Loc) {
+				continue
+			}
 			e.walkSitemap(ctx, sm.Loc, targetHost, depth+1, visited, add)
 		}
 		return
@@ -809,7 +838,89 @@ func extractPageTitle(pageHTML string) string {
 	return strings.TrimSpace(doc.Find("title").First().Text())
 }
 
+func (e *Engine) discoverEntryPage(ctx context.Context, siteID, entryURL, baseOrigin, targetHost, currentTitle string, add func(string, string, string)) {
+	type queueItem struct {
+		url   string
+		depth int
+	}
+	visited := make(map[string]bool)
+	q := []queueItem{{url: entryURL, depth: 0}}
+	visits := 0
+	for len(q) > 0 && visits < maxPaginationVisits {
+		cur := q[0]
+		q = q[1:]
+		if cur.depth > maxArchiveDepth {
+			continue
+		}
+		canon, h, err := capture.CanonicalizeURL(cur.url)
+		if err != nil || h != targetHost || visited[canon] {
+			continue
+		}
+		visited[canon] = true
+		visits++
+
+		htmlStr, _, err := e.fetchHTML(ctx, canon)
+		if err != nil {
+			e.logger.Warn("entry page discovery fetch failed", "url", logging.RedactURL(canon), "err", err)
+			continue
+		}
+		if cur.depth == 0 {
+			if pt := extractPageTitle(htmlStr); pt != "" && currentTitle == targetHost {
+				_, _ = e.metaDB.UpdateSite(ctx, siteID, meta.SitePatch{Title: &pt})
+			}
+			e.tryCacheFavicon(ctx, siteID, htmlStr, canon, baseOrigin)
+		}
+		doc, err := goquery.NewDocumentFromReader(strings.NewReader(htmlStr))
+		if err != nil {
+			continue
+		}
+		// Prefer links inside <main> or <article> and exclude site chrome (<nav>/<header>/<footer>).
+		scope := doc.Find("main").First()
+		if scope.Length() == 0 {
+			scope = doc.Find("article").First()
+		}
+		if scope.Length() == 0 {
+			scope = doc.Selection
+		}
+		scope = scope.Clone()
+		scope.Find("nav, header, footer").Remove()
+
+		base, _ := url.Parse(canon)
+		scope.Find("a[href]").Each(func(_ int, a *goquery.Selection) {
+			href := strings.TrimSpace(a.AttrOr("href", ""))
+			if href == "" || strings.HasPrefix(href, "#") {
+				return
+			}
+			ref, err := url.Parse(href)
+			if err != nil {
+				return
+			}
+			abs := base.ResolveReference(ref)
+			if abs.Scheme != "http" && abs.Scheme != "https" {
+				return
+			}
+			if !strings.EqualFold(abs.Hostname(), targetHost) {
+				return
+			}
+			abs.Fragment = ""
+			nextCanon, _, nErr := capture.CanonicalizeURL(abs.String())
+			if nErr != nil || nextCanon == canon {
+				return
+			}
+			rel := strings.ToLower(a.AttrOr("rel", ""))
+			cls := strings.ToLower(a.AttrOr("class", ""))
+			if strings.Contains(rel, "next") || strings.Contains(cls, "next") || isPaginationLink(abs.Path) {
+				if cur.depth+1 <= maxArchiveDepth && !visited[nextCanon] {
+					q = append(q, queueItem{url: nextCanon, depth: cur.depth + 1})
+				}
+				return
+			}
+			add(nextCanon, "archive_crawl", "")
+		})
+	}
+}
+
 func isPaginationLink(p string) bool {
 	lp := strings.ToLower(p)
-	return strings.Contains(lp, "/page/") || strings.Contains(lp, "/archives/page/")
+	return strings.Contains(lp, "/page/") || strings.Contains(lp, "/archives/page/") || strings.Contains(lp, "/blog/page/")
 }

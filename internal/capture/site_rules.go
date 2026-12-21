@@ -1,6 +1,10 @@
 package capture
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/PuerkitoBio/goquery"
+)
 
 // SiteRule defines built-in extraction selectors for a known blog or documentation platform.
 type SiteRule struct {
@@ -141,4 +145,71 @@ func DefaultContentSelector(host string) string {
 		return r.ContentSelector
 	}
 	return ""
+}
+
+// frameworkRules detects common static-site and documentation frameworks by DOM signature
+// when no user selector or host-specific rule matches.
+var frameworkRules = []struct {
+	name            string
+	probeSelector   string
+	contentSelector string
+	removeSelectors []string
+}{
+	{
+		name:            "Hugo PaperMod",
+		probeSelector:   ".post-single .post-content",
+		contentSelector: ".post-single .post-content",
+		removeSelectors: []string{".post-tags", ".share-buttons", ".paginav"},
+	},
+	{
+		name:            "VitePress",
+		probeSelector:   ".vp-doc",
+		contentSelector: ".vp-doc",
+		removeSelectors: []string{".header-anchor"},
+	},
+	{
+		name:            "Docusaurus",
+		probeSelector:   ".theme-doc-markdown.markdown",
+		contentSelector: ".theme-doc-markdown.markdown",
+		removeSelectors: []string{".hash-link"},
+	},
+	{
+		name:            "MkDocs Material",
+		probeSelector:   "article.md-content__inner",
+		contentSelector: "article.md-content__inner",
+		removeSelectors: []string{".headerlink", ".md-content__button"},
+	},
+	{
+		name:            "Quartz",
+		probeSelector:   "article.popover-hint",
+		contentSelector: "article.popover-hint",
+	},
+	{
+		name:            "Docsify",
+		probeSelector:   ".markdown-section",
+		contentSelector: ".markdown-section",
+	},
+	{
+		name:            "Sphinx",
+		probeSelector:   "div.document div.body",
+		contentSelector: "div.document div.body",
+		removeSelectors: []string{".headerlink"},
+	},
+}
+
+// DetectFrameworkRule inspects doc for well-known static-site/documentation DOM signatures.
+func DetectFrameworkRule(doc *goquery.Document) (SiteRule, bool) {
+	if doc == nil {
+		return SiteRule{}, false
+	}
+	for _, fr := range frameworkRules {
+		if doc.Find(fr.probeSelector).Length() > 0 {
+			return SiteRule{
+				Name:            fr.name,
+				ContentSelector: fr.contentSelector,
+				RemoveSelectors: fr.removeSelectors,
+			}, true
+		}
+	}
+	return SiteRule{}, false
 }

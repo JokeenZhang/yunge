@@ -262,11 +262,12 @@ func runDiscover(args []string) error {
 	fs := flag.NewFlagSet("discover", flag.ContinueOnError)
 	cfgFile := fs.String("config", "", "optional YAML config file path")
 	recursiveGH := fs.Bool("recursive-github-tree", false, "recursively discover subdirectory .md files via GitHub Trees API")
+	entryOnly := fs.Bool("entry-page-only", false, "discover links only from the submitted entry page/column")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() < 1 {
-		return fmt.Errorf("missing target URL: yunge discover [-recursive-github-tree] <url>")
+		return fmt.Errorf("missing target URL: yunge discover [-entry-page-only] [-recursive-github-tree] <url>")
 	}
 	targetURL := strings.TrimSpace(fs.Arg(0))
 
@@ -293,6 +294,7 @@ func runDiscover(args []string) error {
 
 	view, err := disc.DiscoverWithOptions(context.Background(), targetURL, discovery.DiscoverOptions{
 		RecursiveGitHubTree: *recursiveGH,
+		EntryPageOnly:       *entryOnly,
 	})
 	if err != nil {
 		return err

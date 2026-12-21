@@ -477,8 +477,10 @@ func (h *Handler) DiscoverSubmit(w http.ResponseWriter, r *http.Request) {
 	_ = r.ParseForm()
 	entryURL := strings.TrimSpace(r.FormValue("url"))
 	recursiveTree := r.FormValue("recursive_github_tree") == "1"
+	entryOnly := r.FormValue("entry_page_only") == "1"
 	view, err := h.discovery.DiscoverWithOptions(r.Context(), entryURL, discovery.DiscoverOptions{
 		RecursiveGitHubTree: recursiveTree,
+		EntryPageOnly:       entryOnly,
 	})
 	if err != nil {
 		http.Redirect(w, r, "/discover?err="+urlQueryEscape("发现失败："+err.Error()), http.StatusSeeOther)

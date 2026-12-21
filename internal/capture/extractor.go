@@ -123,6 +123,9 @@ func ExtractAndLocalize(
 		if rule, ok := DefaultSiteRule(parsedURL.Hostname()); ok {
 			selector = rule.ContentSelector
 			removeSelectors = append(removeSelectors, rule.RemoveSelectors...)
+		} else if fw, ok := DetectFrameworkRule(doc); ok {
+			selector = fw.ContentSelector
+			removeSelectors = append(removeSelectors, fw.RemoveSelectors...)
 		}
 	}
 	if selector != "" {
@@ -194,6 +197,11 @@ func ExtractAndLocalize(
 	}
 	if result.PublishedAt == "" {
 		result.PublishedAt = extractDateFallback(doc.Selection)
+	} else if strings.HasSuffix(result.PublishedAt, "T00:00:00Z") {
+		// Upgrade date-only guesses from trafilatura when <time datetime> carries exact time.
+		if fb := extractDateFallback(doc.Selection); fb != "" && !strings.HasSuffix(fb, "T00:00:00Z") && len(fb) >= 10 && fb[:10] == result.PublishedAt[:10] {
+			result.PublishedAt = fb
+		}
 	}
 	if result.Title == "" {
 		result.Title = finalURL
@@ -426,6 +434,8 @@ func normalizeDate(raw string) string {
 	layouts := []string{
 		time.RFC3339Nano,
 		time.RFC3339,
+		"2006-01-02T15:04Z07:00",
+		"2006-01-02T15:04",
 		"2006-01-02 15:04:05",
 		"2006-01-02",
 	}
