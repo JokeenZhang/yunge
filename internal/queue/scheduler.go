@@ -484,6 +484,8 @@ type HostJobSummary struct {
 	Canceled      int    `json:"canceled"`
 	ActiveCount   int    `json:"active_count"`
 	PercentDone   int    `json:"percent_done"`
+	DoneLast5Min  int    `json:"done_last_5m,omitempty"`
+	ETAMinutes    int    `json:"eta_minutes,omitempty"`
 	CurrentJobID  int64  `json:"current_job_id,omitempty"`
 	CurrentURL    string `json:"current_url,omitempty"`
 	CurrentStatus string `json:"current_status,omitempty"`
@@ -605,6 +607,20 @@ func (s *Scheduler) GetHostJobSummaries(ctx context.Context) ([]HostJobSummary, 
 			hs.PercentDone = pct
 		}
 		if hs.ActiveCount > 0 {
+			since5m := s.nowFn().Add(-5 * time.Minute).Format(time.RFC3339Nano)
+			var done5m int
+			if err := s.metaDB.ReadPool().QueryRowContext(
+				ctx,
+				`SELECT COUNT(*) FROM crawl_jobs WHERE target_host = ? AND status = 'done' AND finished_at >= ?`,
+				hs.Host, since5m,
+			).Scan(&done5m); err == nil && done5m > 0 {
+				hs.DoneLast5Min = done5m
+				eta := (hs.ActiveCount*5 + done5m - 1) / done5m
+				if eta < 1 {
+					eta = 1
+				}
+				hs.ETAMinutes = eta
+			}
 			var curID int64
 			var curURL, curStatus string
 			err := s.metaDB.ReadPool().QueryRowContext(

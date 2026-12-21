@@ -20,6 +20,7 @@
       <button type="submit" class="btn btn-sm">清理已完成记录</button>
     </form>
     {{end}}
+    <a class="btn btn-sm btn-primary" id="jobs-stale-pill" href="{{.CurrentURL}}" style="display:none;">队列有更新，点击刷新</a>
     <a class="btn btn-sm" href="{{.CurrentURL}}">刷新</a>
   </div>
 </div>
@@ -28,9 +29,9 @@
 <div class="flash">{{.Flash}}</div>
 {{end}}
 
-{{if .Hosts}}
+{{if .ActiveHosts}}
 <div class="host-grid">
-  {{range .Hosts}}
+  {{range .ActiveHosts}}
   <div class="host-card" data-host-card="{{.Host}}">
     <div class="host-card-head">
       <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">{{.Host}}</span>
@@ -40,7 +41,7 @@
       <div class="progress-fill {{if eq .ActiveCount 0}}done{{end}}" data-host-bar="{{.Host}}" style="width:{{.PercentDone}}%;"></div>
     </div>
     <div class="muted" style="font-size:12px; margin-bottom:6px;" data-host-stats="{{.Host}}">
-      完成 {{.Done}} · 排队 {{.Queued}}{{if gt .Running 0}} · 执行中 {{.Running}}{{end}}{{if gt .Retrying 0}} · 重试 {{.Retrying}}{{end}}{{if gt .DeadLetter 0}} · 死信 {{.DeadLetter}}{{end}}{{if gt .Canceled 0}} · 已取消 {{.Canceled}}{{end}}
+      完成 {{.Done}} · 排队 {{.Queued}}{{if gt .Running 0}} · 执行中 {{.Running}}{{end}}{{if gt .Retrying 0}} · 重试 {{.Retrying}}{{end}}{{if gt .DeadLetter 0}} · 死信 {{.DeadLetter}}{{end}}{{if gt .Canceled 0}} · 已取消 {{.Canceled}}{{end}}{{if gt .ETAMinutes 0}} · 预计约 {{.ETAMinutes}} 分钟{{end}}
     </div>
     <div class="host-current" data-host-current="{{.Host}}">
       {{if .CurrentURL}}
@@ -69,6 +70,16 @@
   </div>
   {{end}}
 </div>
+{{end}}
+{{if .CompletedHosts}}
+<details class="card" style="padding:10px 14px; margin-bottom:12px;">
+  <summary class="muted" style="cursor:pointer; font-size:13px;">已完成站点（{{len .CompletedHosts}} 个）</summary>
+  <div style="display:flex; flex-wrap:wrap; gap:6px; margin-top:8px;">
+    {{range .CompletedHosts}}
+    <a class="btn btn-sm" href="/jobs?host={{.Host | urlquery}}">{{.Host}}（完成 {{.Done}}）</a>
+    {{end}}
+  </div>
+</details>
 {{end}}
 
 <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin-bottom:10px;">
@@ -112,6 +123,7 @@
         <th>目标 URL</th>
         <th>状态</th>
         <th>重试</th>
+        <th>时间</th>
         <th>错误</th>
         <th>操作</th>
       </tr>
@@ -131,6 +143,7 @@
           {{else}}<span class="badge">排队中</span>{{end}}
         </td>
         <td>{{.Attempt}}/{{.MaxAttempts}}</td>
+        <td class="muted" style="white-space:nowrap; font-size:12px;">{{if .FinishedAt}}{{shortDateTime .FinishedAt}}{{else}}{{shortDateTime .CreatedAt}}{{end}}</td>
         <td class="muted" style="max-width:240px; word-break:break-word;">{{.LastError}}</td>
         <td style="white-space:nowrap;">
           {{if and (eq .Status "done") .ArticleID}}
@@ -152,7 +165,7 @@
       </tr>
       {{else}}
       <tr>
-        <td colspan="7" class="empty-state">队列暂无匹配任务</td>
+        <td colspan="8" class="empty-state">队列暂无匹配任务</td>
       </tr>
       {{end}}
     </tbody>

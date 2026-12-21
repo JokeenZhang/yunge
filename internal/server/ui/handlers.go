@@ -105,6 +105,20 @@ func NewHandler(
 			}
 			return raw
 		},
+		"shortDateTime": func(raw string) string {
+			if len(raw) >= 16 {
+				return raw[5:10] + " " + raw[11:16]
+			}
+			return raw
+		},
+		"siteInitial": func(title string) string {
+			s := strings.TrimSpace(title)
+			if s == "" {
+				return "?"
+			}
+			r := []rune(s)
+			return strings.ToUpper(string(r[0]))
+		},
 		"joinCSV": func(vals []string) string {
 			return strings.Join(vals, ", ")
 		},
@@ -1074,7 +1088,7 @@ func (h *Handler) ArticleUpdate(w http.ResponseWriter, r *http.Request) {
 	if patch.Tags != nil && h.runner != nil {
 		h.runner.NotifyFTS()
 	}
-	http.Redirect(w, r, "/articles/"+id+"?msg="+urlQueryEscape("已保存并同步 meta.json"), http.StatusSeeOther)
+	http.Redirect(w, r, "/articles/"+id+"?msg="+urlQueryEscape("笔记已保存"), http.StatusSeeOther)
 }
 
 // JobsPage displays host progress summaries, status-aware smart ordering, filters, and numbered pagination.
@@ -1137,12 +1151,23 @@ func (h *Handler) JobsPage(w http.ResponseWriter, r *http.Request) {
 		return buildJobsURL(status, host, searchQ, p, limit)
 	})
 
+	var activeHosts, completedHosts []queue.HostJobSummary
+	for _, hs := range page.Hosts {
+		if hs.ActiveCount > 0 || hs.DeadLetter > 0 {
+			activeHosts = append(activeHosts, hs)
+		} else {
+			completedHosts = append(completedHosts, hs)
+		}
+	}
+
 	h.exec(w, "jobs.html", map[string]any{
-		"Title":         "抓取队列 · 芸阁",
-		"Sidebar":       sidebar,
-		"Jobs":          page.Items,
-		"Counts":        page.Counts,
-		"Hosts":         page.Hosts,
+		"Title":          "抓取队列 · 芸阁",
+		"Sidebar":        sidebar,
+		"Jobs":           page.Items,
+		"Counts":         page.Counts,
+		"Hosts":          page.Hosts,
+		"ActiveHosts":    activeHosts,
+		"CompletedHosts": completedHosts,
 		"ActiveStatus":  status,
 		"ActiveHost":    host,
 		"SearchQ":       searchQ,

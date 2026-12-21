@@ -9,6 +9,12 @@
   <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
+  <header class="mobile-header">
+    <button type="button" id="drawer-open-btn" class="btn btn-sm" aria-label="打开菜单">☰</button>
+    <a href="/" class="brand-title" style="font-size:16px;">芸阁</a>
+    <button type="button" class="btn btn-sm" data-theme-toggle title="切换明暗主题">◐</button>
+  </header>
+  <div id="sidebar-backdrop" class="sidebar-backdrop"></div>
   <div class="app-shell">
     <aside class="sidebar">
       <div class="brand">
@@ -56,15 +62,15 @@
 
       {{if or .Sidebar.Groups .Sidebar.UngroupedSites}}
       <div class="nav-section">
-        <div class="nav-label">博主分组</div>
+        <div class="nav-label">{{if .Sidebar.Groups}}博主分组{{else}}追踪博主{{end}}</div>
         {{range .Sidebar.Groups}}
         <details class="group-details" open>
           <summary>{{if .Group.Icon}}{{.Group.Icon}} {{end}}{{.Group.Name}}</summary>
           {{range .Sites}}
           <a class="nav-item {{if eq $.Sidebar.ActiveSiteID .ID}}active{{end}}" href="/sites/{{.ID}}">
-            <span>
-              {{if .FaviconBlobSHA256}}<img class="site-fav" src="/api/v1/sites/{{.ID}}/favicon" alt="">{{end}}{{.Title}}
-              {{if gt .OriginDeadCount 0}}<span class="badge badge-danger" style="font-size:10px;">失联</span>{{end}}
+            <span class="nav-item-label">
+              {{if .FaviconBlobSHA256}}<img class="site-fav" src="/api/v1/sites/{{.ID}}/favicon" alt="">{{else}}<span class="site-avatar">{{siteInitial .Title}}</span>{{end}}<span class="nav-item-text">{{.Title}}</span>
+              {{if gt .OriginDeadCount 0}}<span class="badge badge-danger" style="font-size:10px; margin-left:4px;">失联</span>{{end}}
             </span>
             <span class="nav-count">{{.ArticleCount}}</span>
           </a>
@@ -73,9 +79,9 @@
         {{end}}
         {{range .Sidebar.UngroupedSites}}
         <a class="nav-item {{if eq $.Sidebar.ActiveSiteID .ID}}active{{end}}" href="/sites/{{.ID}}">
-          <span>
-            {{if .FaviconBlobSHA256}}<img class="site-fav" src="/api/v1/sites/{{.ID}}/favicon" alt="">{{end}}{{.Title}}
-            {{if gt .OriginDeadCount 0}}<span class="badge badge-danger" style="font-size:10px;">失联</span>{{end}}
+          <span class="nav-item-label">
+            {{if .FaviconBlobSHA256}}<img class="site-fav" src="/api/v1/sites/{{.ID}}/favicon" alt="">{{else}}<span class="site-avatar">{{siteInitial .Title}}</span>{{end}}<span class="nav-item-text">{{.Title}}</span>
+            {{if gt .OriginDeadCount 0}}<span class="badge badge-danger" style="font-size:10px; margin-left:4px;">失联</span>{{end}}
           </span>
           <span class="nav-count">{{.ArticleCount}}</span>
         </a>

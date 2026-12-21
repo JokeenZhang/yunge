@@ -86,6 +86,7 @@
         if (h.retrying > 0) parts.push("重试 " + h.retrying);
         if (h.dead_letter > 0) parts.push("死信 " + h.dead_letter);
         if (h.canceled > 0) parts.push("已取消 " + h.canceled);
+        if (h.eta_minutes > 0) parts.push("预计约 " + h.eta_minutes + " 分钟");
         statsEl.textContent = parts.join(" · ");
       }
       var curEl = document.querySelector('[data-host-current="' + h.host + '"]');
@@ -109,6 +110,11 @@
     if (!initial || initial <= 0) {
       return;
     }
+    var doneEl = document.querySelector('[data-job-count="done"]');
+    var deadEl = document.querySelector('[data-job-count="dead_letter"]');
+    var initDone = doneEl ? parseInt(doneEl.textContent || "0", 10) : null;
+    var initDead = deadEl ? parseInt(deadEl.textContent || "0", 10) : null;
+    var stalePill = document.getElementById("jobs-stale-pill");
     var intervalMs = location.pathname === "/jobs" ? 3000 : 2000;
     var timer = setInterval(function () {
       fetch("/api/v1/jobs?limit=1", { credentials: "same-origin" })
@@ -121,6 +127,9 @@
           badge.textContent = String(total);
           if (location.pathname === "/jobs") {
             updateJobsLiveUI(data);
+            if (stalePill && ((initDone !== null && data.counts.done !== initDone) || (initDead !== null && data.counts.dead_letter !== initDead))) {
+              stalePill.style.display = "inline-flex";
+            }
           }
           if (total === 0) {
             clearInterval(timer);
@@ -387,6 +396,72 @@
     });
   }
 
+  function setupMobileDrawer() {
+    var openBtn = document.getElementById("drawer-open-btn");
+    var backdrop = document.getElementById("sidebar-backdrop");
+    var sidebar = document.querySelector(".sidebar");
+    if (!openBtn || !backdrop || !sidebar) {
+      return;
+    }
+    function closeDrawer() {
+      sidebar.classList.remove("drawer-open");
+      backdrop.classList.remove("open");
+    }
+    openBtn.addEventListener("click", function () {
+      sidebar.classList.add("drawer-open");
+      backdrop.classList.add("open");
+    });
+    backdrop.addEventListener("click", closeDrawer);
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape") {
+        closeDrawer();
+      }
+    });
+  }
+
+  function setupKeyboardShortcuts() {
+    document.addEventListener("keydown", function (ev) {
+      var t = ev.target;
+      var tag = t && t.tagName ? t.tagName.toUpperCase() : "";
+      if (ev.key === "Escape") {
+        document.querySelectorAll("details.dropdown[open]").forEach(function (d) { d.removeAttribute("open"); });
+        return;
+      }
+      if (ev.metaKey || ev.ctrlKey || ev.altKey) {
+        return;
+      }
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (t && t.isContentEditable)) {
+        return;
+      }
+      if (ev.key === "/") {
+        var searchInput = document.querySelector('input[name="q"]');
+        if (searchInput) {
+          ev.preventDefault();
+          searchInput.focus();
+          searchInput.select();
+        }
+      } else if (ev.key === "s") {
+        var starBtn = document.querySelector("[data-ajax-star]");
+        if (starBtn) {
+          ev.preventDefault();
+          starBtn.click();
+        }
+      } else if (ev.key === "j") {
+        var nextLink = document.querySelector("[data-nav-next]");
+        if (nextLink && nextLink.href) {
+          ev.preventDefault();
+          location.href = nextLink.href;
+        }
+      } else if (ev.key === "k") {
+        var prevLink = document.querySelector("[data-nav-prev]");
+        if (prevLink && prevLink.href) {
+          ev.preventDefault();
+          location.href = prevLink.href;
+        }
+      }
+    });
+  }
+
   document.addEventListener("DOMContentLoaded", function () {
     setupThemeToggle();
     setupFlashDismiss();
@@ -398,5 +473,7 @@
     setupBackToTop();
     setupAjaxArticleActions();
     setupSelectorTester();
+    setupMobileDrawer();
+    setupKeyboardShortcuts();
   });
 })();
