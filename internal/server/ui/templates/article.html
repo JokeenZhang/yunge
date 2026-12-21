@@ -56,7 +56,13 @@
 <div class="reader-grid">
   <div>
     <div id="mode-md-panel" class="reader-article">
-      <h1 class="reader-title">{{.Article.Title}}</h1>
+      <h1 class="reader-title">
+        {{if .Article.OriginalURL}}
+        <a class="reader-title-link" href="{{.Article.OriginalURL}}" target="_blank" rel="noopener noreferrer" title="打开原文">{{.Article.Title}}<span class="reader-title-ext" aria-hidden="true">↗</span></a>
+        {{else}}
+        {{.Article.Title}}
+        {{end}}
+      </h1>
       <div class="meta-row" style="margin-bottom:22px; padding-bottom:14px; border-bottom:1px solid var(--border);">
         <span>{{.Article.SiteHost}}</span>
         {{if .Article.Author}}<span>作者：{{.Article.Author}}</span>{{end}}
