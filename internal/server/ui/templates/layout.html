@@ -1,0 +1,122 @@
+{{define "layout"}}
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{.Title}}</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <a href="/">
+          <div class="brand-title">芸阁</div>
+          <div class="brand-sub">Yunge Archive</div>
+        </a>
+        {{if .Sidebar.AuthEnabled}}
+        <form method="post" action="/logout">
+          <button type="submit" class="btn btn-sm">退出</button>
+        </form>
+        {{end}}
+      </div>
+
+      <div class="nav-section">
+        <div class="nav-label">智能视图</div>
+        <a class="nav-item {{if eq .Sidebar.ActiveView "all"}}active{{end}}" href="/?view=all">
+          <span>全部归档</span>
+          <span class="nav-count">{{.Sidebar.Counts.All}}</span>
+        </a>
+        <a class="nav-item {{if eq .Sidebar.ActiveView "starred"}}active{{end}}" href="/?view=starred">
+          <span>星标精选</span>
+          <span class="nav-count">{{.Sidebar.Counts.Starred}}</span>
+        </a>
+        <a class="nav-item {{if eq .Sidebar.ActiveView "unread"}}active{{end}}" href="/?view=unread">
+          <span>待阅读</span>
+          <span class="nav-count">{{.Sidebar.Counts.Unread}}</span>
+        </a>
+        <a class="nav-item {{if eq .Sidebar.ActiveView "origin_dead"}}active{{end}}" href="/?view=origin_dead">
+          <span>原站已失联</span>
+          <span class="nav-count">{{.Sidebar.Counts.OriginDead}}</span>
+        </a>
+        <a class="nav-item {{if eq .Sidebar.ActiveView "adhoc"}}active{{end}}" href="/?view=adhoc">
+          <span>零散单篇</span>
+          <span class="nav-count">{{.Sidebar.Counts.Adhoc}}</span>
+        </a>
+        <a class="nav-item {{if eq .Sidebar.ActiveView "needs_manual"}}active{{end}}" href="/?view=needs_manual">
+          <span>异常待处理</span>
+          <span class="nav-count">{{.Sidebar.Counts.NeedsManual}}</span>
+        </a>
+      </div>
+
+      {{if or .Sidebar.Groups .Sidebar.UngroupedSites}}
+      <div class="nav-section">
+        <div class="nav-label">博主分组</div>
+        {{range .Sidebar.Groups}}
+        <details class="group-details" open>
+          <summary>{{if .Group.Icon}}{{.Group.Icon}} {{end}}{{.Group.Name}}</summary>
+          {{range .Sites}}
+          <a class="nav-item {{if eq $.Sidebar.ActiveSiteID .ID}}active{{end}}" href="/?site_id={{.ID}}">
+            <span>{{.Title}}</span>
+            <span class="nav-count">{{.ArticleCount}}</span>
+          </a>
+          {{end}}
+        </details>
+        {{end}}
+        {{range .Sidebar.UngroupedSites}}
+        <a class="nav-item {{if eq $.Sidebar.ActiveSiteID .ID}}active{{end}}" href="/?site_id={{.ID}}">
+          <span>{{.Title}}</span>
+          <span class="nav-count">{{.ArticleCount}}</span>
+        </a>
+        {{end}}
+      </div>
+      {{end}}
+
+      {{if .Sidebar.Collections}}
+      <div class="nav-section">
+        <div class="nav-label">专题合集</div>
+        {{range .Sidebar.Collections}}
+        <a class="nav-item {{if eq $.Sidebar.ActiveColID .ID}}active{{end}}" href="/?collection_id={{.ID}}">
+          <span>{{.Name}}</span>
+          <span class="nav-count">{{.ArticleCount}}</span>
+        </a>
+        {{end}}
+      </div>
+      {{end}}
+
+      {{if .Sidebar.Tags}}
+      <div class="nav-section">
+        <div class="nav-label">标签</div>
+        {{range .Sidebar.Tags}}
+        <a class="nav-item {{if eq $.Sidebar.ActiveTag .Name}}active{{end}}" href="/?tag={{.Name}}">
+          <span># {{.Name}}</span>
+          <span class="nav-count">{{.ArticleCount}}</span>
+        </a>
+        {{end}}
+      </div>
+      {{end}}
+
+      <div class="nav-section">
+        <div class="nav-label">运维管理</div>
+        <a class="nav-item {{if eq .Sidebar.ActiveView "jobs"}}active{{end}}" href="/jobs">
+          <span>抓取队列</span>
+          <span class="nav-count">{{.Sidebar.Counts.QueuedJobs}}</span>
+        </a>
+        <a class="nav-item {{if eq .Sidebar.ActiveView "sites"}}active{{end}}" href="/manage">
+          <span>博主与合集</span>
+        </a>
+      </div>
+    </aside>
+
+    <main class="main-pane">
+      {{template "content" .}}
+    </main>
+  </div>
+  <div id="lightbox" class="lightbox">
+    <img src="" alt="预览图片">
+  </div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
+{{end}}

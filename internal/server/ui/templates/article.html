@@ -1,0 +1,103 @@
+{{define "content"}}
+{{if .Flash}}
+<div class="flash">{{.Flash}}</div>
+{{end}}
+
+<div class="topbar">
+  <div style="display:flex; gap:8px; align-items:center;">
+    <a class="btn btn-sm" href="/">← 返回列表</a>
+    <button type="button" id="mode-md-btn" class="btn btn-sm active">纯净图文</button>
+    <button type="button" id="mode-clean-btn" class="btn btn-sm">语义原貌</button>
+  </div>
+  <div style="display:flex; gap:8px; align-items:center;">
+    <a class="btn btn-sm" href="{{.Article.OriginalURL}}" target="_blank" rel="noopener noreferrer">打开原站</a>
+    <form method="post" action="/articles/{{.Article.ID}}/update">
+      <input type="hidden" name="action" value="toggle_star">
+      <button type="submit" class="btn btn-sm {{if .Article.IsStarred}}active{{end}}">
+        {{if .Article.IsStarred}}★ 已星标{{else}}☆ 星标{{end}}
+      </button>
+    </form>
+  </div>
+</div>
+
+<div class="reader-grid">
+  <div>
+    <div id="mode-md-panel" class="reader-article">
+      <h1>{{.Article.Title}}</h1>
+      <div class="meta-row" style="margin-bottom:20px; padding-bottom:12px; border-bottom:1px solid var(--border);">
+        <span>{{.Article.SiteHost}}</span>
+        {{if .Article.Author}}<span>作者：{{.Article.Author}}</span>{{end}}
+        {{if .Article.PublishedAt}}<span>发布：{{shortDate .Article.PublishedAt}}</span>{{end}}
+        <span>字数：{{.Article.WordCount}}</span>
+        <span class="badge">{{archiveLabel .Article.ArchiveStatus}}</span>
+        {{if or (eq .Article.OriginStatus "dead_404") (eq .Article.OriginStatus "dead_dns")}}
+        <span class="badge badge-danger">原站已失联</span>
+        {{end}}
+      </div>
+      <div class="reader-body">
+        {{.BodyHTML}}
+      </div>
+    </div>
+
+    <!-- Sandboxed iframe preview isolates clean.html with strict CSP headers -->
+    <div id="mode-clean-panel" style="display:none;">
+      <iframe
+        class="clean-frame"
+        sandbox=""
+        referrerpolicy="no-referrer"
+        data-src="{{.CleanURL}}"
+        title="语义原貌预览"
+      ></iframe>
+    </div>
+  </div>
+
+  <aside class="reader-side">
+    <div class="card">
+      <div class="nav-label" style="padding:0 0 8px;">阅读状态</div>
+      <form method="post" action="/articles/{{.Article.ID}}/update" style="display:flex; gap:6px; flex-wrap:wrap;">
+        <input type="hidden" name="action" value="read_status">
+        <button type="submit" name="read_status" value="unread" class="btn btn-sm {{if eq .Article.ReadStatus "unread"}}active{{end}}">未读</button>
+        <button type="submit" name="read_status" value="reading" class="btn btn-sm {{if eq .Article.ReadStatus "reading"}}active{{end}}">阅读中</button>
+        <button type="submit" name="read_status" value="read" class="btn btn-sm {{if eq .Article.ReadStatus "read"}}active{{end}}">已读</button>
+      </form>
+    </div>
+
+    <div class="card">
+      <form method="post" action="/articles/{{.Article.ID}}/update">
+        <input type="hidden" name="action" value="meta">
+        <div class="nav-label" style="padding:0 0 6px;">标签（逗号分隔）</div>
+        <input type="text" name="tags" value="{{joinCSV .Article.Tags}}" placeholder="Go, NAS, 架构" style="margin-bottom:10px;">
+
+        {{if .Collections}}
+        <div class="nav-label" style="padding:0 0 6px;">专题合集</div>
+        <div style="margin-bottom:10px;">
+          {{range .Collections}}
+          <label style="display:block; font-size:13px; margin:3px 0;">
+            <input type="checkbox" name="collection_ids" value="{{.ID}}" {{if hasString $.Article.CollectionIDs .ID}}checked{{end}}>
+            {{.Name}}
+          </label>
+          {{end}}
+        </div>
+        {{end}}
+
+        <div class="nav-label" style="padding:0 0 6px;">个人批注（Markdown）</div>
+        <textarea name="user_note" rows="5" placeholder="记录你的阅读摘录与想法…" style="margin-bottom:10px;">{{.Article.UserNote}}</textarea>
+        <button type="submit" class="btn btn-primary btn-sm" style="width:100%;">保存并同步 meta.json</button>
+      </form>
+    </div>
+
+    {{if .TOC}}
+    <div class="card">
+      <div class="nav-label" style="padding:0 0 8px;">目录</div>
+      <ul class="toc-list">
+        {{range .TOC}}
+        <li class="{{if eq .Level 3}}toc-h3{{end}}">
+          <a href="#{{.ID}}">{{.Text}}</a>
+        </li>
+        {{end}}
+      </ul>
+    </div>
+    {{end}}
+  </aside>
+</div>
+{{end}}

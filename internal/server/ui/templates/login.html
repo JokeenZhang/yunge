@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>登录 · 芸阁</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <div class="login-wrap">
+    <div class="card login-card">
+      <h1 style="margin:0 0 6px; font-size:22px;">芸阁 Yunge</h1>
+      <p class="muted" style="margin:0 0 16px;">请输入 <code>YUNGE_API_TOKEN</code> 登录管理与阅读界面。</p>
+      {{if .Error}}
+      <div class="flash flash-err">{{.Error}}</div>
+      {{end}}
+      <form method="post" action="/login" style="display:flex; flex-direction:column; gap:10px;">
+        <input type="password" name="token" placeholder="API Token" autofocus required>
+        <button type="submit" class="btn btn-primary">登录</button>
+      </form>
+    </div>
+  </div>
+</body>
+</html>

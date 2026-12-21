@@ -1,0 +1,373 @@
+package server
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/yunge-org/yunge/internal/db/meta"
+	"github.com/yunge-org/yunge/internal/db/search"
+	"github.com/yunge-org/yunge/internal/logging"
+	"github.com/yunge-org/yunge/internal/queue"
+	"github.com/yunge-org/yunge/internal/server/api"
+	"github.com/yunge-org/yunge/internal/server/ui"
+	"github.com/yunge-org/yunge/internal/vault"
+)
+
+const sessionCookieName = "yunge_session"
+
+var (
+	hex2RE     = regexp.MustCompile(`^[0-9a-f]{2}$`)
+	blobFileRE = regexp.MustCompile(`^[0-9a-f]{64}\.[a-z0-9]{1,8}$`)
+)
+
+// Server wires HTTP routes, authentication, security headers, logging, and vault serving.
+type Server struct {
+	handler  http.Handler
+	apiToken string
+	metaDB   *meta.DB
+	vaultDir string
+	logger   *slog.Logger
+	uiH      *ui.Handler
+}
+
+// New constructs a configured HTTP server ready to listen.
+func New(
+	metaDB *meta.DB,
+	searchDB *search.DB,
+	scheduler *queue.Scheduler,
+	runner *queue.Runner,
+	vaultDir string,
+	apiToken string,
+	logger *slog.Logger,
+) (*Server, error) {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	authEnabled := apiToken != ""
+	if !authEnabled {
+		logger.Warn("YUNGE_API_TOKEN is unset; running WITHOUT authentication (local development only)")
+	}
+
+	apiH := api.NewHandler(metaDB, searchDB, scheduler, runner, vaultDir, logger)
+	uiH, err := ui.NewHandler(metaDB, searchDB, scheduler, runner, vaultDir, authEnabled, logger)
+	if err != nil {
+		return nil, fmt.Errorf("init ui handler: %w", err)
+	}
+
+	s := &Server{
+		apiToken: apiToken,
+		metaDB:   metaDB,
+		vaultDir: vaultDir,
+		logger:   logger,
+		uiH:      uiH,
+	}
+
+	mux := http.NewServeMux()
+
+	// Public health probe and static UI assets.
+	mux.HandleFunc("GET /healthz", apiH.Healthz)
+	mux.HandleFunc("GET /static/", uiH.Static)
+
+	// Cookie login/logout for Web UI when API token auth is enabled.
+	mux.HandleFunc("GET /login", s.handleLoginGet)
+	mux.HandleFunc("POST /login", s.handleLoginPost)
+	mux.HandleFunc("POST /logout", s.handleLogout)
+
+	// REST API routes (Bearer token or valid UI session cookie).
+	mux.Handle("POST /api/v1/articles", s.requireAPIAuth(http.HandlerFunc(apiH.EnqueueArticles)))
+	mux.Handle("GET /api/v1/articles", s.requireAPIAuth(http.HandlerFunc(apiH.ListArticles)))
+	mux.Handle("GET /api/v1/articles/{id}", s.requireAPIAuth(http.HandlerFunc(apiH.GetArticle)))
+	mux.Handle("PATCH /api/v1/articles/{id}", s.requireAPIAuth(http.HandlerFunc(apiH.UpdateArticle)))
+	mux.Handle("GET /api/v1/search", s.requireAPIAuth(http.HandlerFunc(apiH.Search)))
+
+	mux.Handle("GET /api/v1/site-groups", s.requireAPIAuth(http.HandlerFunc(apiH.ListSiteGroups)))
+	mux.Handle("POST /api/v1/site-groups", s.requireAPIAuth(http.HandlerFunc(apiH.CreateSiteGroup)))
+	mux.Handle("PATCH /api/v1/site-groups/{id}", s.requireAPIAuth(http.HandlerFunc(apiH.UpdateSiteGroup)))
+	mux.Handle("DELETE /api/v1/site-groups/{id}", s.requireAPIAuth(http.HandlerFunc(apiH.DeleteSiteGroup)))
+
+	mux.Handle("GET /api/v1/sites", s.requireAPIAuth(http.HandlerFunc(apiH.ListSites)))
+	mux.Handle("GET /api/v1/sites/{id}", s.requireAPIAuth(http.HandlerFunc(apiH.GetSite)))
+	mux.Handle("PATCH /api/v1/sites/{id}", s.requireAPIAuth(http.HandlerFunc(apiH.UpdateSite)))
+
+	mux.Handle("GET /api/v1/collections", s.requireAPIAuth(http.HandlerFunc(apiH.ListCollections)))
+	mux.Handle("POST /api/v1/collections", s.requireAPIAuth(http.HandlerFunc(apiH.CreateCollection)))
+	mux.Handle("PATCH /api/v1/collections/{id}", s.requireAPIAuth(http.HandlerFunc(apiH.UpdateCollection)))
+	mux.Handle("DELETE /api/v1/collections/{id}", s.requireAPIAuth(http.HandlerFunc(apiH.DeleteCollection)))
+	mux.Handle("POST /api/v1/collections/{id}/articles/{article_id}", s.requireAPIAuth(http.HandlerFunc(apiH.AddArticleToCollection)))
+	mux.Handle("DELETE /api/v1/collections/{id}/articles/{article_id}", s.requireAPIAuth(http.HandlerFunc(apiH.RemoveArticleFromCollection)))
+
+	mux.Handle("GET /api/v1/jobs", s.requireAPIAuth(http.HandlerFunc(apiH.ListJobs)))
+	mux.Handle("POST /api/v1/jobs/{id}/retry", s.requireAPIAuth(http.HandlerFunc(apiH.RetryJob)))
+
+	// Vault blob serving and sandboxed clean.html preview (fixed 4-level path so ../../../../_blobs/... resolves unmodified).
+	mux.Handle("GET /vault/_blobs/{p1}/{p2}/{file}", s.requireUIAuth(http.HandlerFunc(s.serveBlob)))
+	mux.Handle("GET /vault/clean/{id}/a/b/clean.html", s.requireUIAuth(http.HandlerFunc(s.serveCleanHTML)))
+
+	// Embedded Web UI pages.
+	mux.Handle("GET /{$}", s.requireUIAuth(http.HandlerFunc(uiH.Home)))
+	mux.Handle("POST /capture", s.requireUIAuth(http.HandlerFunc(uiH.CaptureSubmit)))
+	mux.Handle("GET /articles/{id}", s.requireUIAuth(http.HandlerFunc(uiH.ArticlePage)))
+	mux.Handle("POST /articles/{id}/update", s.requireUIAuth(http.HandlerFunc(uiH.ArticleUpdate)))
+	mux.Handle("GET /jobs", s.requireUIAuth(http.HandlerFunc(uiH.JobsPage)))
+	mux.Handle("POST /jobs/{id}/retry", s.requireUIAuth(http.HandlerFunc(uiH.RetryJobSubmit)))
+	mux.Handle("GET /manage", s.requireUIAuth(http.HandlerFunc(uiH.SitesPage)))
+	mux.Handle("POST /manage/groups", s.requireUIAuth(http.HandlerFunc(uiH.CreateGroupSubmit)))
+	mux.Handle("POST /manage/collections", s.requireUIAuth(http.HandlerFunc(uiH.CreateCollectionSubmit)))
+	mux.Handle("POST /manage/sites/{id}", s.requireUIAuth(http.HandlerFunc(uiH.UpdateSiteSubmit)))
+
+	s.handler = s.withMiddleware(mux)
+	return s, nil
+}
+
+// Handler returns the root http.Handler.
+func (s *Server) Handler() http.Handler {
+	return s.handler
+}
+
+func (s *Server) serveBlob(w http.ResponseWriter, r *http.Request) {
+	p1 := strings.ToLower(r.PathValue("p1"))
+	p2 := strings.ToLower(r.PathValue("p2"))
+	file := strings.ToLower(r.PathValue("file"))
+	if !hex2RE.MatchString(p1) || !hex2RE.MatchString(p2) || !blobFileRE.MatchString(file) {
+		http.NotFound(w, r)
+		return
+	}
+	if file[:2] != p1 || file[2:4] != p2 {
+		http.NotFound(w, r)
+		return
+	}
+
+	abs := filepath.Join(s.vaultDir, "_blobs", p1, p2, file)
+	if _, err := os.Stat(abs); err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	// Force safe handling for SVGs served directly.
+	if strings.HasSuffix(file, ".svg") {
+		w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'")
+	}
+	http.ServeFile(w, r, abs)
+}
+
+func (s *Server) serveCleanHTML(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	art, err := s.metaDB.GetArticle(r.Context(), id)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	cleanBytes, err := vault.ReadArticleFile(s.vaultDir, art.VaultRelPath, "clean.html")
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	// Validate Host strictly before constructing CSP img-src so opaque sandboxed
+	// iframes can load local _blobs images without enabling CSP header injection.
+	imgSrc := "'self' data:"
+	if isSafeHostHeader(r.Host) {
+		imgSrc = fmt.Sprintf("'self' http://%s https://%s data:", r.Host, r.Host)
+	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'; img-src "+imgSrc+"; style-src 'unsafe-inline' 'self';")
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write(cleanBytes)
+}
+
+var safeHostnameRE = regexp.MustCompile(`^[A-Za-z0-9.-]+$`)
+var safeRequestIDRE = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+
+func isSafeHostHeader(hostHeader string) bool {
+	if hostHeader == "" || len(hostHeader) > 255 {
+		return false
+	}
+	host := hostHeader
+	if h, port, err := net.SplitHostPort(hostHeader); err == nil {
+		if port == "" || len(port) > 5 {
+			return false
+		}
+		for _, r := range port {
+			if r < '0' || r > '9' {
+				return false
+			}
+		}
+		host = h
+	} else if strings.Contains(hostHeader, ":") && !strings.HasPrefix(hostHeader, "[") {
+		return false
+	}
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		ip := net.ParseIP(host[1 : len(host)-1])
+		return ip != nil
+	}
+	return safeHostnameRE.MatchString(host)
+}
+
+func (s *Server) handleLoginGet(w http.ResponseWriter, r *http.Request) {
+	if s.apiToken == "" {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	s.uiH.LoginPage(w, r, "")
+}
+
+func (s *Server) handleLoginPost(w http.ResponseWriter, r *http.Request) {
+	if s.apiToken == "" {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	_ = r.ParseForm()
+	tok := strings.TrimSpace(r.FormValue("token"))
+	if !s.matchToken(tok) {
+		s.uiH.LoginPage(w, r, "Token 不正确")
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    s.sessionCookieValue(),
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   r.TLS != nil,
+		MaxAge:   86400 * 14,
+	})
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   r.TLS != nil,
+		MaxAge:   -1,
+	})
+	http.Redirect(w, r, "/login", http.StatusSeeOther)
+}
+
+func (s *Server) requireAPIAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.apiToken == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if s.isAuthorized(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
+	})
+}
+
+func (s *Server) requireUIAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.apiToken == "" || s.isAuthorized(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
+	})
+}
+
+func (s *Server) isAuthorized(r *http.Request) bool {
+	auth := r.Header.Get("Authorization")
+	if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
+		if s.matchToken(strings.TrimSpace(auth[7:])) {
+			return true
+		}
+	}
+	if c, err := r.Cookie(sessionCookieName); err == nil && s.matchSessionCookie(c.Value) {
+		return true
+	}
+	return false
+}
+
+func (s *Server) sessionCookieValue() string {
+	sum := sha256.Sum256([]byte("yunge-session-v1:" + s.apiToken))
+	return hex.EncodeToString(sum[:])
+}
+
+func (s *Server) matchSessionCookie(candidate string) bool {
+	if s.apiToken == "" {
+		return false
+	}
+	expected := s.sessionCookieValue()
+	if len(candidate) != len(expected) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(candidate), []byte(expected)) == 1
+}
+
+func (s *Server) matchToken(candidate string) bool {
+	if s.apiToken == "" {
+		return false
+	}
+	// Hash both sides to avoid leaking token length through early return timing.
+	gotHash := sha256.Sum256([]byte(candidate))
+	wantHash := sha256.Sum256([]byte(s.apiToken))
+	return subtle.ConstantTimeCompare(gotHash[:], wantHash[:]) == 1
+}
+
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (sw *statusWriter) WriteHeader(code int) {
+	sw.status = code
+	sw.ResponseWriter.WriteHeader(code)
+}
+
+func (s *Server) withMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqID := strings.TrimSpace(r.Header.Get("X-Request-Id"))
+		if !safeRequestIDRE.MatchString(reqID) {
+			var buf [8]byte
+			_, _ = rand.Read(buf[:])
+			reqID = hex.EncodeToString(buf[:])
+		}
+		w.Header().Set("X-Request-Id", reqID)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+
+		start := time.Now()
+		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
+		defer func() {
+			if rec := recover(); rec != nil {
+				s.logger.Error("http handler panic",
+					"request_id", reqID,
+					"method", r.Method,
+					"path", logging.RedactURL(r.URL.RequestURI()),
+					"panic", rec,
+				)
+				http.Error(sw, "internal server error", http.StatusInternalServerError)
+			}
+		}()
+
+		next.ServeHTTP(sw, r)
+
+		if r.URL.Path != "/healthz" {
+			s.logger.Info("http request",
+				"request_id", reqID,
+				"method", r.Method,
+				"path", logging.RedactURL(r.URL.RequestURI()),
+				"status", sw.status,
+				"duration_ms", time.Since(start).Milliseconds(),
+			)
+		}
+	})
+}

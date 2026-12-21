@@ -1,0 +1,74 @@
+{{define "content"}}
+<div class="topbar">
+  <form class="toolbar-form" method="post" action="/capture">
+    <input type="url" name="url" placeholder="输入博客文章 URL 快速剪藏…" required>
+    <button type="submit" class="btn btn-primary">剪藏</button>
+  </form>
+  <form class="toolbar-form" method="get" action="/" style="max-width:340px;">
+    <input type="text" name="q" value="{{.SearchQ}}" placeholder="搜索标题、标签或正文…">
+    <button type="submit" class="btn">搜索</button>
+  </form>
+</div>
+
+{{if .Flash}}
+<div class="flash">{{.Flash}}</div>
+{{end}}
+{{if .FlashError}}
+<div class="flash flash-err">{{.FlashError}}</div>
+{{end}}
+
+<div class="topbar" style="margin-bottom:10px;">
+  <h2 style="margin:0; font-size:18px;">{{.Heading}}</h2>
+  {{if .Engine}}
+  <span class="badge">{{.Engine}}</span>
+  {{end}}
+</div>
+
+<div class="card" style="padding:0;">
+  {{if .Items}}
+    {{range .Items}}
+    <a class="article-card" href="/articles/{{.Article.ID}}">
+      <div class="article-title">
+        {{if .Article.IsStarred}}<span class="badge badge-star">★</span> {{end}}
+        {{.Article.Title}}
+      </div>
+      {{if .Snippet}}
+      <p class="article-excerpt snippet">{{.Snippet}}</p>
+      {{else if .Article.Excerpt}}
+      <p class="article-excerpt">{{.Article.Excerpt}}</p>
+      {{end}}
+      <div class="meta-row">
+        <span>{{.Article.SiteHost}}</span>
+        {{if .Article.PublishedAt}}
+        <span>{{shortDate .Article.PublishedAt}}</span>
+        {{else}}
+        <span>{{shortDate .Article.CreatedAt}}</span>
+        {{end}}
+        <span>{{.Article.WordCount}} 字</span>
+        <span class="badge">{{readLabel .Article.ReadStatus}}</span>
+        {{if eq .Article.ArchiveStatus "archived"}}
+        <span class="badge badge-ok">{{archiveLabel .Article.ArchiveStatus}}</span>
+        {{else if eq .Article.ArchiveStatus "partial"}}
+        <span class="badge badge-warn">{{archiveLabel .Article.ArchiveStatus}}</span>
+        {{else if or (eq .Article.ArchiveStatus "needs_manual") (eq .Article.ArchiveStatus "failed")}}
+        <span class="badge badge-danger">{{archiveLabel .Article.ArchiveStatus}}</span>
+        {{end}}
+        {{if or (eq .Article.OriginStatus "dead_404") (eq .Article.OriginStatus "dead_dns")}}
+        <span class="badge badge-danger">原站已失联</span>
+        {{end}}
+      </div>
+    </a>
+    {{end}}
+  {{else}}
+    <div class="empty-state">
+      暂无匹配文章，试试在上方粘贴一个博客文章链接开始剪藏。
+    </div>
+  {{end}}
+</div>
+
+{{if .HasMore}}
+<div style="text-align:center; margin-top:16px;">
+  <a class="btn" href="{{.NextURL}}">加载更多</a>
+</div>
+{{end}}
+{{end}}

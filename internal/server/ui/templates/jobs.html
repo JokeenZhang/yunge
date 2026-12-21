@@ -1,0 +1,55 @@
+{{define "content"}}
+<div class="topbar">
+  <h2 style="margin:0; font-size:18px;">抓取队列</h2>
+  <a class="btn btn-sm" href="/jobs">刷新</a>
+</div>
+
+{{if .Flash}}
+<div class="flash">{{.Flash}}</div>
+{{end}}
+
+<div class="card" style="padding:0; overflow-x:auto;">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>ID</th>
+        <th>类型</th>
+        <th>目标 URL</th>
+        <th>状态</th>
+        <th>重试</th>
+        <th>错误</th>
+        <th>操作</th>
+      </tr>
+    </thead>
+    <tbody>
+      {{range .Jobs}}
+      <tr>
+        <td>#{{.ID}}</td>
+        <td>{{.JobType}}</td>
+        <td style="max-width:340px; word-break:break-all;">{{.TargetURL}}</td>
+        <td>
+          {{if eq .Status "done"}}<span class="badge badge-ok">已完成</span>
+          {{else if eq .Status "dead_letter"}}<span class="badge badge-danger">死信</span>
+          {{else if eq .Status "retrying"}}<span class="badge badge-warn">重试中</span>
+          {{else if eq .Status "running"}}<span class="badge">执行中</span>
+          {{else}}<span class="badge">{{.Status}}</span>{{end}}
+        </td>
+        <td>{{.Attempt}}/{{.MaxAttempts}}</td>
+        <td class="muted" style="max-width:240px; word-break:break-word;">{{.LastError}}</td>
+        <td>
+          {{if or (eq .Status "dead_letter") (eq .Status "canceled") (eq .Status "retrying")}}
+          <form method="post" action="/jobs/{{.ID}}/retry">
+            <button type="submit" class="btn btn-sm">重试</button>
+          </form>
+          {{end}}
+        </td>
+      </tr>
+      {{else}}
+      <tr>
+        <td colspan="7" class="empty-state">队列暂无任务</td>
+      </tr>
+      {{end}}
+    </tbody>
+  </table>
+</div>
+{{end}}

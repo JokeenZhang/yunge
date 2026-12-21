@@ -1,0 +1,35 @@
+services:
+  yunge:
+    # Replace with your own GHCR repository or build locally with deploy/Dockerfile.
+    image: ghcr.io/yunge-org/yunge:latest
+    container_name: yunge
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=256M
+    mem_limit: 512m
+    pids_limit: 128
+    ports:
+      - "8080:8080"
+    environment:
+      - YUNGE_DB_DIR=/data/db
+      - YUNGE_DATA_DIR=/data/vault
+      - YUNGE_API_TOKEN=${YUNGE_API_TOKEN}
+      - YUNGE_WORKERS=2
+      # Go GC soft cap keeps idle RSS low and bounds capture peaks well under 512 MB.
+      - GOMEMLIMIT=384MiB
+      - GOGC=50
+    volumes:
+      # Mount db on local SSD (avoid SMB/NFS for SQLite WAL).
+      - /volume1/ssd-docker/yunge/db:/data/db
+      - /volume2/archives/yunge:/data/vault
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/yunge", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
