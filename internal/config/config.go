@@ -18,6 +18,7 @@ type Config struct {
 	DBDir        string `yaml:"db_dir"`
 	DataDir      string `yaml:"data_dir"`
 	APIToken     string `yaml:"api_token"`
+	GitHubToken  string `yaml:"github_token"`
 	RendererURL  string `yaml:"renderer_url"`
 	Workers      int    `yaml:"workers"`
 	LogLevel     string `yaml:"log_level"`
@@ -65,6 +66,7 @@ func Load(configPath string) (Config, error) {
 	applyEnvString("YUNGE_DB_DIR", &cfg.DBDir)
 	applyEnvString("YUNGE_DATA_DIR", &cfg.DataDir)
 	applyEnvString("YUNGE_API_TOKEN", &cfg.APIToken)
+	applyEnvString("YUNGE_GITHUB_TOKEN", &cfg.GitHubToken)
 	applyEnvString("YUNGE_RENDERER_URL", &cfg.RendererURL)
 	applyEnvString("YUNGE_LOG_LEVEL", &cfg.LogLevel)
 	applyEnvString("YUNGE_LOG_FORMAT", &cfg.LogFormat)
@@ -113,6 +115,10 @@ func (c Config) Redacted() map[string]any {
 	if c.APIToken != "" {
 		tokenStatus = "configured"
 	}
+	ghTokenStatus := "unset"
+	if c.GitHubToken != "" {
+		ghTokenStatus = "configured"
+	}
 	renderer := c.RendererURL
 	if renderer != "" {
 		renderer = logging.RedactURL(renderer)
@@ -122,6 +128,7 @@ func (c Config) Redacted() map[string]any {
 		"db_dir":        c.DBDir,
 		"data_dir":      c.DataDir,
 		"api_token":     tokenStatus,
+		"github_token":  ghTokenStatus,
 		"renderer_url":  renderer,
 		"workers":       c.Workers,
 		"log_level":     c.LogLevel,

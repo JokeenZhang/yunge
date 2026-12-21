@@ -104,3 +104,54 @@ func TestDiscoverGitHubRepoMarkdownLinks(t *testing.T) {
 	}
 	_ = srvURL
 }
+
+func TestDiscoverGitHubRecursiveTreeOptIn(t *testing.T) {
+	apiHits := 0
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiHits++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"truncated": false,
+			"tree": [
+				{"path": "README.md", "type": "blob"},
+				{"path": "docs/架构设计.md", "type": "blob"},
+				{"path": "notes/kotlin/coroutines.md", "type": "blob"},
+				{"path": "images/pic.png", "type": "blob"},
+				{"path": "docs", "type": "tree"}
+			]
+		}`))
+	}))
+	defer apiSrv.Close()
+
+	found := make(map[string]bool)
+	eng := &Engine{
+		httpClient:    apiSrv.Client(),
+		userAgent:     "YungeTest/1.0",
+		githubAPIBase: apiSrv.URL,
+	}
+	if err := eng.discoverGitHubRepoTreeAPI(
+		context.Background(),
+		"https://github.com/owner/repo/tree/main",
+		"owner",
+		"repo",
+		func(u, via, lm string) { found[u] = true },
+	); err != nil {
+		t.Fatalf("recursive tree API failed: %v", err)
+	}
+	if apiHits != 1 {
+		t.Fatalf("expected 1 tree API call, got %d", apiHits)
+	}
+	if len(found) != 3 {
+		t.Fatalf("expected 3 markdown files, got %+v", found)
+	}
+
+	// Verify subdirectory clustering for GitHub blob URLs.
+	subPrefix := ExtractPathPrefix("https://github.com/owner/repo/blob/main/docs/guide.md")
+	if subPrefix != "/owner/repo/blob/main/docs/" {
+		t.Fatalf("expected subdir prefix /owner/repo/blob/main/docs/, got %q", subPrefix)
+	}
+	rootPrefix := ExtractPathPrefix("https://github.com/owner/repo/blob/main/README.md")
+	if rootPrefix != "/owner/repo/blob/main/" {
+		t.Fatalf("expected root branch prefix /owner/repo/blob/main/, got %q", rootPrefix)
+	}
+}

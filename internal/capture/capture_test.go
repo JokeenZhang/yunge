@@ -323,6 +323,93 @@ func TestGitHubDefaultSelectorAndRendererAndClip(t *testing.T) {
 	}
 }
 
+func TestBuiltinSiteRules(t *testing.T) {
+	cases := []struct {
+		name      string
+		url       string
+		html      string
+		wantText  string
+		wantDrop  string
+		wantTitle string
+		wantAuth  string
+	}{
+		{
+			name:      "wechat",
+			url:       "https://mp.weixin.qq.com/s/abc",
+			html:      `<html><body><h1 id="activity-name">微信文章标题</h1><span id="js_name">公众号作者</span><div id="js_content"><p>这里是微信公众号正文内容测试。</p><div class="qr_code_pc">扫码关注</div><img data-src="https://mmbiz.qpic.cn/test.png" alt="配图"></div></body></html>`,
+			wantText:  "这里是微信公众号正文内容测试",
+			wantDrop:  "扫码关注",
+			wantTitle: "微信文章标题",
+			wantAuth:  "公众号作者",
+		},
+		{
+			name:      "zhihu",
+			url:       "https://zhuanlan.zhihu.com/p/123456",
+			html:      `<html><body><h1 class="Post-Title">知乎专栏</h1><span class="AuthorInfo-name">知乎作者</span><div class="Post-RichTextContainer"><p>知乎专栏核心段落内容。</p><div class="Reward">赞赏按钮</div></div></body></html>`,
+			wantText:  "知乎专栏核心段落内容",
+			wantDrop:  "赞赏按钮",
+			wantTitle: "知乎专栏",
+			wantAuth:  "知乎作者",
+		},
+		{
+			name:     "juejin",
+			url:      "https://juejin.cn/post/999",
+			html:     `<html><head><title>掘金文章</title></head><body><div class="markdown-body"><div class="copy-code-btn">复制代码</div><p>掘金正文技术分析内容。</p></div></body></html>`,
+			wantText: "掘金正文技术分析内容",
+			wantDrop: "复制代码",
+		},
+		{
+			name:     "yuque",
+			url:      "https://acme.yuque.com/docs/xyz",
+			html:     `<html><head><title>语雀文档</title></head><body><div class="ne-viewer-body"><div class="ne-toc">目录</div><p>语雀知识库文档正文。</p></div></body></html>`,
+			wantText: "语雀知识库文档正文",
+			wantDrop: "目录",
+		},
+		{
+			name:     "notion",
+			url:      "https://notes.notion.site/page-1",
+			html:     `<html><head><title>Notion Note</title></head><body><div class="notion-topbar">Top</div><div class="notion-page-content"><p>Notion public page body content.</p></div></body></html>`,
+			wantText: "Notion public page body content",
+			wantDrop: "Top",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pre, err := PreprocessHTML(tc.html, tc.url)
+			if err != nil {
+				t.Fatalf("preprocess: %v", err)
+			}
+			ext, err := ExtractAndLocalize(context.Background(), pre, tc.url, meta.SiteConfig{}, nil, nil, "YungeTest/1.0", nil)
+			if err != nil {
+				t.Fatalf("extract: %v", err)
+			}
+			if !strings.Contains(ext.ArticleMD, tc.wantText) {
+				t.Errorf("missing expected text %q:\n%s", tc.wantText, ext.ArticleMD)
+			}
+			if tc.wantDrop != "" && strings.Contains(ext.ArticleMD, tc.wantDrop) {
+				t.Errorf("noise selector %q was not removed:\n%s", tc.wantDrop, ext.ArticleMD)
+			}
+			if tc.wantTitle != "" && ext.Title != tc.wantTitle {
+				t.Errorf("expected title %q, got %q", tc.wantTitle, ext.Title)
+			}
+			if tc.wantAuth != "" && ext.Author != tc.wantAuth {
+				t.Errorf("expected author %q, got %q", tc.wantAuth, ext.Author)
+			}
+		})
+	}
+
+	// User-configured content_selector must override built-in rules.
+	pre, _ := PreprocessHTML(`<html><body><div id="js_content">builtin</div><div class="custom-body">custom winner</div></body></html>`, "https://mp.weixin.qq.com/s/override")
+	ext, err := ExtractAndLocalize(context.Background(), pre, "https://mp.weixin.qq.com/s/override", meta.SiteConfig{ContentSelector: ".custom-body"}, nil, nil, "YungeTest/1.0", nil)
+	if err != nil {
+		t.Fatalf("override extract: %v", err)
+	}
+	if !strings.Contains(ext.ArticleMD, "custom winner") || strings.Contains(ext.ArticleMD, "builtin") {
+		t.Fatalf("custom content_selector did not override built-in rule:\n%s", ext.ArticleMD)
+	}
+}
+
 func TestCanonicalizeURL(t *testing.T) {
 	got, host, err := CanonicalizeURL("HTTPS://Blog.Example.COM:443/posts/go/?utm_source=rss&page=2#sec")
 	if err != nil {

@@ -462,6 +462,7 @@ func (h *Handler) DiscoverPage(w http.ResponseWriter, r *http.Request) {
 		"Batch":           batch,
 		"Groups":          groups,
 		"DefaultSelector": defaultSelector,
+		"BuiltinRules":    capture.BuiltinSiteRules(),
 		"Flash":           strings.TrimSpace(r.URL.Query().Get("msg")),
 		"FlashError":      strings.TrimSpace(r.URL.Query().Get("err")),
 	})
@@ -475,7 +476,10 @@ func (h *Handler) DiscoverSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = r.ParseForm()
 	entryURL := strings.TrimSpace(r.FormValue("url"))
-	view, err := h.discovery.Discover(r.Context(), entryURL)
+	recursiveTree := r.FormValue("recursive_github_tree") == "1"
+	view, err := h.discovery.DiscoverWithOptions(r.Context(), entryURL, discovery.DiscoverOptions{
+		RecursiveGitHubTree: recursiveTree,
+	})
 	if err != nil {
 		http.Redirect(w, r, "/discover?err="+urlQueryEscape("发现失败："+err.Error()), http.StatusSeeOther)
 		return

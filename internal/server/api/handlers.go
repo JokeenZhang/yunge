@@ -240,13 +240,16 @@ func (h *Handler) DiscoverSite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		URL string `json:"url"`
+		URL                 string `json:"url"`
+		RecursiveGitHubTree bool   `json:"recursive_github_tree"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	view, err := h.discovery.Discover(r.Context(), req.URL)
+	view, err := h.discovery.DiscoverWithOptions(r.Context(), req.URL, discovery.DiscoverOptions{
+		RecursiveGitHubTree: req.RecursiveGitHubTree,
+	})
 	if err != nil {
 		h.logger.Warn("discover failed", "url", logging.RedactURL(req.URL), "err", err)
 		writeError(w, http.StatusBadRequest, err.Error())

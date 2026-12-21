@@ -129,6 +129,7 @@ func runServe(args []string) error {
 	pipeline := capture.NewPipeline(cfg.DataDir, metaDB, mediaStore, cfg.RendererURL, cfg.UserAgent, logger)
 	sched := queue.NewScheduler(metaDB)
 	disc := discovery.NewEngine(metaDB, mediaStore, sched, cfg.DataDir, cfg.UserAgent, logger)
+	disc.SetGitHubToken(cfg.GitHubToken)
 	runner := queue.NewRunner(sched, pipeline, metaDB, searchDB, cfg.DataDir, cfg.Workers, logger)
 	pipeline.SetOnArchived(runner.NotifyFTS)
 
@@ -260,11 +261,12 @@ func runCapture(args []string) error {
 func runDiscover(args []string) error {
 	fs := flag.NewFlagSet("discover", flag.ContinueOnError)
 	cfgFile := fs.String("config", "", "optional YAML config file path")
+	recursiveGH := fs.Bool("recursive-github-tree", false, "recursively discover subdirectory .md files via GitHub Trees API")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() < 1 {
-		return fmt.Errorf("missing target URL: yunge discover <url>")
+		return fmt.Errorf("missing target URL: yunge discover [-recursive-github-tree] <url>")
 	}
 	targetURL := strings.TrimSpace(fs.Arg(0))
 
@@ -287,8 +289,11 @@ func runDiscover(args []string) error {
 	transcoder := media.NewTranscoder(cfg.CWebPPath, cfg.Gif2WebPPath, logger)
 	mediaStore := media.NewStore(cfg.DataDir, metaDB, transcoder, logger)
 	disc := discovery.NewEngine(metaDB, mediaStore, queue.NewScheduler(metaDB), cfg.DataDir, cfg.UserAgent, logger)
+	disc.SetGitHubToken(cfg.GitHubToken)
 
-	view, err := disc.Discover(context.Background(), targetURL)
+	view, err := disc.DiscoverWithOptions(context.Background(), targetURL, discovery.DiscoverOptions{
+		RecursiveGitHubTree: *recursiveGH,
+	})
 	if err != nil {
 		return err
 	}

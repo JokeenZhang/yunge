@@ -22,7 +22,7 @@ var defaultExcludedPrefixes = map[string]bool{
 }
 
 // ExtractPathPrefix computes the clustering path prefix for a discovered URL.
-// GitHub repository blob URLs cluster under /<owner>/<repo>/blob/.
+// GitHub repository blob URLs cluster by /<owner>/<repo>/blob/<branch>/<dir>/ (or root branch).
 func ExtractPathPrefix(rawURL string) string {
 	u, err := url.Parse(rawURL)
 	if err != nil {
@@ -34,6 +34,12 @@ func ExtractPathPrefix(rawURL string) string {
 	}
 	parts := strings.Split(cleanPath, "/")
 	if owner, repo, ok := capture.ParseGitHubRepo(rawURL); ok && len(parts) >= 3 && strings.EqualFold(parts[2], "blob") {
+		if len(parts) >= 6 {
+			return "/" + owner + "/" + repo + "/blob/" + parts[3] + "/" + parts[4] + "/"
+		}
+		if len(parts) >= 4 {
+			return "/" + owner + "/" + repo + "/blob/" + parts[3] + "/"
+		}
 		return "/" + owner + "/" + repo + "/blob/"
 	}
 	return "/" + parts[0] + "/"

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -38,15 +39,22 @@ const (
 )
 
 // Engine runs three-tier historical article discovery (Sitemap -> Archive crawl -> RSS)
-// plus a GitHub repository Markdown adapter and local Favicon caching.
+// plus a GitHub repository Markdown adapter (with opt-in recursive Trees API) and Favicon caching.
 type Engine struct {
-	metaDB     *meta.DB
-	mediaStore *media.Store
-	scheduler  *queue.Scheduler
-	vaultDir   string
-	httpClient *http.Client
-	userAgent  string
-	logger     *slog.Logger
+	metaDB        *meta.DB
+	mediaStore    *media.Store
+	scheduler     *queue.Scheduler
+	vaultDir      string
+	httpClient    *http.Client
+	userAgent     string
+	githubToken   string
+	githubAPIBase string
+	logger        *slog.Logger
+}
+
+// DiscoverOptions controls optional discovery behaviors (all disabled by default).
+type DiscoverOptions struct {
+	RecursiveGitHubTree bool `json:"recursive_github_tree"`
 }
 
 // NewEngine creates a discovery engine protected by the SSRF-safe HTTP client.
@@ -65,13 +73,26 @@ func NewEngine(
 		userAgent = "Yunge/1.0 (+https://github.com/yunge-org/yunge)"
 	}
 	return &Engine{
-		metaDB:     metaDB,
-		mediaStore: mediaStore,
-		scheduler:  scheduler,
-		vaultDir:   vaultDir,
-		httpClient: security.NewSafeHTTPClient(25 * time.Second),
-		userAgent:  userAgent,
-		logger:     logger,
+		metaDB:        metaDB,
+		mediaStore:    mediaStore,
+		scheduler:     scheduler,
+		vaultDir:      vaultDir,
+		httpClient:    security.NewSafeHTTPClient(25 * time.Second),
+		userAgent:     userAgent,
+		githubAPIBase: "https://api.github.com",
+		logger:        logger,
+	}
+}
+
+// SetGitHubToken configures an optional token used only for api.github.com recursive tree requests.
+func (e *Engine) SetGitHubToken(token string) {
+	e.githubToken = strings.TrimSpace(token)
+}
+
+// SetGitHubAPIBase overrides the GitHub API endpoint (used in unit tests).
+func (e *Engine) SetGitHubAPIBase(base string) {
+	if strings.TrimSpace(base) != "" {
+		e.githubAPIBase = strings.TrimRight(strings.TrimSpace(base), "/")
 	}
 }
 
@@ -102,9 +123,14 @@ type CommitResult struct {
 	SkippedCount  int    `json:"skipped_count"`
 }
 
-// Discover probes entryURL, persists deduplicated candidates in discovery_candidates,
-// caches site favicon into CAS, and returns the Dry-Run batch view.
+// Discover probes entryURL with default options (recursive GitHub tree scan disabled).
 func (e *Engine) Discover(ctx context.Context, entryURL string) (meta.DiscoveryBatchView, error) {
+	return e.DiscoverWithOptions(ctx, entryURL, DiscoverOptions{})
+}
+
+// DiscoverWithOptions probes entryURL, persists deduplicated candidates in discovery_candidates,
+// caches site favicon into CAS, and returns the Dry-Run batch view.
+func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts DiscoverOptions) (meta.DiscoveryBatchView, error) {
 	canonEntry, host, err := capture.CanonicalizeURL(entryURL)
 	if err != nil {
 		return meta.DiscoveryBatchView{}, fmt.Errorf("invalid entry url %q: %w", entryURL, err)
@@ -179,6 +205,11 @@ func (e *Engine) Discover(ctx context.Context, entryURL string) (meta.DiscoveryB
 			e.tryCacheFavicon(ctx, site.ID, pageHTML, canonEntry, baseOrigin)
 		} else {
 			e.logger.Warn("github discovery fetch failed", "url", logging.RedactURL(canonEntry), "err", err)
+		}
+		if opts.RecursiveGitHubTree {
+			if err := e.discoverGitHubRepoTreeAPI(ctx, canonEntry, owner, repo, addCandidate); err != nil {
+				e.logger.Warn("github recursive tree API failed", "owner", owner, "repo", repo, "err", err)
+			}
 		}
 	} else {
 		// Tier 1: robots.txt & sitemap.xml recursion.
@@ -400,6 +431,105 @@ func (e *Engine) discoverGitHubRepoMarkdown(pageHTML, baseURL, owner, repo strin
 		scan(mdBody)
 	}
 	scan(doc.Selection)
+}
+
+func (e *Engine) discoverGitHubRepoTreeAPI(ctx context.Context, entryURL, owner, repo string, add func(string, string, string)) error {
+	apiBase := e.githubAPIBase
+	if apiBase == "" {
+		apiBase = "https://api.github.com"
+	}
+	branch := extractGitHubBranch(entryURL)
+	if branch == "" {
+		repoURL := fmt.Sprintf("%s/repos/%s/%s", apiBase, url.PathEscape(owner), url.PathEscape(repo))
+		rawRepo, err := e.fetchGitHubAPI(ctx, repoURL, 2<<20)
+		if err != nil {
+			return fmt.Errorf("fetch repo metadata: %w", err)
+		}
+		var repoInfo struct {
+			DefaultBranch string `json:"default_branch"`
+		}
+		if err := json.Unmarshal(rawRepo, &repoInfo); err != nil {
+			return fmt.Errorf("decode repo metadata: %w", err)
+		}
+		branch = strings.TrimSpace(repoInfo.DefaultBranch)
+		if branch == "" {
+			branch = "HEAD"
+		}
+	}
+
+	treeURL := fmt.Sprintf("%s/repos/%s/%s/git/trees/%s?recursive=1", apiBase, url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(branch))
+	rawTree, err := e.fetchGitHubAPI(ctx, treeURL, 15<<20)
+	if err != nil {
+		return fmt.Errorf("fetch git tree: %w", err)
+	}
+	var treeResp struct {
+		Truncated bool `json:"truncated"`
+		Tree      []struct {
+			Path string `json:"path"`
+			Type string `json:"type"`
+		} `json:"tree"`
+	}
+	if err := json.Unmarshal(rawTree, &treeResp); err != nil {
+		return fmt.Errorf("decode git tree: %w", err)
+	}
+	if treeResp.Truncated {
+		e.logger.Warn("github recursive tree response was truncated", "owner", owner, "repo", repo, "branch", branch)
+	}
+	for _, entry := range treeResp.Tree {
+		if entry.Type != "blob" {
+			continue
+		}
+		lower := strings.ToLower(entry.Path)
+		if !strings.HasSuffix(lower, ".md") && !strings.HasSuffix(lower, ".markdown") {
+			continue
+		}
+		segs := strings.Split(entry.Path, "/")
+		for i, seg := range segs {
+			segs[i] = url.PathEscape(seg)
+		}
+		blobURL := fmt.Sprintf("https://github.com/%s/%s/blob/%s/%s",
+			url.PathEscape(owner),
+			url.PathEscape(repo),
+			url.PathEscape(branch),
+			strings.Join(segs, "/"),
+		)
+		add(blobURL, "archive_crawl", "")
+	}
+	return nil
+}
+
+func (e *Engine) fetchGitHubAPI(ctx context.Context, apiURL string, maxBytes int64) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", e.userAgent)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("Accept-Encoding", "gzip, deflate, br")
+	if e.githubToken != "" {
+		req.Header.Set("Authorization", "Bearer "+e.githubToken)
+	}
+	resp, err := e.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("github api HTTP %d", resp.StatusCode)
+	}
+	return security.ReadLimitedBody(resp, maxBytes)
+}
+
+func extractGitHubBranch(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(parts) >= 4 && (strings.EqualFold(parts[2], "tree") || strings.EqualFold(parts[2], "blob")) {
+		return parts[3]
+	}
+	return ""
 }
 
 func (e *Engine) findSitemapURLs(ctx context.Context, baseOrigin, configured string) []string {

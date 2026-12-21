@@ -14,10 +14,42 @@
   <p class="muted" style="margin:0 0 10px;">
     支持独立博客主页（自动探测 Sitemap / 归档分页 / RSS）以及 <strong>GitHub 仓库主页</strong>（自动发现仓库内全部 Markdown 笔记）。
   </p>
-  <form method="post" action="/discover" style="display:flex; gap:8px;">
-    <input type="url" name="url" placeholder="https://example.com 或 https://github.com/owner/repo/tree/master" required>
-    <button type="submit" class="btn btn-primary">开始探测</button>
+  <form method="post" action="/discover" style="display:flex; flex-direction:column; gap:8px;">
+    <div style="display:flex; gap:8px;">
+      <input type="url" name="url" placeholder="https://example.com 或 https://github.com/owner/repo/tree/master" required>
+      <button type="submit" class="btn btn-primary">开始探测</button>
+    </div>
+    <!-- Opt-in recursive GitHub Trees API scan (unchecked by default) -->
+    <label style="display:flex; align-items:center; gap:6px; font-size:13px; color:var(--muted);">
+      <input type="checkbox" name="recursive_github_tree" value="1">
+      GitHub 仓库启用递归扫描子目录 .md（调用 GitHub Trees API）
+    </label>
   </form>
+  {{if .BuiltinRules}}
+  <details style="margin-top:12px;">
+    <summary class="muted" style="cursor:pointer; font-size:12px;">查看已内置站点提取规则（{{len .BuiltinRules}} 项）</summary>
+    <div style="margin-top:8px; overflow-x:auto;">
+      <table class="data-table" style="font-size:12px;">
+        <thead>
+          <tr>
+            <th>站点</th>
+            <th>域名匹配</th>
+            <th>默认正文选择器</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .BuiltinRules}}
+          <tr>
+            <td>{{.Name}}</td>
+            <td class="muted">{{joinCSV .Hosts}}{{if and .Hosts .Suffixes}}, {{end}}{{joinCSV .Suffixes}}</td>
+            <td><code>{{.ContentSelector}}</code></td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </details>
+  {{end}}
 </div>
 
 {{if .Batch}}

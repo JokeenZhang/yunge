@@ -87,19 +87,8 @@ func CheckQualityGate(rawHTML string, ext ExtractedArticle) *QualityIssue {
 	return nil
 }
 
-// DefaultContentSelector returns built-in CSS content selectors for known code/doc hosts
-// whose high-link-density pages (such as GitHub READMEs) get over-pruned by heuristics.
-func DefaultContentSelector(host string) string {
-	switch strings.ToLower(strings.TrimSpace(host)) {
-	case "github.com", "gist.github.com":
-		return "article.markdown-body"
-	default:
-		return ""
-	}
-}
-
 // ExtractAndLocalize extracts article content (preferring siteCfg.ContentSelector or built-in
-// host defaults over go-trafilatura), localizes images into mediaStore (reusing preloadedAssets
+// host rules over go-trafilatura), localizes images into mediaStore (reusing preloadedAssets
 // when supplied by L2 Playwright or L3 extension), and builds article.md + clean.html.
 func ExtractAndLocalize(
 	ctx context.Context,
@@ -129,13 +118,17 @@ func ExtractAndLocalize(
 	contentHTML := ""
 
 	selector := strings.TrimSpace(siteCfg.ContentSelector)
+	removeSelectors := append([]string{}, siteCfg.RemoveSelectors...)
 	if selector == "" && parsedURL != nil {
-		selector = DefaultContentSelector(parsedURL.Hostname())
+		if rule, ok := DefaultSiteRule(parsedURL.Hostname()); ok {
+			selector = rule.ContentSelector
+			removeSelectors = append(removeSelectors, rule.RemoveSelectors...)
+		}
 	}
 	if selector != "" {
 		node := doc.Find(selector).First()
 		if node.Length() > 0 {
-			for _, rem := range siteCfg.RemoveSelectors {
+			for _, rem := range removeSelectors {
 				rem = strings.TrimSpace(rem)
 				if rem != "" {
 					node.Find(rem).Remove()
@@ -387,17 +380,19 @@ func extractTitleFallback(doc *goquery.Selection) string {
 	if t := strings.TrimSpace(doc.Find(`meta[property="og:title"]`).AttrOr("content", "")); t != "" {
 		return t
 	}
-	if t := strings.TrimSpace(doc.Find("title").First().Text()); t != "" {
-		return t
+	for _, sel := range []string{"#activity-name", "h1.Post-Title", "h1.article-title", "title", "h1"} {
+		if t := strings.TrimSpace(doc.Find(sel).First().Text()); t != "" {
+			return t
+		}
 	}
-	return strings.TrimSpace(doc.Find("h1").First().Text())
+	return ""
 }
 
 func extractAuthorFallback(doc *goquery.Selection) string {
 	if a := strings.TrimSpace(doc.Find(`meta[name="author"]`).AttrOr("content", "")); a != "" {
 		return a
 	}
-	return strings.TrimSpace(doc.Find(`[rel="author"], .author`).First().Text())
+	return strings.TrimSpace(doc.Find(`#js_name, .AuthorInfo-name, .author-name, [rel="author"], .author`).First().Text())
 }
 
 func extractExcerptFallback(doc *goquery.Selection) string {
