@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "芸阁 Yunge Clipper",
+  "version": "1.0.0",
+  "description": "将当前登录态网页与图片直推至自托管芸阁（Yunge）归档服务",
+  "permissions": ["activeTab", "scripting", "storage", "tabs"],
+  "host_permissions": ["http://*/*", "https://*/*"],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "芸阁剪藏"
+  },
+  "background": {
+    "service_worker": "background.js"
+  }
+}

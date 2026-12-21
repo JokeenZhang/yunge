@@ -21,6 +21,8 @@ services:
       - YUNGE_DATA_DIR=/data/vault
       - YUNGE_API_TOKEN=${YUNGE_API_TOKEN}
       - YUNGE_WORKERS=2
+      # Leave empty when the optional browser profile is not started.
+      - YUNGE_RENDERER_URL=http://yunge-renderer:3000
       # Go GC soft cap keeps idle RSS low and bounds capture peaks well under 512 MB.
       - GOMEMLIMIT=384MiB
       - GOGC=50
@@ -28,8 +30,35 @@ services:
       # Mount db on local SSD (avoid SMB/NFS for SQLite WAL).
       - /volume1/ssd-docker/yunge/db:/data/db
       - /volume2/archives/yunge:/data/vault
+    networks:
+      - yunge-net
     healthcheck:
       test: ["CMD", "/usr/local/bin/yunge", "healthcheck"]
       interval: 30s
       timeout: 5s
       retries: 3
+
+  yunge-renderer:
+    image: ghcr.io/yunge-org/yunge-renderer:latest
+    container_name: yunge-renderer
+    # Disabled by default; start with: docker compose --profile browser up -d
+    profiles:
+      - browser
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    shm_size: "512m"
+    tmpfs:
+      - /tmp:size=512M
+    mem_limit: 1536m
+    pids_limit: 256
+    networks:
+      - yunge-net
+
+networks:
+  yunge-net:
+    driver: bridge

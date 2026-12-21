@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <style>
+    body { font-family: system-ui, sans-serif; width: 320px; padding: 12px; margin: 0; font-size: 13px; }
+    label { display: block; margin: 8px 0 4px; font-weight: 600; }
+    input, textarea, button { width: 100%; box-sizing: border-box; padding: 6px 8px; border-radius: 6px; border: 1px solid #d0d7de; }
+    button { margin-top: 8px; background: #2563eb; color: #fff; border: none; cursor: pointer; font-weight: 600; }
+    button.secondary { background: #f1f3f6; color: #1f2328; border: 1px solid #d0d7de; }
+    #status { margin-top: 8px; font-size: 12px; color: #59636e; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <h3 style="margin:0 0 8px;">芸阁 Yunge 剪藏</h3>
+  <label for="serverUrl">服务地址</label>
+  <input id="serverUrl" type="url" placeholder="http://192.168.1.10:8080">
+  <label for="apiToken">API Token</label>
+  <input id="apiToken" type="password" placeholder="YUNGE_API_TOKEN（可留空）">
+  <button id="saveBtn" class="secondary">保存配置</button>
+  <button id="clipBtn">剪藏当前页面</button>
+  <label for="batchUrls">单标签顺序批抓（每行一个 URL）</label>
+  <textarea id="batchUrls" rows="4" placeholder="https://example.com/post-1"></textarea>
+  <button id="batchBtn" class="secondary">开始顺序批抓</button>
+  <div id="status"></div>
+  <script src="popup.js"></script>
+</body>
+</html>
