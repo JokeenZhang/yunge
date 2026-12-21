@@ -62,11 +62,13 @@ func TestRenderMarkdownHeadingsTOCAndEntities(t *testing.T) {
 		"",
 		"[](#%E8%8E%B7%E5%8F%96%E5%9B%BE%E7%89%87)",
 		"",
-		"## Matisse 的特点 &amp; 优势",
+		"## 一、ROS简介[#](#%E4%B8%80ros%E7%AE%80%E4%BB%8B)",
 		"",
-		"### 子章节",
+		"## Matisse 的特点 &amp; 优势[¶](#matisse)",
 		"",
-		"#### 四级标题",
+		"### 子章节[§](#sub)",
+		"",
+		"#### C# 编程[](#csharp)",
 		"",
 		"# 拍照策略",
 	}, "\n")
@@ -80,23 +82,76 @@ func TestRenderMarkdownHeadingsTOCAndEntities(t *testing.T) {
 	if strings.Contains(s, `[](#`) {
 		t.Fatalf("expected empty GitHub anchor line stripped:\n%s", s)
 	}
-	if !strings.Contains(s, `class="heading-anchor"`) {
-		t.Fatalf("expected heading anchor links in HTML:\n%s", s)
+	if strings.Contains(s, `class="heading-anchor"`) {
+		t.Fatalf("synthetic heading-anchor must not be appended:\n%s", s)
 	}
-	if len(toc) != 5 {
-		t.Fatalf("expected 5 TOC entries (h1..h4), got %d: %+v", len(toc), toc)
+	for _, banned := range []string{">#<", ">¶<", ">§<"} {
+		if strings.Contains(s, banned) {
+			t.Fatalf("expected heading permalink glyph %q stripped:\n%s", banned, s)
+		}
+	}
+	if len(toc) != 6 {
+		t.Fatalf("expected 6 TOC entries (h1..h4), got %d: %+v", len(toc), toc)
 	}
 	if toc[0].Text != "获取图片" || toc[0].Depth != 0 {
 		t.Fatalf("unexpected toc[0]: %+v", toc[0])
 	}
-	if toc[1].Text != "Matisse 的特点 & 优势" || toc[1].Depth != 1 {
-		t.Fatalf("expected unescaped '&' and depth 1 in toc[1], got %+v", toc[1])
+	if toc[1].Text != "一、ROS简介" || toc[1].Depth != 1 {
+		t.Fatalf("expected clean ROS heading without '#' in toc[1], got %+v", toc[1])
 	}
-	if toc[2].Depth != 2 || toc[3].Depth != 2 {
-		t.Fatalf("expected depth clamped to 2 for h3/h4, got %+v / %+v", toc[2], toc[3])
+	if toc[2].Text != "Matisse 的特点 & 优势" || toc[2].Depth != 1 {
+		t.Fatalf("expected unescaped '&' and clean text in toc[2], got %+v", toc[2])
 	}
-	if toc[4].Text != "拍照策略" || toc[4].Depth != 0 {
-		t.Fatalf("unexpected toc[4]: %+v", toc[4])
+	if toc[3].Text != "子章节" || toc[3].Depth != 2 {
+		t.Fatalf("unexpected toc[3]: %+v", toc[3])
+	}
+	if toc[4].Text != "C# 编程" || toc[4].Depth != 2 {
+		t.Fatalf("expected 'C# 编程' preserved in toc[4], got %+v", toc[4])
+	}
+	if toc[5].Text != "拍照策略" || toc[5].Depth != 0 {
+		t.Fatalf("unexpected toc[5]: %+v", toc[5])
+	}
+}
+
+func TestRenderMarkdownEmptyLinksImageUnwrapAndZWSP(t *testing.T) {
+	md := strings.Join([]string{
+		"[](https://camo.githubusercontent.com/abc123)",
+		"",
+		"[![](../../../../_blobs/af/0e/test.png)](https://camo.githubusercontent.com/def456/6874747073)",
+		"",
+		"[![](../../../../_blobs/aa/bb/direct.png)](https://example.com/pic.png)",
+		"",
+		"[![文档徽章](../../../../_blobs/cc/dd/badge.png)](https://example.com/docs)",
+		"",
+		"正文\u200b无零宽\ufeff字符，保留家庭emoji\u200d测试。",
+	}, "\n")
+
+	out, _, err := RenderMarkdown(md, "art4")
+	if err != nil {
+		t.Fatalf("render markdown: %v", err)
+	}
+	s := string(out)
+
+	if strings.Contains(s, "camo.githubusercontent.com") {
+		t.Fatalf("expected empty camo link and camo image wrapper removed:\n%s", s)
+	}
+	if strings.Contains(s, "https://example.com/pic.png") {
+		t.Fatalf("expected direct image wrapper link unwrapped:\n%s", s)
+	}
+	if strings.Contains(s, "<p></p>") {
+		t.Fatalf("expected empty paragraph removed:\n%s", s)
+	}
+	if !strings.Contains(s, `src="/vault/_blobs/af/0e/test.png"`) || !strings.Contains(s, `src="/vault/_blobs/aa/bb/direct.png"`) {
+		t.Fatalf("expected unwrapped images preserved:\n%s", s)
+	}
+	if !strings.Contains(s, `href="https://example.com/docs"`) {
+		t.Fatalf("expected non-image webpage link wrapping badge preserved:\n%s", s)
+	}
+	if strings.Contains(s, "\u200b") || strings.Contains(s, "\ufeff") {
+		t.Fatalf("expected ZWSP and BOM stripped")
+	}
+	if !strings.Contains(s, "emoji\u200d测试") {
+		t.Fatalf("expected ZWJ (\\u200d) preserved for emojis")
 	}
 }
 

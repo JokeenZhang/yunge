@@ -6,6 +6,7 @@ import (
 	"fmt"
 	stdhtml "html"
 	"html/template"
+	"net/url"
 	"regexp"
 	"strings"
 
@@ -71,6 +72,14 @@ var (
 		"photo":   true,
 		"figure":  true,
 		"pic":     true,
+	}
+	permalinkGlyphs = map[string]bool{
+		"":  true,
+		"#": true,
+		"¶": true,
+		"§": true,
+		"🔗": true,
+		"⛓": true,
 	}
 )
 
@@ -358,6 +367,10 @@ func preprocessMarkdown(raw string) (string, []mathPlaceholder) {
 			continue
 		}
 
+		// Strip zero-width spaces and BOM outside code blocks while preserving ZWJ (\u200d) for emojis.
+		line = strings.ReplaceAll(line, "\u200b", "")
+		line = strings.ReplaceAll(line, "\ufeff", "")
+
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "$$") && strings.HasSuffix(trimmed, "$$") && len(trimmed) > 4 {
 			latex := strings.TrimSpace(trimmed[2 : len(trimmed)-2])
@@ -444,41 +457,32 @@ func postProcessRenderedHTML(rawHTML string) (string, []TOCEntry, error) {
 			}
 
 			switch tag {
-			case "h1", "h2", "h3", "h4":
-				lvl := int(tag[1] - '0')
-				id := strings.TrimSpace(getAttr(c, "id"))
-				if id == "" || usedIDs[id] {
-					for {
-						secCounter++
-						cand := fmt.Sprintf("sec-%d", secCounter)
-						if !usedIDs[cand] {
-							id = cand
-							break
+			case "h1", "h2", "h3", "h4", "h5", "h6":
+				stripHeadingPermalinks(c)
+				if tag == "h1" || tag == "h2" || tag == "h3" || tag == "h4" {
+					lvl := int(tag[1] - '0')
+					id := strings.TrimSpace(getAttr(c, "id"))
+					if id == "" || usedIDs[id] {
+						for {
+							secCounter++
+							cand := fmt.Sprintf("sec-%d", secCounter)
+							if !usedIDs[cand] {
+								id = cand
+								break
+							}
 						}
+						setAttr(c, "id", id)
 					}
-					setAttr(c, "id", id)
+					usedIDs[id] = true
+					txt := strings.TrimSpace(collectPlainText(c))
+					if txt != "" {
+						toc = append(toc, TOCEntry{
+							Level: lvl,
+							ID:    id,
+							Text:  txt,
+						})
+					}
 				}
-				usedIDs[id] = true
-				txt := strings.TrimSpace(collectPlainText(c))
-				if txt != "" {
-					toc = append(toc, TOCEntry{
-						Level: lvl,
-						ID:    id,
-						Text:  txt,
-					})
-				}
-				anchor := &html.Node{
-					Type:     html.ElementNode,
-					DataAtom: atom.A,
-					Data:     "a",
-					Attr: []html.Attribute{
-						{Key: "class", Val: "heading-anchor"},
-						{Key: "href", Val: "#" + id},
-						{Key: "aria-label", Val: "本节链接"},
-					},
-				}
-				anchor.AppendChild(&html.Node{Type: html.TextNode, Data: "#"})
-				c.AppendChild(anchor)
 
 			case "table":
 				walk(c, false)
@@ -508,12 +512,27 @@ func postProcessRenderedHTML(rawHTML string) (string, []TOCEntry, error) {
 				setAttr(c, "loading", "lazy")
 
 			case "a":
+				walk(c, false)
+				if strings.TrimSpace(collectPlainText(c)) == "" && firstElementChild(c) == nil {
+					n.RemoveChild(c)
+					c = next
+					continue
+				}
+				if img, ok := isImageOnlyWrapperLink(c); ok {
+					c.RemoveChild(img)
+					n.InsertBefore(img, c)
+					n.RemoveChild(c)
+					c = next
+					continue
+				}
 				href := strings.TrimSpace(getAttr(c, "href"))
 				lowerHref := strings.ToLower(href)
 				if strings.HasPrefix(lowerHref, "http://") || strings.HasPrefix(lowerHref, "https://") {
 					setAttr(c, "target", "_blank")
 					setAttr(c, "rel", "noopener noreferrer")
 				}
+				c = next
+				continue
 
 			case "li":
 				if first := firstElementChild(c); first != nil && strings.EqualFold(first.Data, "input") && strings.EqualFold(getAttr(first, "type"), "checkbox") {
@@ -522,6 +541,11 @@ func postProcessRenderedHTML(rawHTML string) (string, []TOCEntry, error) {
 
 			case "p":
 				walk(c, false)
+				if strings.TrimSpace(collectPlainText(c)) == "" && firstElementChild(c) == nil {
+					n.RemoveChild(c)
+					c = next
+					continue
+				}
 				if fig := maybeConvertImageParagraphToFigure(c); fig != nil {
 					n.InsertBefore(fig, c)
 					n.RemoveChild(c)
@@ -690,6 +714,73 @@ func firstElementChild(n *html.Node) *html.Node {
 	return nil
 }
 
+func stripHeadingPermalinks(h *html.Node) {
+	for c := h.FirstChild; c != nil; {
+		next := c.NextSibling
+		if c.Type == html.ElementNode && strings.EqualFold(c.Data, "a") && isHeadingPermalinkLink(c) {
+			h.RemoveChild(c)
+		}
+		c = next
+	}
+}
+
+func isHeadingPermalinkLink(a *html.Node) bool {
+	if firstElementChild(a) != nil {
+		return false
+	}
+	glyph := strings.TrimSpace(collectPlainText(a))
+	if !permalinkGlyphs[glyph] {
+		return false
+	}
+	href := strings.TrimSpace(getAttr(a, "href"))
+	if href == "" || strings.HasPrefix(href, "#") {
+		return true
+	}
+	if u, err := url.Parse(href); err == nil && u.Fragment != "" && glyph != "" {
+		return true
+	}
+	return false
+}
+
+func isImageOnlyWrapperLink(a *html.Node) (*html.Node, bool) {
+	var img *html.Node
+	for c := a.FirstChild; c != nil; c = c.NextSibling {
+		if c.Type == html.TextNode && strings.TrimSpace(c.Data) == "" {
+			continue
+		}
+		if c.Type == html.ElementNode && strings.EqualFold(c.Data, "img") && img == nil {
+			img = c
+			continue
+		}
+		return nil, false
+	}
+	if img == nil {
+		return nil, false
+	}
+	if !isImageLinkURL(getAttr(a, "href")) {
+		return nil, false
+	}
+	return img, true
+}
+
+func isImageLinkURL(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	if strings.HasPrefix(s, "/vault/_blobs/") {
+		return true
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(u.Hostname(), "camo.githubusercontent.com") {
+		return true
+	}
+	return imageFilenameRE.MatchString(strings.ToLower(u.Path))
+}
+
 func collectPlainText(n *html.Node) string {
 	var b strings.Builder
 	var walk func(cur *html.Node)
@@ -697,7 +788,7 @@ func collectPlainText(n *html.Node) string {
 		for c := cur.FirstChild; c != nil; c = c.NextSibling {
 			if c.Type == html.TextNode {
 				b.WriteString(c.Data)
-			} else if c.Type == html.ElementNode && !hasCSSClass(c, "heading-anchor") {
+			} else if c.Type == html.ElementNode {
 				walk(c)
 			}
 		}

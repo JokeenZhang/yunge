@@ -160,7 +160,7 @@ var frameworkRules = []struct {
 		name:            "Hugo PaperMod",
 		probeSelector:   ".post-single .post-content",
 		contentSelector: ".post-single .post-content",
-		removeSelectors: []string{".post-tags", ".share-buttons", ".paginav"},
+		removeSelectors: []string{".post-tags", ".share-buttons", ".paginav", "a.anchor"},
 	},
 	{
 		name:            "VitePress",

@@ -1041,28 +1041,6 @@ textarea:focus {
   margin: 1.15em 0 0.4em;
 }
 
-.reader-body .heading-anchor {
-  margin-left: 6px;
-  color: var(--muted);
-  font-weight: 400;
-  text-decoration: none;
-  opacity: 0;
-  transition: opacity 0.15s ease;
-}
-
-.reader-body h1:hover .heading-anchor,
-.reader-body h2:hover .heading-anchor,
-.reader-body h3:hover .heading-anchor,
-.reader-body h4:hover .heading-anchor,
-.reader-body .heading-anchor:focus {
-  opacity: 0.75;
-}
-
-.reader-body .heading-anchor:hover {
-  color: var(--accent);
-  opacity: 1;
-}
-
 .reader-body :not(pre) > code {
   background: var(--surface-alt);
   border: 1px solid var(--border);

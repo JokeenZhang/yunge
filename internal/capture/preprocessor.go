@@ -166,6 +166,14 @@ func PreprocessHTML(rawHTML string, baseURL string) (PreprocessResult, error) {
 		}
 	})
 
+	// 3b. Strip explicitly hidden/screen-reader-only nodes and heading permalink anchors.
+	doc.Find("[hidden], .sr-only, .visually-hidden, .screen-reader-text").Remove()
+	doc.Find("h1 a, h2 a, h3 a, h4 a, h5 a, h6 a").Each(func(_ int, a *goquery.Selection) {
+		if isCaptureHeadingAnchor(a, base) {
+			a.Remove()
+		}
+	})
+
 	// 4. Denoise code blocks: unwrap Hexo highlight tables, remove line numbers & copy buttons.
 	doc.Find("button.copy, .copy-btn, .copy-code-button, .code-copy, .highlight-copy-btn").Remove()
 	doc.Find("figure.highlight").Each(func(_ int, fig *goquery.Selection) {
@@ -340,6 +348,59 @@ func resolveURL(base *url.URL, raw string) string {
 		return ""
 	}
 	return base.ResolveReference(ref).String()
+}
+
+var headingAnchorClasses = map[string]bool{
+	"anchor":         true,
+	"header-anchor":  true,
+	"heading-anchor": true,
+	"headerlink":     true,
+	"hash-link":      true,
+	"anchorjs-link":  true,
+	"permalink":      true,
+	"toc-anchor":     true,
+	"ez-toc-link":    true,
+}
+
+var headingAnchorTexts = map[string]bool{
+	"":          true,
+	"#":         true,
+	"¶":         true,
+	"§":         true,
+	"🔗":         true,
+	"⛓":         true,
+	"link":      true,
+	"permalink": true,
+}
+
+func isCaptureHeadingAnchor(a *goquery.Selection, base *url.URL) bool {
+	if _, hasHidden := a.Attr("hidden"); hasHidden {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(a.AttrOr("aria-hidden", "")), "true") {
+		return true
+	}
+	for _, cls := range strings.Fields(strings.ToLower(a.AttrOr("class", ""))) {
+		if headingAnchorClasses[cls] {
+			return true
+		}
+	}
+	href := strings.TrimSpace(a.AttrOr("href", ""))
+	isSelfFrag := href == "" || strings.HasPrefix(href, "#")
+	if !isSelfFrag && base != nil {
+		if u, err := url.Parse(href); err == nil && u.Fragment != "" {
+			if strings.EqualFold(u.Host, base.Host) && u.Path == base.Path {
+				isSelfFrag = true
+			}
+		}
+	}
+	if isSelfFrag {
+		txt := strings.ToLower(strings.TrimSpace(a.Text()))
+		if headingAnchorTexts[txt] {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeLangName(raw string) string {

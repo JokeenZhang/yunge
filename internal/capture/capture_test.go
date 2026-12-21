@@ -481,3 +481,45 @@ func TestCodeLangDetectionAndGitHubAnchorRemoval(t *testing.T) {
 		t.Fatalf("expected GitHub anchor link removed from markdown, got:\n%s", ext.ArticleMD)
 	}
 }
+
+func TestUniversalHeadingAnchorAndHiddenNoiseCleanup(t *testing.T) {
+	rawHTML := `<html><body><article>
+		<h2 id="ros">一、ROS简介<a hidden class="anchor" aria-hidden="true" href="#ros">#</a></h2>
+		<h2 id="vp">VitePress<a class="header-anchor" href="#vp">#</a></h2>
+		<h2 id="mk">MkDocs<a class="headerlink" href="#mk">¶</a></h2>
+		<h2 id="do">Docusaurus<a class="hash-link" href="#do"></a></h2>
+		<h2 id="aj">AnchorJS<a class="anchorjs-link" href="#aj"></a></h2>
+		<h2 id="cs">C# 编程指南</h2>
+		<h2 id="keep">参考 <a href="https://example.com/spec">规范文档</a></h2>
+		<p><span class="sr-only">跳过导航</span>正常正文内容</p>
+	</article></body></html>`
+
+	pre, err := PreprocessHTML(rawHTML, "https://blog.example.com/post/")
+	if err != nil {
+		t.Fatalf("preprocess: %v", err)
+	}
+	for _, banned := range []string{
+		`class="anchor"`,
+		`class="header-anchor"`,
+		`class="headerlink"`,
+		`class="hash-link"`,
+		`class="anchorjs-link"`,
+		`跳过导航`,
+		">¶<",
+	} {
+		if strings.Contains(pre.HTML, banned) {
+			t.Fatalf("expected %q stripped from preprocessed HTML, got:\n%s", banned, pre.HTML)
+		}
+	}
+	for _, keep := range []string{
+		"一、ROS简介",
+		"C# 编程指南",
+		"https://example.com/spec",
+		"规范文档",
+		"正常正文内容",
+	} {
+		if !strings.Contains(pre.HTML, keep) {
+			t.Fatalf("expected %q preserved in preprocessed HTML, got:\n%s", keep, pre.HTML)
+		}
+	}
+}
