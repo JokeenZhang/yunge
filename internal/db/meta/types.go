@@ -132,6 +132,8 @@ type ArticleFilter struct {
 	OriginDead    bool
 	ArchiveStatus string
 	NeedsManual   bool
+	// ArticleIDs restricts results to the specified IDs when non-nil (an empty non-nil slice matches zero rows).
+	ArticleIDs    []string
 	QueryLike     string
 	CursorTime    string
 	CursorID      string

@@ -366,27 +366,47 @@ func (d *DB) UpdateSite(ctx context.Context, id string, patch SitePatch) (Site, 
 	return d.GetSite(ctx, id)
 }
 
-// DeleteEmptySite deletes a site only when it has zero archived articles.
+// DeleteEmptySite deletes a site inside a write transaction only when it has zero archived articles
+// and no active crawl jobs (queued, running, or retrying).
 func (d *DB) DeleteEmptySite(ctx context.Context, id string) error {
+	tx, err := d.write.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin delete site tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	var exists int
-	if err := d.read.QueryRowContext(ctx, `SELECT COUNT(*) FROM sites WHERE id = ?`, id).Scan(&exists); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT 1 FROM sites WHERE id = ?`, id).Scan(&exists); errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	} else if err != nil {
 		return fmt.Errorf("check site exists: %w", err)
 	}
-	if exists == 0 {
-		return ErrNotFound
+	var artCount int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM articles WHERE site_id = ?`, id).Scan(&artCount); err != nil {
+		return fmt.Errorf("count site articles: %w", err)
 	}
-	res, err := d.write.ExecContext(
+	if artCount > 0 {
+		return errors.New("site still has archived articles")
+	}
+	var activeJobs int
+	if err := tx.QueryRowContext(
 		ctx,
-		`DELETE FROM sites WHERE id = ? AND NOT EXISTS (SELECT 1 FROM articles WHERE site_id = ?)`,
-		id, id,
-	)
+		`SELECT COUNT(*) FROM crawl_jobs WHERE site_id = ? AND status IN ('queued', 'running', 'retrying')`,
+		id,
+	).Scan(&activeJobs); err != nil {
+		return fmt.Errorf("count site active jobs: %w", err)
+	}
+	if activeJobs > 0 {
+		return errors.New("site still has active crawl jobs")
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM sites WHERE id = ?`, id)
 	if err != nil {
 		return fmt.Errorf("delete empty site: %w", err)
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return errors.New("site still has archived articles")
+		return ErrNotFound
 	}
-	return nil
+	return tx.Commit()
 }
 
 func scanSiteRow(row *sql.Row) (Site, error) {
@@ -711,6 +731,18 @@ func (d *DB) ListArticles(ctx context.Context, f ArticleFilter) (ArticleListPage
 	} else if f.ArchiveStatus != "" {
 		where = append(where, "a.archive_status = ?")
 		args = append(args, f.ArchiveStatus)
+	}
+	if f.ArticleIDs != nil {
+		if len(f.ArticleIDs) == 0 {
+			where = append(where, "1 = 0")
+		} else {
+			placeholders := strings.Repeat("?,", len(f.ArticleIDs))
+			placeholders = placeholders[:len(placeholders)-1]
+			where = append(where, "a.id IN ("+placeholders+")")
+			for _, id := range f.ArticleIDs {
+				args = append(args, id)
+			}
+		}
 	}
 	if f.QueryLike != "" {
 		pat := "%" + escapeLike(strings.TrimSpace(f.QueryLike)) + "%"

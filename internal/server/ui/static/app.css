@@ -645,6 +645,32 @@ textarea:focus {
   color: #ffa198;
 }
 
+[data-theme="dark"] .snippet mark {
+  background: #4d3b0b;
+  color: #ffe28a;
+}
+
+[data-theme="dark"] .nav-item.active .nav-count {
+  background: #264873;
+  color: #9ecbff;
+}
+
+[data-theme="dark"] .btn-danger {
+  color: var(--danger);
+  border-color: #6b2929;
+}
+
+[data-theme="dark"] .btn-danger:hover {
+  background: #3d1818;
+}
+
+[data-theme="dark"] input:focus,
+[data-theme="dark"] select:focus,
+[data-theme="dark"] textarea:focus {
+  outline: 2px solid #264873;
+  border-color: var(--accent);
+}
+
 /* Refined reader typography & scrollable sticky sidebar */
 .reader-article {
   max-width: 780px;
@@ -667,9 +693,11 @@ textarea:focus {
   line-height: 1.35;
 }
 
-.reader-side {
-  max-height: calc(100vh - 32px);
-  overflow-y: auto;
+@media (min-width: 961px) {
+  .reader-side {
+    max-height: calc(100vh - 32px);
+    overflow-y: auto;
+  }
 }
 
 .clean-frame {
@@ -880,11 +908,10 @@ textarea:focus {
   z-index: 70;
 }
 
-.sidebar-backdrop.open {
-  display: block;
-}
-
 @media (max-width: 960px) {
+  .sidebar-backdrop.open {
+    display: block;
+  }
   .mobile-header {
     display: flex;
   }

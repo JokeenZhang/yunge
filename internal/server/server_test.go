@@ -687,3 +687,143 @@ func TestManagementCRUDAndArticleDeleteHTTP(t *testing.T) {
 		t.Fatalf("expected FTS entry removed, hits=%+v err=%v", hits, err)
 	}
 }
+
+func TestHardeningBoundariesAndSiteScopedSearch(t *testing.T) {
+	srv, metaDB, searchDB, vaultDir := newTestServer(t, "")
+	ctx := context.Background()
+
+	// Cross-origin POST to UI endpoint must be rejected with 403.
+	csrfSec := httptest.NewRequest(http.MethodPost, "/manage/groups", bytes.NewBufferString("name=Evil"))
+	csrfSec.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	csrfSec.Header.Set("Sec-Fetch-Site", "cross-site")
+	csrfSecRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(csrfSecRec, csrfSec)
+	if csrfSecRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for Sec-Fetch-Site: cross-site, got %d", csrfSecRec.Code)
+	}
+
+	csrfOrigin := httptest.NewRequest(http.MethodPost, "/manage/groups", bytes.NewBufferString("name=Evil"))
+	csrfOrigin.Host = "127.0.0.1:8088"
+	csrfOrigin.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	csrfOrigin.Header.Set("Origin", "https://attacker.example")
+	csrfOriginRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(csrfOriginRec, csrfOrigin)
+	if csrfOriginRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for mismatched Origin, got %d", csrfOriginRec.Code)
+	}
+
+	sameOrigin := httptest.NewRequest(http.MethodPost, "/manage/groups", bytes.NewBufferString("name=SafeGroup"))
+	sameOrigin.Host = "127.0.0.1:8088"
+	sameOrigin.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	sameOrigin.Header.Set("Origin", "http://127.0.0.1:8088")
+	sameOriginRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(sameOriginRec, sameOrigin)
+	if sameOriginRec.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 for matching Origin, got %d", sameOriginRec.Code)
+	}
+
+	// Empty site with active queued crawl_job must not be deleted (409).
+	busyEmpty, err := metaDB.UpsertSite(ctx, meta.Site{
+		SiteKey: "busy.example.com",
+		Host:    "busy.example.com",
+		Title:   "Busy Empty",
+		BaseURL: "https://busy.example.com",
+		Mode:    "tracked",
+	})
+	if err != nil {
+		t.Fatalf("upsert busy empty site: %v", err)
+	}
+	if err := vault.SyncSiteMeta(vaultDir, busyEmpty, "", ""); err != nil {
+		t.Fatalf("sync busy site meta: %v", err)
+	}
+	if _, err := metaDB.WritePool().ExecContext(
+		ctx,
+		`INSERT INTO crawl_jobs (job_type, site_id, target_url, target_host, priority, status, attempt, max_attempts, run_after, created_at)
+		 VALUES ('capture_static', ?, 'https://busy.example.com/1', 'busy.example.com', 80, 'queued', 0, 3, ?, ?)`,
+		busyEmpty.ID, meta.NowRFC3339(), meta.NowRFC3339(),
+	); err != nil {
+		t.Fatalf("insert active job: %v", err)
+	}
+	delBusyReq := httptest.NewRequest(http.MethodDelete, "/api/v1/sites/"+busyEmpty.ID, nil)
+	delBusyRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(delBusyRec, delBusyReq)
+	if delBusyRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 deleting empty site with active queued job, got %d body=%s", delBusyRec.Code, delBusyRec.Body.String())
+	}
+
+	// Deleting empty site once active jobs are cleared also removes site.json.
+	if _, err := metaDB.WritePool().ExecContext(ctx, `DELETE FROM crawl_jobs WHERE site_id = ?`, busyEmpty.ID); err != nil {
+		t.Fatalf("clear active job: %v", err)
+	}
+	delFreeReq := httptest.NewRequest(http.MethodDelete, "/api/v1/sites/"+busyEmpty.ID, nil)
+	delFreeRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(delFreeRec, delFreeReq)
+	if delFreeRec.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 deleting empty site without active jobs, got %d", delFreeRec.Code)
+	}
+	if _, err := os.Stat(filepath.Join(vaultDir, "sites", "busy.example.com", "site.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected site.json removed after deleting empty site, err=%v", err)
+	}
+
+	// Two GitHub repos share host github.com; site-scoped FTS search and q+year must not leak across repos.
+	repoA, _ := metaDB.UpsertSite(ctx, meta.Site{
+		SiteKey: "github.com__alice__repoa",
+		Host:    "github.com",
+		Title:   "Repo A",
+		BaseURL: "https://github.com/alice/repoa",
+		Mode:    "tracked",
+	})
+	repoB, _ := metaDB.UpsertSite(ctx, meta.Site{
+		SiteKey: "github.com__bob__repob",
+		Host:    "github.com",
+		Title:   "Repo B",
+		BaseURL: "https://github.com/bob/repob",
+		Mode:    "tracked",
+	})
+	artA25, _ := metaDB.UpsertArticle(ctx, meta.Article{
+		SiteID:        repoA.ID,
+		OriginalURL:   "https://github.com/alice/repoa/a25.md",
+		CanonicalURL:  "https://github.com/alice/repoa/a25.md",
+		URLHash:       "gh-a-2025",
+		Title:         "Alpha Guide 2025",
+		PublishedAt:   "2025-05-01T00:00:00Z",
+		ArchiveStatus: "archived",
+	})
+	artA24, _ := metaDB.UpsertArticle(ctx, meta.Article{
+		SiteID:        repoA.ID,
+		OriginalURL:   "https://github.com/alice/repoa/a24.md",
+		CanonicalURL:  "https://github.com/alice/repoa/a24.md",
+		URLHash:       "gh-a-2024",
+		Title:         "Alpha Legacy 2024",
+		PublishedAt:   "2024-05-01T00:00:00Z",
+		ArchiveStatus: "archived",
+	})
+	artB25, _ := metaDB.UpsertArticle(ctx, meta.Article{
+		SiteID:        repoB.ID,
+		OriginalURL:   "https://github.com/bob/repob/b25.md",
+		CanonicalURL:  "https://github.com/bob/repob/b25.md",
+		URLHash:       "gh-b-2025",
+		Title:         "Beta Leak Guard",
+		PublishedAt:   "2025-06-01T00:00:00Z",
+		ArchiveStatus: "archived",
+	})
+	_ = searchDB.Upsert(ctx, search.Document{ArticleID: artA25.ID, SiteHost: "github.com", Title: artA25.Title, BodyText: "Compose deep architecture"})
+	_ = searchDB.Upsert(ctx, search.Document{ArticleID: artA24.ID, SiteHost: "github.com", Title: artA24.Title, BodyText: "Compose older notes"})
+	_ = searchDB.Upsert(ctx, search.Document{ArticleID: artB25.ID, SiteHost: "github.com", Title: artB25.Title, BodyText: "Compose from repo B"})
+
+	siteSearchReq := httptest.NewRequest(http.MethodGet, "/sites/"+repoA.ID+"?q=Compose", nil)
+	siteSearchRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(siteSearchRec, siteSearchReq)
+	body := siteSearchRec.Body.String()
+	if siteSearchRec.Code != http.StatusOK || !strings.Contains(body, "Alpha Guide 2025") || !strings.Contains(body, "Alpha Legacy 2024") || strings.Contains(body, "Beta Leak Guard") {
+		t.Fatalf("cross-repo FTS leak or missing hit on /sites/{id}?q=Compose")
+	}
+
+	siteYearSearchReq := httptest.NewRequest(http.MethodGet, "/sites/"+repoA.ID+"?q=Compose&year=2025", nil)
+	siteYearSearchRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(siteYearSearchRec, siteYearSearchReq)
+	yrBody := siteYearSearchRec.Body.String()
+	if siteYearSearchRec.Code != http.StatusOK || !strings.Contains(yrBody, "Alpha Guide 2025") || strings.Contains(yrBody, "Alpha Legacy 2024") || strings.Contains(yrBody, "Beta Leak Guard") {
+		t.Fatalf("combined q+year filtering failed on /sites/{id}?q=Compose&year=2025")
+	}
+}

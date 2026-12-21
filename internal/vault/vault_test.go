@@ -283,11 +283,18 @@ func TestExportZIPColdPackRebuildAndGC(t *testing.T) {
 
 func TestDeleteArticleDirSafety(t *testing.T) {
 	vaultDir := t.TempDir()
+	outsideDir := t.TempDir()
 	if err := DeleteArticleDir(vaultDir, "../escape"); err == nil {
 		t.Fatalf("expected traversal path rejected")
 	}
-	if err := DeleteArticleDir(vaultDir, "_blobs/aa/bb"); err == nil {
+	if err := DeleteArticleDir(vaultDir, "_blobs/aa/bb/file"); err == nil {
 		t.Fatalf("expected non-article path rejected")
+	}
+	if err := DeleteArticleDir(vaultDir, "sites/example.com"); err == nil {
+		t.Fatalf("expected shallow site path rejected")
+	}
+	if err := DeleteArticleDir(vaultDir, "sites/example.com/2026"); err == nil {
+		t.Fatalf("expected 3-segment year path rejected")
 	}
 	if err := DeleteArticleDir(vaultDir, ""); err != nil {
 		t.Fatalf("expected empty path no-op, got %v", err)
@@ -295,6 +302,33 @@ func TestDeleteArticleDirSafety(t *testing.T) {
 	if err := DeleteArticleDir(vaultDir, "cold:2025/pack.vpack#0:10"); err != nil {
 		t.Fatalf("expected cold path no-op, got %v", err)
 	}
+
+	// Refuse symlink article target pointing outside vault root.
+	symParent := filepath.Join(vaultDir, "sites", "sym.example.com", "2026")
+	if err := os.MkdirAll(symParent, 0o755); err != nil {
+		t.Fatalf("mkdir sym parent: %v", err)
+	}
+	symRel := "sites/sym.example.com/2026/2026-01-01_deadbeef_link"
+	if err := os.Symlink(outsideDir, filepath.Join(vaultDir, filepath.FromSlash(symRel))); err == nil {
+		if err := DeleteArticleDir(vaultDir, symRel); err == nil {
+			t.Fatalf("expected symlink article target rejected")
+		}
+	}
+
+	// Refuse parent directory symlink escaping vault root.
+	parentSymBase := filepath.Join(vaultDir, "sites", "escape.example.com")
+	if err := os.MkdirAll(parentSymBase, 0o755); err != nil {
+		t.Fatalf("mkdir parent sym base: %v", err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(parentSymBase, "2026")); err == nil {
+		if err := os.MkdirAll(filepath.Join(outsideDir, "2026-01-01_deadbeef_real"), 0o755); err != nil {
+			t.Fatalf("mkdir outside target: %v", err)
+		}
+		if err := DeleteArticleDir(vaultDir, "sites/escape.example.com/2026/2026-01-01_deadbeef_real"); err == nil {
+			t.Fatalf("expected parent symlink escape rejected")
+		}
+	}
+
 	hotRel := "adhoc/2026/12/2026-12-22_abcd1234_test"
 	hotAbs := filepath.Join(vaultDir, filepath.FromSlash(hotRel))
 	if err := os.MkdirAll(hotAbs, 0o755); err != nil {
@@ -308,5 +342,20 @@ func TestDeleteArticleDirSafety(t *testing.T) {
 	}
 	if _, err := os.Stat(hotAbs); !os.IsNotExist(err) {
 		t.Fatalf("expected hot dir removed, err=%v", err)
+	}
+
+	// DeleteEmptySiteMeta removes site.json and empty site directory cleanly.
+	siteDir := filepath.Join(vaultDir, "sites", "empty.example.com")
+	if err := os.MkdirAll(siteDir, 0o755); err != nil {
+		t.Fatalf("mkdir site dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(siteDir, "site.json"), []byte("{}"), 0o644); err != nil {
+		t.Fatalf("write site.json: %v", err)
+	}
+	if err := DeleteEmptySiteMeta(vaultDir, "empty.example.com"); err != nil {
+		t.Fatalf("delete empty site meta: %v", err)
+	}
+	if _, err := os.Stat(siteDir); !os.IsNotExist(err) {
+		t.Fatalf("expected empty site dir removed, err=%v", err)
 	}
 }

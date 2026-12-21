@@ -76,7 +76,7 @@
   <summary class="muted" style="cursor:pointer; font-size:13px;">已完成站点（{{len .CompletedHosts}} 个）</summary>
   <div style="display:flex; flex-wrap:wrap; gap:6px; margin-top:8px;">
     {{range .CompletedHosts}}
-    <a class="btn btn-sm" href="/jobs?host={{.Host | urlquery}}">{{.Host}}（完成 {{.Done}}）</a>
+    <a class="btn btn-sm" href="/jobs?host={{.Host | urlquery}}">{{.Host}}（完成 {{.Done}}{{if gt .Canceled 0}} · 取消 {{.Canceled}}{{end}}）</a>
     {{end}}
   </div>
 </details>

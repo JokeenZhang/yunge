@@ -713,12 +713,18 @@ func (h *Handler) DeleteArticle(w http.ResponseWriter, r *http.Request) {
 // DeleteSite handles DELETE /api/v1/sites/{id} only when the site has zero archived articles.
 func (h *Handler) DeleteSite(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	site, gErr := h.metaDB.GetSite(r.Context(), id)
 	if err := h.metaDB.DeleteEmptySite(r.Context(), id); errors.Is(err, meta.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "site not found")
 		return
 	} else if err != nil {
 		writeError(w, http.StatusConflict, err.Error())
 		return
+	}
+	if gErr == nil {
+		if delErr := vault.DeleteEmptySiteMeta(h.vaultDir, site.SiteKey); delErr != nil {
+			h.logger.Warn("delete empty site.json failed", "site_id", id, "site_key", site.SiteKey, "err", delErr)
+		}
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

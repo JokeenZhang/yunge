@@ -188,7 +188,7 @@ func (d *DB) QueryPage(ctx context.Context, rawQuery, siteHost string, limit, of
 	if utf8.RuneCountInString(q) < 3 {
 		return nil, 0, nil
 	}
-	if limit <= 0 || limit > 100 {
+	if limit <= 0 || limit > 1000 {
 		limit = 30
 	}
 	if offset < 0 {

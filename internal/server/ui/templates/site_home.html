@@ -29,20 +29,21 @@
 
   <form method="get" action="/sites/{{.Site.ID}}" style="display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; align-items:center;">
     <input type="text" name="q" value="{{.SearchQ}}" placeholder="在当前博主文章内搜索…" style="max-width:280px;">
+    {{if .Filter}}<input type="hidden" name="filter" value="{{.Filter}}">{{end}}
     {{if .ActiveYear}}<input type="hidden" name="year" value="{{.ActiveYear}}">{{end}}
     <button type="submit" class="btn btn-sm">筛选</button>
     {{if .SearchQ}}
     <a class="btn btn-sm" href="{{.ClearSearchURL}}" title="清除搜索">×</a>
     {{end}}
-    <a class="btn btn-sm {{if eq .Filter ""}}active{{end}}" href="/sites/{{.Site.ID}}{{if .ActiveYear}}?year={{.ActiveYear}}{{end}}">全部</a>
-    <a class="btn btn-sm {{if eq .Filter "starred"}}active{{end}}" href="/sites/{{.Site.ID}}?filter=starred{{if .ActiveYear}}&year={{.ActiveYear}}{{end}}">仅看星标</a>
-    <a class="btn btn-sm {{if eq .Filter "unread"}}active{{end}}" href="/sites/{{.Site.ID}}?filter=unread{{if .ActiveYear}}&year={{.ActiveYear}}{{end}}">仅看未读</a>
+    <a class="btn btn-sm {{if eq .Filter ""}}active{{end}}" href="{{.FilterURLAll}}">全部</a>
+    <a class="btn btn-sm {{if eq .Filter "starred"}}active{{end}}" href="{{.FilterURLStarred}}">仅看星标</a>
+    <a class="btn btn-sm {{if eq .Filter "unread"}}active{{end}}" href="{{.FilterURLUnread}}">仅看未读</a>
   </form>
-  {{if .YearCounts}}
+  {{if .YearTabs}}
   <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:10px;">
-    <a class="btn btn-sm {{if eq .ActiveYear ""}}btn-primary{{end}}" href="/sites/{{.Site.ID}}{{if .Filter}}?filter={{.Filter}}{{end}}">全部年份</a>
-    {{range .YearCounts}}
-    <a class="btn btn-sm {{if eq $.ActiveYear .Year}}btn-primary{{end}}" href="/sites/{{$.Site.ID}}?year={{.Year}}{{if $.Filter}}&filter={{$.Filter}}{{end}}">{{.Year}} ({{.Count}})</a>
+    <a class="btn btn-sm {{if eq .ActiveYear ""}}btn-primary{{end}}" href="{{.YearURLAll}}">全部年份</a>
+    {{range .YearTabs}}
+    <a class="btn btn-sm {{if eq $.ActiveYear .Year}}btn-primary{{end}}" href="{{.URL}}">{{.Year}} ({{.Count}})</a>
     {{end}}
   </div>
   {{end}}

@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/yunge-org/yunge/internal/capture"
@@ -83,6 +84,13 @@ type PageNavItem struct {
 	Ellipsis bool
 }
 
+// SiteYearTab represents a pre-encoded publication year filter link on a blogger home page.
+type SiteYearTab struct {
+	Year  string
+	Count int
+	URL   string
+}
+
 // NewHandler parses embedded HTML templates and configures static asset serving.
 func NewHandler(
 	metaDB *meta.DB,
@@ -106,6 +114,12 @@ func NewHandler(
 			return raw
 		},
 		"shortDateTime": func(raw string) string {
+			if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+				return t.Local().Format("01-02 15:04")
+			}
+			if t, err := time.Parse(time.RFC3339, raw); err == nil {
+				return t.Local().Format("01-02 15:04")
+			}
 			if len(raw) >= 16 {
 				return raw[5:10] + " " + raw[11:16]
 			}
@@ -428,6 +442,9 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 		"Sidebar":          sidebar,
 		"Heading":          heading,
 		"ActiveView":       view,
+		"SiteID":           siteID,
+		"CollectionID":     colID,
+		"Tag":              tag,
 		"SearchQ":          searchQ,
 		"ClearSearchURL":   clearSearchURL,
 		"Engine":           engine,
@@ -493,48 +510,26 @@ func (h *Handler) SiteHomePage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var page meta.ArticleListPage
-	if q != "" && utf8.RuneCountInString(q) >= 3 && filter == "" && year == "" {
-		hits, ftsTotal, sErr := h.searchDB.QueryPage(ctx, q, site.Host, limit, (pageNum-1)*limit)
+	if q != "" && utf8.RuneCountInString(q) >= 3 {
+		// Fetch FTS hits scoped by host, then let meta.ListArticles enforce exact site_id,
+		// year, filter, and published_at DESC ordering (prevents cross-repo leaks on github.com).
+		hits, _, sErr := h.searchDB.QueryPage(ctx, q, site.Host, 1000, 0)
 		if sErr != nil {
 			http.Error(w, "search error", http.StatusInternalServerError)
 			return
-		}
-		totalPages := 0
-		if ftsTotal > 0 {
-			totalPages = (ftsTotal + limit - 1) / limit
-		}
-		if totalPages > 0 && pageNum > totalPages {
-			pageNum = totalPages
-			hits, _, sErr = h.searchDB.QueryPage(ctx, q, site.Host, limit, (pageNum-1)*limit)
-			if sErr != nil {
-				http.Error(w, "search error", http.StatusInternalServerError)
-				return
-			}
 		}
 		ids := make([]string, 0, len(hits))
 		for _, hit := range hits {
 			ids = append(ids, hit.ArticleID)
 		}
-		arts, gErr := h.metaDB.GetArticlesByIDs(ctx, ids)
-		if gErr != nil {
-			http.Error(w, "search error", http.StatusInternalServerError)
-			return
-		}
-		page = meta.ArticleListPage{
-			Items:      arts,
-			Total:      ftsTotal,
-			Page:       pageNum,
-			TotalPages: totalPages,
-			HasPrev:    pageNum > 1,
-			HasMore:    totalPages > 0 && pageNum < totalPages,
-		}
-	} else {
-		var lErr error
-		page, lErr = h.metaDB.ListArticles(ctx, f)
-		if lErr != nil {
-			http.Error(w, "internal error", http.StatusInternalServerError)
-			return
-		}
+		f.ArticleIDs = ids
+		f.QueryLike = ""
+	}
+	var lErr error
+	page, lErr = h.metaDB.ListArticles(ctx, f)
+	if lErr != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
 	}
 	yearCounts, err := h.metaDB.ListSiteYears(ctx, site.ID)
 	if err != nil {
@@ -594,14 +589,47 @@ func (h *Handler) SiteHomePage(w http.ResponseWriter, r *http.Request) {
 	}
 	groups, _ := h.metaDB.ListSiteGroups(ctx)
 
+	buildSiteFilterURL := func(nextFilter, nextYear string) string {
+		params := url.Values{}
+		if q != "" {
+			params.Set("q", q)
+		}
+		if nextFilter != "" {
+			params.Set("filter", nextFilter)
+		}
+		if nextYear != "" {
+			params.Set("year", nextYear)
+		}
+		if limit != 50 {
+			params.Set("limit", strconv.Itoa(limit))
+		}
+		if enc := params.Encode(); enc != "" {
+			return "/sites/" + site.ID + "?" + enc
+		}
+		return "/sites/" + site.ID
+	}
+	yearTabs := make([]SiteYearTab, 0, len(yearCounts))
+	for _, yc := range yearCounts {
+		yearTabs = append(yearTabs, SiteYearTab{
+			Year:  yc.Year,
+			Count: yc.Count,
+			URL:   buildSiteFilterURL(filter, yc.Year),
+		})
+	}
+
 	h.exec(w, "site_home.html", map[string]any{
-		"Title":          site.Title + " · 芸阁",
-		"Sidebar":        sidebar,
-		"Site":           site,
-		"Groups":         groups,
-		"Years":          years,
-		"YearCounts":     yearCounts,
-		"ActiveYear":     year,
+		"Title":            site.Title + " · 芸阁",
+		"Sidebar":          sidebar,
+		"Site":             site,
+		"Groups":           groups,
+		"Years":            years,
+		"YearCounts":       yearCounts,
+		"YearTabs":         yearTabs,
+		"YearURLAll":       buildSiteFilterURL(filter, ""),
+		"FilterURLAll":     buildSiteFilterURL("", year),
+		"FilterURLStarred": buildSiteFilterURL("starred", year),
+		"FilterURLUnread":  buildSiteFilterURL("unread", year),
+		"ActiveYear":       year,
 		"Total":          page.Total,
 		"Page":           page.Page,
 		"TotalPages":     page.TotalPages,
@@ -958,7 +986,15 @@ func (h *Handler) ArticlePage(w http.ResponseWriter, r *http.Request) {
 	backURL := safeBackURL(r.URL.Query().Get("back"), "/")
 	sameSite := strings.HasPrefix(backURL, "/sites/")
 	sortBy := "archived"
-	if sameSite || strings.Contains(backURL, "sort=published") {
+	if bu, bErr := url.Parse(backURL); bErr == nil {
+		bq := bu.Query()
+		if bq.Get("site_id") != "" {
+			sameSite = true
+		}
+		if sameSite || bq.Get("sort") == "published" {
+			sortBy = "published"
+		}
+	} else if sameSite {
 		sortBy = "published"
 	}
 	prevArt, nextArt, adjErr := h.metaDB.GetAdjacentArticles(ctx, art, sameSite, sortBy)
@@ -1401,19 +1437,35 @@ func (h *Handler) UpdateGroupSubmit(w http.ResponseWriter, r *http.Request) {
 	_ = r.ParseForm()
 	name := strings.TrimSpace(r.FormValue("name"))
 	icon := strings.TrimSpace(r.FormValue("icon"))
-	if _, err := h.metaDB.UpdateSiteGroup(r.Context(), id, &name, &icon, nil); err != nil {
+	updated, err := h.metaDB.UpdateSiteGroup(r.Context(), id, &name, &icon, nil)
+	if err != nil {
 		http.Redirect(w, r, "/manage?err="+urlQueryEscape("更新分组失败："+err.Error()), http.StatusSeeOther)
 		return
 	}
+	h.syncGroupSitesMeta(r.Context(), id, updated.Name, updated.Icon)
 	http.Redirect(w, r, "/manage?msg="+urlQueryEscape("已更新分组"), http.StatusSeeOther)
 }
 
 // DeleteGroupSubmit handles POST /manage/groups/{id}/delete.
 func (h *Handler) DeleteGroupSubmit(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	var affected []meta.Site
+	if sites, err := h.metaDB.ListSites(r.Context(), "tracked"); err == nil {
+		for _, s := range sites {
+			if s.GroupID == id {
+				affected = append(affected, s)
+			}
+		}
+	}
 	if err := h.metaDB.DeleteSiteGroup(r.Context(), id); err != nil {
 		http.Redirect(w, r, "/manage?err="+urlQueryEscape("删除分组失败："+err.Error()), http.StatusSeeOther)
 		return
+	}
+	for _, s := range affected {
+		s.GroupID = ""
+		if err := vault.SyncSiteMeta(h.vaultDir, s, "", ""); err != nil {
+			h.logger.Warn("sync site.json after group delete failed", "site_id", s.ID, "err", err)
+		}
 	}
 	http.Redirect(w, r, "/manage?msg="+urlQueryEscape("已删除分组"), http.StatusSeeOther)
 }
@@ -1428,27 +1480,93 @@ func (h *Handler) UpdateCollectionSubmit(w http.ResponseWriter, r *http.Request)
 		http.Redirect(w, r, "/manage?err="+urlQueryEscape("更新合集失败："+err.Error()), http.StatusSeeOther)
 		return
 	}
+	if ids, lErr := h.listCollectionArticleIDs(r.Context(), id); lErr == nil {
+		h.syncArticlesMetaByIDs(r.Context(), ids)
+	}
 	http.Redirect(w, r, "/manage?msg="+urlQueryEscape("已更新合集"), http.StatusSeeOther)
 }
 
 // DeleteCollectionSubmit handles POST /manage/collections/{id}/delete.
 func (h *Handler) DeleteCollectionSubmit(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	affectedIDs, _ := h.listCollectionArticleIDs(r.Context(), id)
 	if err := h.metaDB.DeleteCollection(r.Context(), id); err != nil {
 		http.Redirect(w, r, "/manage?err="+urlQueryEscape("删除合集失败："+err.Error()), http.StatusSeeOther)
 		return
 	}
+	h.syncArticlesMetaByIDs(r.Context(), affectedIDs)
 	http.Redirect(w, r, "/manage?msg="+urlQueryEscape("已删除合集"), http.StatusSeeOther)
 }
 
 // DeleteSiteSubmit handles POST /manage/sites/{id}/delete for empty sites only.
 func (h *Handler) DeleteSiteSubmit(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	site, gErr := h.metaDB.GetSite(r.Context(), id)
 	if err := h.metaDB.DeleteEmptySite(r.Context(), id); err != nil {
 		http.Redirect(w, r, "/manage?err="+urlQueryEscape("删除站点失败："+err.Error()), http.StatusSeeOther)
 		return
 	}
+	if gErr == nil {
+		if delErr := vault.DeleteEmptySiteMeta(h.vaultDir, site.SiteKey); delErr != nil {
+			h.logger.Warn("delete empty site.json failed", "site_id", id, "site_key", site.SiteKey, "err", delErr)
+		}
+	}
 	http.Redirect(w, r, "/manage?msg="+urlQueryEscape("已删除空站点"), http.StatusSeeOther)
+}
+
+func (h *Handler) syncGroupSitesMeta(ctx context.Context, groupID, groupName, groupIcon string) {
+	sites, err := h.metaDB.ListSites(ctx, "tracked")
+	if err != nil {
+		h.logger.Warn("list tracked sites for group sync failed", "group_id", groupID, "err", err)
+		return
+	}
+	for _, s := range sites {
+		if s.GroupID != groupID {
+			continue
+		}
+		if err := vault.SyncSiteMeta(h.vaultDir, s, groupName, groupIcon); err != nil {
+			h.logger.Warn("sync site.json after group update failed", "site_id", s.ID, "err", err)
+		}
+	}
+}
+
+func (h *Handler) listCollectionArticleIDs(ctx context.Context, collectionID string) ([]string, error) {
+	var ids []string
+	ct, cid := "", ""
+	for {
+		page, err := h.metaDB.ListArticles(ctx, meta.ArticleFilter{
+			CollectionID: collectionID,
+			CursorTime:   ct,
+			CursorID:     cid,
+			Limit:        100,
+		})
+		if err != nil {
+			return ids, err
+		}
+		for _, a := range page.Items {
+			ids = append(ids, a.ID)
+		}
+		if !page.HasMore || page.NextCursor == "" {
+			break
+		}
+		ct, cid, err = meta.DecodeCursor(page.NextCursor)
+		if err != nil {
+			break
+		}
+	}
+	return ids, nil
+}
+
+func (h *Handler) syncArticlesMetaByIDs(ctx context.Context, ids []string) {
+	for _, id := range ids {
+		art, err := h.metaDB.GetArticle(ctx, id)
+		if err != nil {
+			continue
+		}
+		if err := vault.SyncArticleMeta(h.vaultDir, art); err != nil {
+			h.logger.Warn("sync article meta.json after collection change failed", "article_id", id, "err", err)
+		}
+	}
 }
 
 // CreateGroupSubmit handles POST /manage/groups.

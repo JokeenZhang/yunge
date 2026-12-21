@@ -1,6 +1,41 @@
 (function () {
   "use strict";
 
+  function cssEsc(val) {
+    if (window.CSS && typeof window.CSS.escape === "function") {
+      return window.CSS.escape(String(val));
+    }
+    return String(val).replace(/["\\]/g, "\\$&");
+  }
+
+  function showInlineError(msg) {
+    var main = document.querySelector(".main-pane");
+    if (!main) {
+      return;
+    }
+    var box = document.getElementById("js-inline-error");
+    if (!box) {
+      box = document.createElement("div");
+      box.id = "js-inline-error";
+      box.className = "flash flash-err";
+      var txt = document.createElement("span");
+      txt.className = "js-err-text";
+      var closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "flash-close";
+      closeBtn.setAttribute("aria-label", "关闭提示");
+      closeBtn.textContent = "×";
+      closeBtn.addEventListener("click", function () { box.remove(); });
+      box.appendChild(txt);
+      box.appendChild(closeBtn);
+      main.insertBefore(box, main.firstChild);
+    }
+    var textEl = box.querySelector(".js-err-text");
+    if (textEl) {
+      textEl.textContent = msg;
+    }
+  }
+
   function setupModeSwitch() {
     var mdBtn = document.getElementById("mode-md-btn");
     var cleanBtn = document.getElementById("mode-clean-btn");
@@ -66,11 +101,12 @@
       return;
     }
     data.hosts.forEach(function (h) {
-      var pctEl = document.querySelector('[data-host-pct="' + h.host + '"]');
+      var hostKey = cssEsc(h.host);
+      var pctEl = document.querySelector('[data-host-pct="' + hostKey + '"]');
       if (pctEl) {
         pctEl.textContent = String(h.percent_done || 0) + "%";
       }
-      var barEl = document.querySelector('[data-host-bar="' + h.host + '"]');
+      var barEl = document.querySelector('[data-host-bar="' + hostKey + '"]');
       if (barEl) {
         barEl.style.width = String(h.percent_done || 0) + "%";
         if ((h.active_count || 0) === 0) {
@@ -79,7 +115,7 @@
           barEl.classList.remove("done");
         }
       }
-      var statsEl = document.querySelector('[data-host-stats="' + h.host + '"]');
+      var statsEl = document.querySelector('[data-host-stats="' + hostKey + '"]');
       if (statsEl) {
         var parts = ["完成 " + (h.done || 0), "排队 " + (h.queued || 0)];
         if (h.running > 0) parts.push("执行中 " + h.running);
@@ -89,7 +125,7 @@
         if (h.eta_minutes > 0) parts.push("预计约 " + h.eta_minutes + " 分钟");
         statsEl.textContent = parts.join(" · ");
       }
-      var curEl = document.querySelector('[data-host-current="' + h.host + '"]');
+      var curEl = document.querySelector('[data-host-current="' + hostKey + '"]');
       if (curEl) {
         if (h.current_url) {
           var prefix = h.current_status === "running" ? "正在抓" : (h.current_status === "retrying" ? "重试中" : "下一条");
@@ -283,9 +319,16 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload)
       })
-        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (r) {
+          if (!r.ok) {
+            throw new Error("HTTP " + r.status);
+          }
+          return r.json();
+        })
         .then(function (data) { if (data) cb(data); })
-        .catch(function () {});
+        .catch(function (err) {
+          showInlineError("操作失败，请稍后重试（" + (err && err.message ? err.message : "网络错误") + "）");
+        });
     }
 
     document.querySelectorAll("[data-ajax-star]").forEach(function (btn) {
@@ -310,16 +353,17 @@
 
     function syncReadButtons(id, status) {
       var labelMap = { unread: "未读", reading: "阅读中", read: "已读" };
-      document.querySelectorAll('[data-ajax-read="' + id + '"]').forEach(function (b) {
+      var idKey = cssEsc(id);
+      document.querySelectorAll('[data-ajax-read="' + idKey + '"]').forEach(function (b) {
         var isRead = status === "read";
         b.classList.toggle("active", isRead);
         b.setAttribute("data-read-status", isRead ? "unread" : "read");
         b.textContent = isRead ? "✓ 已读" : "标为已读";
       });
-      document.querySelectorAll('[data-ajax-read-set="' + id + '"]').forEach(function (b) {
+      document.querySelectorAll('[data-ajax-read-set="' + idKey + '"]').forEach(function (b) {
         b.classList.toggle("active", b.getAttribute("data-status") === status);
       });
-      var row = document.querySelector('[data-article-row="' + id + '"]');
+      var row = document.querySelector('[data-article-row="' + idKey + '"]');
       if (row) {
         var rb = row.querySelector(".js-read-badge");
         if (rb && labelMap[status]) rb.textContent = labelMap[status];
@@ -375,7 +419,13 @@
         body: JSON.stringify({ url: sampleURL, content_selector: selector })
       })
         .then(function (r) {
-          return r.json().then(function (data) { return { ok: r.ok, data: data }; });
+          var ct = (r.headers.get("content-type") || "").toLowerCase();
+          if (ct.indexOf("application/json") !== -1) {
+            return r.json().then(function (data) { return { ok: r.ok, data: data }; });
+          }
+          return r.text().then(function (txt) {
+            return { ok: false, data: { error: (txt || "").trim().slice(0, 120) || ("HTTP " + r.status) } };
+          });
         })
         .then(function (res) {
           if (!res.ok) {
@@ -433,6 +483,10 @@
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (t && t.isContentEditable)) {
         return;
       }
+      var lightbox = document.getElementById("lightbox");
+      if (lightbox && lightbox.classList.contains("open")) {
+        return;
+      }
       if (ev.key === "/") {
         var searchInput = document.querySelector('input[name="q"]');
         if (searchInput) {
@@ -441,6 +495,9 @@
           searchInput.select();
         }
       } else if (ev.key === "s") {
+        if (!document.querySelector(".reader-article")) {
+          return;
+        }
         var starBtn = document.querySelector("[data-ajax-star]");
         if (starBtn) {
           ev.preventDefault();

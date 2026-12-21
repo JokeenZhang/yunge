@@ -445,7 +445,8 @@ func isSafeRelPath(rel string) bool {
 }
 
 // DeleteArticleDir safely removes a hot article directory inside vault/sites/ or vault/adhoc/.
-// Cold-packed (.vpack) paths and empty/unsafe paths are ignored or rejected.
+// Only exact 4-segment hot article directories that do not traverse symlinks are removed.
+// Cold-packed (.vpack) paths and empty paths are no-ops.
 func DeleteArticleDir(vaultDir, relDir string) error {
 	if relDir == "" || IsColdPath(relDir) {
 		return nil
@@ -454,17 +455,70 @@ func DeleteArticleDir(vaultDir, relDir string) error {
 		return fmt.Errorf("unsafe vault relative path %q", relDir)
 	}
 	cleanRel := filepath.ToSlash(filepath.Clean(relDir))
-	if !strings.HasPrefix(cleanRel, "sites/") && !strings.HasPrefix(cleanRel, "adhoc/") {
+	parts := strings.Split(cleanRel, "/")
+	if len(parts) != 4 || (parts[0] != "sites" && parts[0] != "adhoc") {
 		return fmt.Errorf("refusing to delete non-article vault path %q", relDir)
 	}
-	baseAbs := filepath.Clean(vaultDir)
+	for _, seg := range parts {
+		if seg == "" || seg == "." || seg == ".." {
+			return fmt.Errorf("unsafe vault path segment in %q", relDir)
+		}
+	}
+
+	baseAbs, err := filepath.Abs(vaultDir)
+	if err != nil {
+		return fmt.Errorf("resolve vault root: %w", err)
+	}
 	targetAbs := filepath.Clean(filepath.Join(baseAbs, filepath.FromSlash(cleanRel)))
 	if targetAbs == baseAbs || !strings.HasPrefix(targetAbs, baseAbs+string(filepath.Separator)) {
 		return fmt.Errorf("resolved vault path escapes root: %q", relDir)
 	}
-	if err := os.RemoveAll(targetAbs); err != nil {
+
+	info, err := os.Lstat(targetAbs)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("stat article dir: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to delete symlink article path %q", relDir)
+	}
+
+	baseReal, err := filepath.EvalSymlinks(baseAbs)
+	if err != nil {
+		return fmt.Errorf("resolve real vault root: %w", err)
+	}
+	parentReal, err := filepath.EvalSymlinks(filepath.Dir(targetAbs))
+	if err != nil {
+		return fmt.Errorf("resolve article parent dir: %w", err)
+	}
+	if !strings.HasPrefix(parentReal, baseReal+string(filepath.Separator)) {
+		return fmt.Errorf("resolved parent path escapes vault root: %q", relDir)
+	}
+	finalTarget := filepath.Join(parentReal, filepath.Base(targetAbs))
+	if !strings.HasPrefix(finalTarget, baseReal+string(filepath.Separator)) {
+		return fmt.Errorf("resolved article path escapes vault root: %q", relDir)
+	}
+	if err := os.RemoveAll(finalTarget); err != nil {
 		return fmt.Errorf("remove article dir: %w", err)
 	}
+	return nil
+}
+
+// DeleteEmptySiteMeta removes site.json for a deleted empty site and prunes the directory if empty.
+func DeleteEmptySiteMeta(vaultDir, siteKey string) error {
+	safeKey := SanitizeSiteKey(siteKey)
+	if safeKey == "" || safeKey == "." || safeKey == ".." {
+		return fmt.Errorf("unsafe site key %q", siteKey)
+	}
+	siteDir := filepath.Join(vaultDir, "sites", safeKey)
+	siteJSON := filepath.Join(siteDir, "site.json")
+	if err := os.Remove(siteJSON); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove site.json: %w", err)
+	}
+	// Only remove the directory itself when empty so unexpected files are never lost.
+	_ = os.Remove(siteDir)
 	return nil
 }
 

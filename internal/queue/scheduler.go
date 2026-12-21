@@ -607,7 +607,7 @@ func (s *Scheduler) GetHostJobSummaries(ctx context.Context) ([]HostJobSummary, 
 			hs.PercentDone = pct
 		}
 		if hs.ActiveCount > 0 {
-			since5m := s.nowFn().Add(-5 * time.Minute).Format(time.RFC3339Nano)
+			since5m := s.nowFn().Add(-5 * time.Minute).Format(time.RFC3339)
 			var done5m int
 			if err := s.metaDB.ReadPool().QueryRowContext(
 				ctx,

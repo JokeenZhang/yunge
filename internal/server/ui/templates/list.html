@@ -109,11 +109,11 @@
   {{end}}
 </div>
 
-{{if gt .TotalPages 1}}
+{{if or (gt .TotalPages 1) .HasMore}}
 <div class="pager">
-  <span class="muted">共 {{.Total}} 篇 · 第 {{.Page}} / {{.TotalPages}} 页</span>
+  <span class="muted">共 {{.Total}} 篇{{if gt .TotalPages 0}} · 第 {{.Page}} / {{.TotalPages}} 页{{end}}</span>
   <div class="pager-links">
-    {{if .HasPrev}}
+    {{if and .HasPrev (gt .TotalPages 1)}}
     <a class="btn btn-sm" href="{{.FirstPageURL}}">首页</a>
     <a class="btn btn-sm" href="{{.PrevPageURL}}">← 上一页</a>
     {{end}}
@@ -126,11 +126,15 @@
     {{end}}
     {{if .HasMore}}
     <a class="btn btn-sm" href="{{.NextURL}}">下一页 →</a>
-    <a class="btn btn-sm" href="{{.LastPageURL}}">末页</a>
+    {{if gt .TotalPages 1}}<a class="btn btn-sm" href="{{.LastPageURL}}">末页</a>{{end}}
     {{end}}
   </div>
+  {{if gt .TotalPages 1}}
   <form method="get" action="/" class="page-jump">
     {{if .ActiveView}}<input type="hidden" name="view" value="{{.ActiveView}}">{{end}}
+    {{if .SiteID}}<input type="hidden" name="site_id" value="{{.SiteID}}">{{end}}
+    {{if .CollectionID}}<input type="hidden" name="collection_id" value="{{.CollectionID}}">{{end}}
+    {{if .Tag}}<input type="hidden" name="tag" value="{{.Tag}}">{{end}}
     {{if .SearchQ}}<input type="hidden" name="q" value="{{.SearchQ}}">{{end}}
     {{if eq .SortBy "published"}}<input type="hidden" name="sort" value="published">{{end}}
     <input type="hidden" name="limit" value="{{.Limit}}">
@@ -138,6 +142,7 @@
     <input type="number" name="page" min="1" max="{{.TotalPages}}" value="{{.Page}}">
     <button type="submit" class="btn btn-sm">跳转</button>
   </form>
+  {{end}}
 </div>
 {{end}}
 {{end}}
