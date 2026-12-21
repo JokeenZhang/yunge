@@ -4,32 +4,47 @@
 {{end}}
 
 <div class="topbar">
-  <div style="display:flex; gap:8px; align-items:center;">
-    <a class="btn btn-sm" href="/">← 返回列表</a>
-    <button type="button" id="mode-md-btn" class="btn btn-sm active">纯净图文</button>
-    <button type="button" id="mode-clean-btn" class="btn btn-sm">语义原貌</button>
+  <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+    <a class="btn btn-sm" href="{{.BackURL}}">← 返回</a>
+    <div class="seg-group">
+      <button type="button" id="mode-md-btn" class="btn btn-sm active">纯净图文</button>
+      <button type="button" id="mode-clean-btn" class="btn btn-sm">语义原貌</button>
+    </div>
   </div>
   <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
-    <a class="btn btn-sm" href="/api/v1/articles/{{.Article.ID}}/export?format=zip">导出 ZIP</a>
-    <form method="post" action="/articles/{{.Article.ID}}/check-origin">
-      <button type="submit" class="btn btn-sm">检测存活</button>
-    </form>
-    <form method="post" action="/articles/{{.Article.ID}}/recapture">
-      <button type="submit" class="btn btn-sm">重抓</button>
-    </form>
-    {{if .RendererEnabled}}
-    <form method="post" action="/articles/{{.Article.ID}}/recapture">
-      <input type="hidden" name="engine" value="browser">
-      <button type="submit" class="btn btn-sm">L2 浏览器重抓</button>
-    </form>
-    {{end}}
-    <a class="btn btn-sm" href="{{.Article.OriginalURL}}" target="_blank" rel="noopener noreferrer">打开原站</a>
-    <form method="post" action="/articles/{{.Article.ID}}/update">
-      <input type="hidden" name="action" value="toggle_star">
-      <button type="submit" class="btn btn-sm {{if .Article.IsStarred}}active{{end}}">
-        {{if .Article.IsStarred}}★ 已星标{{else}}☆ 星标{{end}}
-      </button>
-    </form>
+    <button
+      type="button"
+      class="btn btn-sm {{if .Article.IsStarred}}active{{end}}"
+      data-ajax-star="{{.Article.ID}}"
+      data-starred="{{if .Article.IsStarred}}1{{else}}0{{end}}"
+      data-label-on="★ 已星标"
+      data-label-off="☆ 星标"
+    >{{if .Article.IsStarred}}★ 已星标{{else}}☆ 星标{{end}}</button>
+    <button
+      type="button"
+      class="btn btn-sm {{if eq .Article.ReadStatus "read"}}active{{end}}"
+      data-ajax-read="{{.Article.ID}}"
+      data-read-status="{{if eq .Article.ReadStatus "read"}}unread{{else}}read{{end}}"
+    >{{if eq .Article.ReadStatus "read"}}✓ 已读{{else}}标为已读{{end}}</button>
+    <details class="dropdown">
+      <summary class="btn btn-sm">更多 ⋯</summary>
+      <div class="dropdown-menu">
+        <a class="dropdown-item" href="{{.Article.OriginalURL}}" target="_blank" rel="noopener noreferrer">打开原站 ↗</a>
+        <a class="dropdown-item" href="/api/v1/articles/{{.Article.ID}}/export?format=zip">导出离线 ZIP</a>
+        <form method="post" action="/articles/{{.Article.ID}}/check-origin">
+          <button type="submit" class="dropdown-item">检测原站存活</button>
+        </form>
+        <form method="post" action="/articles/{{.Article.ID}}/recapture">
+          <button type="submit" class="dropdown-item">重新抓取</button>
+        </form>
+        {{if .RendererEnabled}}
+        <form method="post" action="/articles/{{.Article.ID}}/recapture">
+          <input type="hidden" name="engine" value="browser">
+          <button type="submit" class="dropdown-item">浏览器模式重抓</button>
+        </form>
+        {{end}}
+      </div>
+    </details>
   </div>
 </div>
 
@@ -37,11 +52,11 @@
   <div>
     <div id="mode-md-panel" class="reader-article">
       <h1>{{.Article.Title}}</h1>
-      <div class="meta-row" style="margin-bottom:20px; padding-bottom:12px; border-bottom:1px solid var(--border);">
+      <div class="meta-row" style="margin-bottom:22px; padding-bottom:14px; border-bottom:1px solid var(--border);">
         <span>{{.Article.SiteHost}}</span>
         {{if .Article.Author}}<span>作者：{{.Article.Author}}</span>{{end}}
         {{if .Article.PublishedAt}}<span>发布：{{shortDate .Article.PublishedAt}}</span>{{end}}
-        <span>字数：{{.Article.WordCount}}</span>
+        <span>{{.Article.WordCount}} 字</span>
         <span class="badge">{{archiveLabel .Article.ArchiveStatus}}</span>
         <span class="badge">{{originLabel .Article.OriginStatus}}</span>
       </div>
@@ -60,17 +75,44 @@
         title="语义原貌预览"
       ></iframe>
     </div>
+
+    {{if or .PrevArticle .NextArticle}}
+    <nav class="reader-nav">
+      <div>
+        {{if .PrevArticle}}
+        <a class="btn btn-sm" data-nav-prev href="/articles/{{.PrevArticle.ID}}?back={{.BackQuery}}">← 上一篇：{{.PrevArticle.Title}}</a>
+        {{end}}
+      </div>
+      <div style="display:flex; gap:8px; flex-wrap:wrap; justify-content:flex-end;">
+        {{if .NextArticle}}
+        <a class="btn btn-sm btn-primary" data-nav-next href="/articles/{{.NextArticle.ID}}?back={{.BackQuery}}">下一篇：{{.NextArticle.Title}} →</a>
+        {{end}}
+      </div>
+    </nav>
+    {{end}}
   </div>
 
   <aside class="reader-side">
+    {{if .TOC}}
+    <div class="card">
+      <div class="nav-label" style="padding:0 0 8px;">目录</div>
+      <ul class="toc-list">
+        {{range .TOC}}
+        <li class="{{if eq .Level 3}}toc-h3{{end}}">
+          <a href="#{{.ID}}">{{.Text}}</a>
+        </li>
+        {{end}}
+      </ul>
+    </div>
+    {{end}}
+
     <div class="card">
       <div class="nav-label" style="padding:0 0 8px;">阅读状态</div>
-      <form method="post" action="/articles/{{.Article.ID}}/update" style="display:flex; gap:6px; flex-wrap:wrap;">
-        <input type="hidden" name="action" value="read_status">
-        <button type="submit" name="read_status" value="unread" class="btn btn-sm {{if eq .Article.ReadStatus "unread"}}active{{end}}">未读</button>
-        <button type="submit" name="read_status" value="reading" class="btn btn-sm {{if eq .Article.ReadStatus "reading"}}active{{end}}">阅读中</button>
-        <button type="submit" name="read_status" value="read" class="btn btn-sm {{if eq .Article.ReadStatus "read"}}active{{end}}">已读</button>
-      </form>
+      <div style="display:flex; gap:6px; flex-wrap:wrap;" data-read-group="{{.Article.ID}}">
+        <button type="button" class="btn btn-sm {{if eq .Article.ReadStatus "unread"}}active{{end}}" data-ajax-read-set="{{.Article.ID}}" data-status="unread">未读</button>
+        <button type="button" class="btn btn-sm {{if eq .Article.ReadStatus "reading"}}active{{end}}" data-ajax-read-set="{{.Article.ID}}" data-status="reading">阅读中</button>
+        <button type="button" class="btn btn-sm {{if eq .Article.ReadStatus "read"}}active{{end}}" data-ajax-read-set="{{.Article.ID}}" data-status="read">已读</button>
+      </div>
     </div>
 
     <div class="card">
@@ -91,24 +133,13 @@
         </div>
         {{end}}
 
-        <div class="nav-label" style="padding:0 0 6px;">个人批注（Markdown）</div>
+        <div class="nav-label" style="padding:0 0 6px;">个人笔记（Markdown）</div>
         <textarea name="user_note" rows="5" placeholder="记录你的阅读摘录与想法…" style="margin-bottom:10px;">{{.Article.UserNote}}</textarea>
-        <button type="submit" class="btn btn-primary btn-sm" style="width:100%;">保存并同步 meta.json</button>
+        <button type="submit" class="btn btn-primary btn-sm" style="width:100%;">保存笔记</button>
       </form>
     </div>
-
-    {{if .TOC}}
-    <div class="card">
-      <div class="nav-label" style="padding:0 0 8px;">目录</div>
-      <ul class="toc-list">
-        {{range .TOC}}
-        <li class="{{if eq .Level 3}}toc-h3{{end}}">
-          <a href="#{{.ID}}">{{.Text}}</a>
-        </li>
-        {{end}}
-      </ul>
-    </div>
-    {{end}}
   </aside>
 </div>
+
+<button type="button" id="back-to-top" class="btn btn-sm back-to-top" title="回到顶部">↑ 顶部</button>
 {{end}}

@@ -5,6 +5,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{.Title}}</title>
+  <script>(function(){try{if(localStorage.getItem("yunge_theme")==="dark"){document.documentElement.setAttribute("data-theme","dark");}}catch(e){}})();</script>
   <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
@@ -15,11 +16,14 @@
           <div class="brand-title">芸阁</div>
           <div class="brand-sub">Yunge Archive</div>
         </a>
-        {{if .Sidebar.AuthEnabled}}
-        <form method="post" action="/logout">
-          <button type="submit" class="btn btn-sm">退出</button>
-        </form>
-        {{end}}
+        <div style="display:flex; gap:6px; align-items:center;">
+          <button type="button" class="btn btn-sm" data-theme-toggle title="切换明暗主题">◐</button>
+          {{if .Sidebar.AuthEnabled}}
+          <form method="post" action="/logout">
+            <button type="submit" class="btn btn-sm">退出</button>
+          </form>
+          {{end}}
+        </div>
       </div>
 
       <div class="nav-section">

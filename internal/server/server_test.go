@@ -397,11 +397,11 @@ func TestHomeSortingJobLinksAndDiscoveryGuidance(t *testing.T) {
 		t.Fatalf("expected direct capture redirect for normal post URL, got %q", postLoc)
 	}
 
-	// GET /?view=adhoc explains adhoc vs blogger groups.
+	// GET /?view=adhoc explains adhoc vs tracked bloggers.
 	adhocReq := httptest.NewRequest(http.MethodGet, "/?view=adhoc", nil)
 	adhocRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(adhocRec, adhocReq)
-	if adhocRec.Code != http.StatusOK || !strings.Contains(adhocRec.Body.String(), "博主分组") {
+	if adhocRec.Code != http.StatusOK || !strings.Contains(adhocRec.Body.String(), "追踪博主") {
 		t.Fatalf("expected adhoc explanatory note on /?view=adhoc")
 	}
 
@@ -577,7 +577,7 @@ func TestJobsPaginationAndStatusFilterHTTP(t *testing.T) {
 	siteRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(siteRec, siteReq)
 	siteBody := siteRec.Body.String()
-	if siteRec.Code != http.StatusOK || !strings.Contains(siteBody, "2024 (55)") || !strings.Contains(siteBody, "2025 (1)") || !strings.Contains(siteBody, "加载下一页") {
+	if siteRec.Code != http.StatusOK || !strings.Contains(siteBody, "2024 (55)") || !strings.Contains(siteBody, "2025 (1)") || !strings.Contains(siteBody, "下一页 →") {
 		t.Fatalf("GET /sites/{id} missing year tabs or pagination")
 	}
 }

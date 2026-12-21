@@ -135,6 +135,7 @@ type ArticleFilter struct {
 	QueryLike     string
 	CursorTime    string
 	CursorID      string
+	Page          int
 	Limit         int
 	SortBy        string
 	Year          string
@@ -146,11 +147,15 @@ type SiteYearCount struct {
 	Count int    `json:"count"`
 }
 
-// ArticleListPage is a cursor-paginated batch of articles.
+// ArticleListPage is a cursor- or page-number-paginated batch of articles.
 type ArticleListPage struct {
 	Items      []Article `json:"items"`
 	NextCursor string    `json:"next_cursor,omitempty"`
 	HasMore    bool      `json:"has_more"`
+	HasPrev    bool      `json:"has_prev"`
+	Total      int       `json:"total"`
+	Page       int       `json:"page,omitempty"`
+	TotalPages int       `json:"total_pages,omitempty"`
 }
 
 // Collection represents a cross-site topic collection.

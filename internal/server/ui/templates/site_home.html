@@ -27,10 +27,13 @@
     </div>
   </div>
 
-  <form method="get" action="/sites/{{.Site.ID}}" style="display:flex; gap:8px; flex-wrap:wrap; margin-top:10px;">
+  <form method="get" action="/sites/{{.Site.ID}}" style="display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; align-items:center;">
     <input type="text" name="q" value="{{.SearchQ}}" placeholder="在当前博主文章内搜索…" style="max-width:280px;">
     {{if .ActiveYear}}<input type="hidden" name="year" value="{{.ActiveYear}}">{{end}}
     <button type="submit" class="btn btn-sm">筛选</button>
+    {{if .SearchQ}}
+    <a class="btn btn-sm" href="{{.ClearSearchURL}}" title="清除搜索">×</a>
+    {{end}}
     <a class="btn btn-sm {{if eq .Filter ""}}active{{end}}" href="/sites/{{.Site.ID}}{{if .ActiveYear}}?year={{.ActiveYear}}{{end}}">全部</a>
     <a class="btn btn-sm {{if eq .Filter "starred"}}active{{end}}" href="/sites/{{.Site.ID}}?filter=starred{{if .ActiveYear}}&year={{.ActiveYear}}{{end}}">仅看星标</a>
     <a class="btn btn-sm {{if eq .Filter "unread"}}active{{end}}" href="/sites/{{.Site.ID}}?filter=unread{{if .ActiveYear}}&year={{.ActiveYear}}{{end}}">仅看未读</a>
@@ -49,33 +52,60 @@
 <div class="card" style="padding:0;">
   <div style="padding:10px 16px; border-bottom:1px solid var(--border); font-weight:700; font-size:14px;">{{.Year}}</div>
   {{range .Articles}}
-  <a class="article-card" href="/articles/{{.ID}}">
-    <div class="article-title">
-      {{if .IsStarred}}<span class="badge badge-star">★</span> {{end}}
-      {{.Title}}
+  <div class="article-row" data-article-row="{{.ID}}">
+    <a class="article-link" href="/articles/{{.ID}}?back={{$.BackQuery}}">
+      <div class="article-title">
+        <span class="badge badge-star js-star-badge" style="{{if not .IsStarred}}display:none;{{end}}">★</span>
+        {{.Title}}
+      </div>
+      <div class="meta-row">
+        {{if .PublishedAt}}<span>{{shortDate .PublishedAt}}</span>{{else}}<span>{{shortDate .CreatedAt}}</span>{{end}}
+        <span>{{.WordCount}} 字</span>
+        <span class="badge js-read-badge">{{readLabel .ReadStatus}}</span>
+        {{if or (eq .OriginStatus "dead_404") (eq .OriginStatus "dead_dns")}}
+        <span class="badge badge-danger">原站已失联</span>
+        {{end}}
+      </div>
+    </a>
+    <div class="quick-actions">
+      <button type="button" class="btn btn-sm {{if .IsStarred}}active{{end}}" data-ajax-star="{{.ID}}" data-starred="{{if .IsStarred}}1{{else}}0{{end}}" title="星标 / 取消星标">{{if .IsStarred}}★{{else}}☆{{end}}</button>
+      <button type="button" class="btn btn-sm {{if eq .ReadStatus "read"}}active{{end}}" data-ajax-read="{{.ID}}" data-read-status="{{if eq .ReadStatus "read"}}unread{{else}}read{{end}}" title="切换已读状态">{{if eq .ReadStatus "read"}}已读{{else}}标为已读{{end}}</button>
     </div>
-    <div class="meta-row">
-      {{if .PublishedAt}}<span>{{shortDate .PublishedAt}}</span>{{else}}<span>{{shortDate .CreatedAt}}</span>{{end}}
-      <span>{{.WordCount}} 字</span>
-      <span class="badge">{{readLabel .ReadStatus}}</span>
-      {{if or (eq .OriginStatus "dead_404") (eq .OriginStatus "dead_dns")}}
-      <span class="badge badge-danger">原站已失联</span>
-      {{end}}
-    </div>
-  </a>
+  </div>
   {{end}}
 </div>
 {{else}}
-<div class="card empty-state">该博主暂无归档文章，可点击上方「增量检查新文章」开始收割。</div>
+<div class="card empty-state">该博主暂无匹配文章，可点击上方「增量检查新文章」开始收割。</div>
 {{end}}
-{{if or .HasCursor .HasMore}}
-<div style="display:flex; justify-content:center; gap:8px; margin-top:16px;">
-  {{if .HasCursor}}
-  <a class="btn btn-sm" href="{{.FirstURL}}">返回第一页</a>
-  {{end}}
-  {{if .HasMore}}
-  <a class="btn btn-sm" href="{{.NextURL}}">加载下一页</a>
-  {{end}}
+{{if gt .TotalPages 1}}
+<div class="pager">
+  <span class="muted">共 {{.Total}} 篇 · 第 {{.Page}} / {{.TotalPages}} 页</span>
+  <div class="pager-links">
+    {{if .HasPrev}}
+    <a class="btn btn-sm" href="{{.FirstPageURL}}">首页</a>
+    <a class="btn btn-sm" href="{{.PrevPageURL}}">← 上一页</a>
+    {{end}}
+    {{range .PageItems}}
+      {{if .Ellipsis}}
+      <span class="muted" style="padding:0 4px;">…</span>
+      {{else}}
+      <a class="btn btn-sm {{if .Active}}btn-primary{{end}}" href="{{.URL}}">{{.Label}}</a>
+      {{end}}
+    {{end}}
+    {{if .HasMore}}
+    <a class="btn btn-sm" href="{{.NextURL}}">下一页 →</a>
+    <a class="btn btn-sm" href="{{.LastPageURL}}">末页</a>
+    {{end}}
+  </div>
+  <form method="get" action="/sites/{{.Site.ID}}" class="page-jump">
+    {{if .SearchQ}}<input type="hidden" name="q" value="{{.SearchQ}}">{{end}}
+    {{if .Filter}}<input type="hidden" name="filter" value="{{.Filter}}">{{end}}
+    {{if .ActiveYear}}<input type="hidden" name="year" value="{{.ActiveYear}}">{{end}}
+    <input type="hidden" name="limit" value="{{.Limit}}">
+    <span class="muted">跳到</span>
+    <input type="number" name="page" min="1" max="{{.TotalPages}}" value="{{.Page}}">
+    <button type="submit" class="btn btn-sm">跳转</button>
+  </form>
 </div>
 {{end}}
 {{end}}

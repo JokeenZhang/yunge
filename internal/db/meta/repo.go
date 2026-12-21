@@ -678,6 +678,93 @@ func (d *DB) ListArticles(ctx context.Context, f ArticleFilter) (ArticleListPage
 		where = append(where, `(a.title LIKE ? ESCAPE '\' OR EXISTS (SELECT 1 FROM article_tags atg JOIN tags t ON t.id = atg.tag_id WHERE atg.article_id = a.id AND t.name LIKE ? ESCAPE '\'))`)
 		args = append(args, pat, pat)
 	}
+	baseWhere := append([]string{}, where...)
+	baseArgs := append([]any{}, args...)
+	var total int
+	countSQL := "SELECT COUNT(*) FROM articles a JOIN sites s ON s.id = a.site_id"
+	if len(baseWhere) > 0 {
+		countSQL += " WHERE " + strings.Join(baseWhere, " AND ")
+	}
+	if err := d.read.QueryRowContext(ctx, countSQL, baseArgs...).Scan(&total); err != nil {
+		return ArticleListPage{}, fmt.Errorf("count articles: %w", err)
+	}
+
+	page := ArticleListPage{
+		Total: total,
+	}
+
+	if f.Page > 0 {
+		totalPages := 0
+		if total > 0 {
+			totalPages = (total + f.Limit - 1) / f.Limit
+		}
+		pageNum := f.Page
+		maxPage := totalPages
+		if maxPage < 1 {
+			maxPage = 1
+		}
+		if pageNum > maxPage {
+			pageNum = maxPage
+		}
+		offset := (pageNum - 1) * f.Limit
+
+		var sb strings.Builder
+		fmt.Fprintf(&sb, `
+SELECT
+	a.id, a.site_id, s.site_key, s.host, s.title,
+	a.original_url, a.canonical_url, a.url_hash, a.title, a.author, a.excerpt,
+	COALESCE(a.published_at, ''), a.word_count, a.is_starred, a.read_status, a.user_note,
+	a.archive_status, a.capture_engine, a.ingest_source, a.origin_status,
+	COALESCE(a.origin_last_checked_at, ''), a.storage_tier, a.vault_rel_path,
+	a.content_sha256, a.total_size_bytes, a.fts_indexed,
+	COALESCE(a.archived_at, ''), a.created_at, a.updated_at,
+	%s AS sort_time
+FROM articles a
+JOIN sites s ON s.id = a.site_id`, sortExpr)
+		if len(baseWhere) > 0 {
+			sb.WriteString(" WHERE ")
+			sb.WriteString(strings.Join(baseWhere, " AND "))
+		}
+		sb.WriteString(" ORDER BY sort_time DESC, a.id DESC LIMIT ? OFFSET ?")
+		pageArgs := append(append([]any{}, baseArgs...), f.Limit, offset)
+
+		rows, err := d.read.QueryContext(ctx, sb.String(), pageArgs...)
+		if err != nil {
+			return ArticleListPage{}, fmt.Errorf("list articles page: %w", err)
+		}
+		defer rows.Close()
+
+		var items []Article
+		for rows.Next() {
+			var a Article
+			var starredInt, ftsInt int
+			var sortTime string
+			if err := rows.Scan(
+				&a.ID, &a.SiteID, &a.SiteKey, &a.SiteHost, &a.SiteTitle,
+				&a.OriginalURL, &a.CanonicalURL, &a.URLHash, &a.Title, &a.Author, &a.Excerpt,
+				&a.PublishedAt, &a.WordCount, &starredInt, &a.ReadStatus, &a.UserNote,
+				&a.ArchiveStatus, &a.CaptureEngine, &a.IngestSource, &a.OriginStatus,
+				&a.OriginLastCheckedAt, &a.StorageTier, &a.VaultRelPath,
+				&a.ContentSHA256, &a.TotalSizeBytes, &ftsInt,
+				&a.ArchivedAt, &a.CreatedAt, &a.UpdatedAt, &sortTime,
+			); err != nil {
+				return ArticleListPage{}, fmt.Errorf("scan article: %w", err)
+			}
+			a.IsStarred = starredInt != 0
+			a.FTSIndexed = ftsInt != 0
+			items = append(items, a)
+		}
+		if err := rows.Err(); err != nil {
+			return ArticleListPage{}, err
+		}
+		page.Items = items
+		page.Page = pageNum
+		page.TotalPages = totalPages
+		page.HasPrev = pageNum > 1
+		page.HasMore = totalPages > 0 && pageNum < totalPages
+		return page, nil
+	}
+
 	if f.CursorTime != "" && f.CursorID != "" {
 		where = append(where, fmt.Sprintf("(%s < ? OR (%s = ? AND a.id < ?))", sortExpr, sortExpr))
 		args = append(args, f.CursorTime, f.CursorTime, f.CursorID)
@@ -736,7 +823,6 @@ JOIN sites s ON s.id = a.site_id`, sortExpr)
 		return ArticleListPage{}, err
 	}
 
-	page := ArticleListPage{}
 	if len(items) > f.Limit {
 		page.HasMore = true
 		items = items[:f.Limit]
@@ -755,6 +841,67 @@ JOIN sites s ON s.id = a.site_id`, sortExpr)
 	}
 	page.Items = items
 	return page, nil
+}
+
+// GetAdjacentArticles returns the newer (prev) and older (next) neighbor articles in DESC order.
+func (d *DB) GetAdjacentArticles(ctx context.Context, art Article, sameSite bool, sortBy string) (*Article, *Article, error) {
+	sortExpr := "COALESCE(a.published_at, a.created_at)"
+	artTime := art.PublishedAt
+	if sortBy == "archived" {
+		sortExpr = "COALESCE(a.archived_at, a.created_at)"
+		artTime = art.ArchivedAt
+	}
+	if artTime == "" {
+		artTime = art.CreatedAt
+	}
+	if artTime == "" {
+		return nil, nil, nil
+	}
+
+	queryOne := func(newer bool) (*Article, error) {
+		var where []string
+		var args []any
+		if sameSite && art.SiteID != "" {
+			where = append(where, "a.site_id = ?")
+			args = append(args, art.SiteID)
+		}
+		if newer {
+			where = append(where, fmt.Sprintf("(%s > ? OR (%s = ? AND a.id > ?))", sortExpr, sortExpr))
+			args = append(args, artTime, artTime, art.ID)
+		} else {
+			where = append(where, fmt.Sprintf("(%s < ? OR (%s = ? AND a.id < ?))", sortExpr, sortExpr))
+			args = append(args, artTime, artTime, art.ID)
+		}
+		order := "DESC"
+		if newer {
+			order = "ASC"
+		}
+		q := fmt.Sprintf(`
+SELECT a.id, a.title, a.site_id, COALESCE(a.published_at, '')
+FROM articles a
+WHERE %s
+ORDER BY %s %s, a.id %s
+LIMIT 1`, strings.Join(where, " AND "), sortExpr, order, order)
+		var out Article
+		err := d.read.QueryRowContext(ctx, q, args...).Scan(&out.ID, &out.Title, &out.SiteID, &out.PublishedAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		return &out, nil
+	}
+
+	prev, err := queryOne(true)
+	if err != nil {
+		return nil, nil, err
+	}
+	next, err := queryOne(false)
+	if err != nil {
+		return nil, nil, err
+	}
+	return prev, next, nil
 }
 
 // GetArticlesByIDs loads articles preserving caller order.

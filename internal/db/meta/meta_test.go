@@ -254,3 +254,65 @@ func TestListSiteYearsAndYearFilter(t *testing.T) {
 		t.Fatalf("unexpected 2025 articles: %+v", filtered.Items)
 	}
 }
+
+func TestArticleNumberedPaginationAndAdjacent(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+
+	site, err := db.UpsertSite(ctx, Site{
+		SiteKey: "adj.example.com",
+		Host:    "adj.example.com",
+		Title:   "Adjacent Blog",
+		BaseURL: "https://adj.example.com",
+		Mode:    "tracked",
+	})
+	if err != nil {
+		t.Fatalf("upsert site: %v", err)
+	}
+	dates := []string{
+		"2025-01-01T00:00:00Z",
+		"2025-02-01T00:00:00Z",
+		"2025-03-01T00:00:00Z",
+	}
+	var arts []Article
+	for i, d := range dates {
+		a, err := db.UpsertArticle(ctx, Article{
+			SiteID:        site.ID,
+			OriginalURL:   "https://adj.example.com/" + d[:10],
+			CanonicalURL:  "https://adj.example.com/" + d[:10],
+			URLHash:       "adj-h" + string(rune('1'+i)),
+			Title:         "Post " + d[:7],
+			PublishedAt:   d,
+			ArchivedAt:    d,
+			ArchiveStatus: "archived",
+		})
+		if err != nil {
+			t.Fatalf("upsert %d: %v", i, err)
+		}
+		arts = append(arts, a)
+	}
+
+	p1, err := db.ListArticles(ctx, ArticleFilter{SiteID: site.ID, Page: 1, Limit: 2})
+	if err != nil {
+		t.Fatalf("page 1: %v", err)
+	}
+	if p1.Total != 3 || p1.Page != 1 || p1.TotalPages != 2 || p1.HasPrev || !p1.HasMore || len(p1.Items) != 2 {
+		t.Fatalf("unexpected page 1: %+v", p1)
+	}
+	p2, err := db.ListArticles(ctx, ArticleFilter{SiteID: site.ID, Page: 2, Limit: 2})
+	if err != nil {
+		t.Fatalf("page 2: %v", err)
+	}
+	if p2.Total != 3 || p2.Page != 2 || !p2.HasPrev || p2.HasMore || len(p2.Items) != 1 || p2.Items[0].ID != arts[0].ID {
+		t.Fatalf("unexpected page 2: %+v", p2)
+	}
+
+	// Middle article (2025-02) has newer prev (2025-03) and older next (2025-01).
+	prev, next, err := db.GetAdjacentArticles(ctx, arts[1], true, "published")
+	if err != nil {
+		t.Fatalf("adjacent: %v", err)
+	}
+	if prev == nil || prev.ID != arts[2].ID || next == nil || next.ID != arts[0].ID {
+		t.Fatalf("unexpected neighbors: prev=%v next=%v", prev, next)
+	}
+}

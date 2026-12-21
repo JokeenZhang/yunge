@@ -133,7 +133,7 @@ func NewHandler(
 			case "partial":
 				return "部分缺图"
 			case "needs_manual":
-				return "待人工/L2"
+				return "抓取不完整"
 			case "failed":
 				return "失败"
 			default:
@@ -223,6 +223,14 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 	if sortParam == "published" || (siteID != "" && sortParam == "") {
 		sortBy = "published"
 	}
+	limit := 25
+	if lim, err := strconv.Atoi(q.Get("limit")); err == nil && (lim == 25 || lim == 50 || lim == 100) {
+		limit = lim
+	}
+	pageNum := 1
+	if pg, err := strconv.Atoi(q.Get("page")); err == nil && pg > 0 {
+		pageNum = pg
+	}
 
 	if view == "" && siteID == "" && colID == "" && tag == "" && searchQ == "" {
 		view = "all"
@@ -239,13 +247,15 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 	var items []SearchItem
 	nextCursor := ""
 	hasMore := false
+	hasPrev := false
+	total := 0
+	totalPages := 0
 	engine := ""
 
 	if searchQ != "" {
 		heading = fmt.Sprintf("检索：%s", searchQ)
 		if utf8.RuneCountInString(searchQ) < 3 {
-			engine = "短词标题/标签匹配"
-			page, err := h.metaDB.ListArticles(ctx, meta.ArticleFilter{QueryLike: searchQ, Limit: 30})
+			page, err := h.metaDB.ListArticles(ctx, meta.ArticleFilter{QueryLike: searchQ, Page: pageNum, Limit: limit})
 			if err != nil {
 				http.Error(w, "search error", http.StatusInternalServerError)
 				return
@@ -253,16 +263,36 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 			for _, a := range page.Items {
 				items = append(items, SearchItem{Article: a})
 			}
+			total = page.Total
+			pageNum = page.Page
+			totalPages = page.TotalPages
+			hasPrev = page.HasPrev
+			hasMore = page.HasMore
 		} else {
-			engine = "FTS5 全文检索"
-			hits, err := h.searchDB.Query(ctx, searchQ, 30)
+			hits, err := h.searchDB.Query(ctx, searchQ, 100)
 			if err != nil {
 				http.Error(w, "search error", http.StatusInternalServerError)
 				return
 			}
-			ids := make([]string, 0, len(hits))
-			snips := make(map[string]string, len(hits))
-			for _, hit := range hits {
+			total = len(hits)
+			if total > 0 {
+				totalPages = (total + limit - 1) / limit
+			}
+			if totalPages > 0 && pageNum > totalPages {
+				pageNum = totalPages
+			}
+			start := (pageNum - 1) * limit
+			end := start + limit
+			if start > total {
+				start = total
+			}
+			if end > total {
+				end = total
+			}
+			slice := hits[start:end]
+			ids := make([]string, 0, len(slice))
+			snips := make(map[string]string, len(slice))
+			for _, hit := range slice {
 				ids = append(ids, hit.ArticleID)
 				snips[hit.ArticleID] = hit.Snippet
 			}
@@ -277,14 +307,18 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 					Snippet: template.HTML(sanitizeSnippetHTML(snips[a.ID])),
 				})
 			}
+			hasPrev = pageNum > 1
+			hasMore = totalPages > 0 && pageNum < totalPages
 		}
 	} else {
-		f := meta.ArticleFilter{Limit: 25, SortBy: sortBy}
-		if cursor != "" {
+		f := meta.ArticleFilter{Limit: limit, SortBy: sortBy}
+		if cursor != "" && q.Get("page") == "" {
 			if ct, cid, decErr := meta.DecodeCursor(cursor); decErr == nil {
 				f.CursorTime = ct
 				f.CursorID = cid
 			}
+		} else {
+			f.Page = pageNum
 		}
 		switch {
 		case siteID != "":
@@ -328,19 +362,52 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 		}
 		nextCursor = page.NextCursor
 		hasMore = page.HasMore
+		hasPrev = page.HasPrev
+		total = page.Total
+		if page.Page > 0 {
+			pageNum = page.Page
+		}
+		totalPages = page.TotalPages
 	}
 
-	nextURL := ""
-	if hasMore && nextCursor != "" {
+	buildListURL := func(pg int) string {
+		np := r.URL.Query()
+		np.Del("cursor")
+		np.Del("msg")
+		np.Del("err")
+		if pg > 1 {
+			np.Set("page", strconv.Itoa(pg))
+		} else {
+			np.Del("page")
+		}
+		if enc := np.Encode(); enc != "" {
+			return "/?" + enc
+		}
+		return "/"
+	}
+	clearSearchParams := r.URL.Query()
+	clearSearchParams.Del("q")
+	clearSearchParams.Del("page")
+	clearSearchParams.Del("cursor")
+	clearSearchURL := "/"
+	if enc := clearSearchParams.Encode(); enc != "" {
+		clearSearchURL = "/?" + enc
+	}
+
+	nextURL := buildListURL(pageNum + 1)
+	if cursor != "" && q.Get("page") == "" && nextCursor != "" {
 		np := r.URL.Query()
 		np.Set("cursor", nextCursor)
 		nextURL = "/?" + np.Encode()
 	}
+	pageItems := buildPageNav(pageNum, totalPages, buildListURL)
+	currentURL := buildListURL(pageNum)
 
 	buildSortURL := func(target string) string {
 		sp := r.URL.Query()
 		sp.Set("sort", target)
 		sp.Del("cursor")
+		sp.Del("page")
 		sp.Del("msg")
 		sp.Del("err")
 		return "/?" + sp.Encode()
@@ -352,10 +419,21 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 		"Heading":          heading,
 		"ActiveView":       view,
 		"SearchQ":          searchQ,
+		"ClearSearchURL":   clearSearchURL,
 		"Engine":           engine,
 		"Items":            items,
+		"Total":            total,
+		"Page":             pageNum,
+		"TotalPages":       totalPages,
+		"Limit":            limit,
+		"HasPrev":          hasPrev,
 		"HasMore":          hasMore,
+		"PageItems":        pageItems,
+		"FirstPageURL":     buildListURL(1),
+		"PrevPageURL":      buildListURL(pageNum - 1),
 		"NextURL":          nextURL,
+		"LastPageURL":      buildListURL(totalPages),
+		"BackQuery":        urlQueryEscape(currentURL),
 		"SortBy":           sortBy,
 		"SortArchivedURL":  buildSortURL("archived"),
 		"SortPublishedURL": buildSortURL("published"),
@@ -380,20 +458,22 @@ func (h *Handler) SiteHomePage(w http.ResponseWriter, r *http.Request) {
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	filter := strings.TrimSpace(r.URL.Query().Get("filter"))
 	year := strings.TrimSpace(r.URL.Query().Get("year"))
-	cursor := strings.TrimSpace(r.URL.Query().Get("cursor"))
+	pageNum := 1
+	if pg, err := strconv.Atoi(r.URL.Query().Get("page")); err == nil && pg > 0 {
+		pageNum = pg
+	}
+	limit := 50
+	if lim, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && (lim == 25 || lim == 50 || lim == 100) {
+		limit = lim
+	}
 
 	f := meta.ArticleFilter{
 		SiteID:    site.ID,
 		QueryLike: q,
 		Year:      year,
-		Limit:     50,
+		Page:      pageNum,
+		Limit:     limit,
 		SortBy:    "published",
-	}
-	if cursor != "" {
-		if ct, cid, decErr := meta.DecodeCursor(cursor); decErr == nil {
-			f.CursorTime = ct
-			f.CursorID = cid
-		}
 	}
 	if filter == "starred" {
 		b := true
@@ -434,25 +514,28 @@ func (h *Handler) SiteHomePage(w http.ResponseWriter, r *http.Request) {
 		years = append(years, YearGroup{Year: yr, Articles: byYear[yr]})
 	}
 
-	nextURL := ""
-	if page.HasMore && page.NextCursor != "" {
-		np := r.URL.Query()
-		np.Set("cursor", page.NextCursor)
-		nextURL = "/sites/" + site.ID + "?" + np.Encode()
+	buildSiteURL := func(pg int) string {
+		params := r.URL.Query()
+		params.Del("cursor")
+		params.Del("msg")
+		if pg > 1 {
+			params.Set("page", strconv.Itoa(pg))
+		} else {
+			params.Del("page")
+		}
+		if enc := params.Encode(); enc != "" {
+			return "/sites/" + site.ID + "?" + enc
+		}
+		return "/sites/" + site.ID
 	}
-	firstParams := url.Values{}
-	if q != "" {
-		firstParams.Set("q", q)
-	}
-	if filter != "" {
-		firstParams.Set("filter", filter)
-	}
-	if year != "" {
-		firstParams.Set("year", year)
-	}
-	firstURL := "/sites/" + site.ID
-	if enc := firstParams.Encode(); enc != "" {
-		firstURL += "?" + enc
+	pageItems := buildPageNav(page.Page, page.TotalPages, buildSiteURL)
+	currentURL := buildSiteURL(page.Page)
+	clearParams := r.URL.Query()
+	clearParams.Del("q")
+	clearParams.Del("page")
+	clearSearchURL := "/sites/" + site.ID
+	if enc := clearParams.Encode(); enc != "" {
+		clearSearchURL += "?" + enc
 	}
 
 	sidebar, err := h.buildSidebar(ctx, "", site.ID, "", "")
@@ -463,20 +546,29 @@ func (h *Handler) SiteHomePage(w http.ResponseWriter, r *http.Request) {
 	groups, _ := h.metaDB.ListSiteGroups(ctx)
 
 	h.exec(w, "site_home.html", map[string]any{
-		"Title":      site.Title + " · 芸阁",
-		"Sidebar":    sidebar,
-		"Site":       site,
-		"Groups":     groups,
-		"Years":      years,
-		"YearCounts": yearCounts,
-		"ActiveYear": year,
-		"HasMore":    page.HasMore,
-		"NextURL":    nextURL,
-		"HasCursor":  cursor != "",
-		"FirstURL":   firstURL,
-		"SearchQ":    q,
-		"Filter":     filter,
-		"Flash":      strings.TrimSpace(r.URL.Query().Get("msg")),
+		"Title":          site.Title + " · 芸阁",
+		"Sidebar":        sidebar,
+		"Site":           site,
+		"Groups":         groups,
+		"Years":          years,
+		"YearCounts":     yearCounts,
+		"ActiveYear":     year,
+		"Total":          page.Total,
+		"Page":           page.Page,
+		"TotalPages":     page.TotalPages,
+		"Limit":          limit,
+		"HasPrev":        page.HasPrev,
+		"HasMore":        page.HasMore,
+		"PageItems":      pageItems,
+		"FirstPageURL":   buildSiteURL(1),
+		"PrevPageURL":    buildSiteURL(page.Page - 1),
+		"NextURL":        buildSiteURL(page.Page + 1),
+		"LastPageURL":    buildSiteURL(page.TotalPages),
+		"BackQuery":      urlQueryEscape(currentURL),
+		"SearchQ":        q,
+		"ClearSearchURL": clearSearchURL,
+		"Filter":         filter,
+		"Flash":          strings.TrimSpace(r.URL.Query().Get("msg")),
 	})
 }
 
@@ -798,6 +890,16 @@ func (h *Handler) ArticlePage(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		h.logger.Warn("list collections for article sidebar failed", "err", err)
 	}
+	backURL := safeBackURL(r.URL.Query().Get("back"), "/")
+	sameSite := strings.HasPrefix(backURL, "/sites/")
+	sortBy := "archived"
+	if sameSite || strings.Contains(backURL, "sort=published") {
+		sortBy = "published"
+	}
+	prevArt, nextArt, adjErr := h.metaDB.GetAdjacentArticles(ctx, art, sameSite, sortBy)
+	if adjErr != nil {
+		h.logger.Warn("load adjacent articles failed", "article_id", id, "err", adjErr)
+	}
 	h.exec(w, "article.html", map[string]any{
 		"Title":           art.Title + " · 芸阁",
 		"Sidebar":         sidebar,
@@ -807,8 +909,24 @@ func (h *Handler) ArticlePage(w http.ResponseWriter, r *http.Request) {
 		"CleanURL":        "/vault/clean/" + art.ID + "/a/b/clean.html",
 		"Collections":     allCols,
 		"RendererEnabled": h.pipeline != nil && h.pipeline.RendererEnabled(),
+		"BackURL":         backURL,
+		"BackQuery":       urlQueryEscape(backURL),
+		"PrevArticle":     prevArt,
+		"NextArticle":     nextArt,
 		"Flash":           strings.TrimSpace(r.URL.Query().Get("msg")),
 	})
+}
+
+func safeBackURL(raw, fallback string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || !strings.HasPrefix(s, "/") || strings.HasPrefix(s, "//") || strings.HasPrefix(s, "/\\") {
+		return fallback
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Scheme != "" || u.Host != "" {
+		return fallback
+	}
+	return u.RequestURI()
 }
 
 // RecaptureSubmit handles POST /articles/{id}/recapture from the reader page.
