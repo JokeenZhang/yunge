@@ -1,0 +1,685 @@
+package discovery
+
+import (
+	"bufio"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/xml"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/PuerkitoBio/goquery"
+
+	"github.com/yunge-org/yunge/internal/capture"
+	"github.com/yunge-org/yunge/internal/connectors"
+	"github.com/yunge-org/yunge/internal/db/meta"
+	"github.com/yunge-org/yunge/internal/logging"
+	"github.com/yunge-org/yunge/internal/media"
+	"github.com/yunge-org/yunge/internal/queue"
+	"github.com/yunge-org/yunge/internal/security"
+	"github.com/yunge-org/yunge/internal/vault"
+)
+
+const (
+	maxDiscoveryURLs    = 2000
+	maxSitemapDepth     = 3
+	maxSitemapFetches   = 25
+	maxFeedFetches      = 5
+	maxArchiveDepth     = 5
+	maxSitemapXMLBytes  = 15 << 20
+	maxPaginationVisits = 40
+)
+
+// Engine runs three-tier historical article discovery (Sitemap -> Archive crawl -> RSS)
+// plus a GitHub repository Markdown adapter and local Favicon caching.
+type Engine struct {
+	metaDB     *meta.DB
+	mediaStore *media.Store
+	scheduler  *queue.Scheduler
+	vaultDir   string
+	httpClient *http.Client
+	userAgent  string
+	logger     *slog.Logger
+}
+
+// NewEngine creates a discovery engine protected by the SSRF-safe HTTP client.
+func NewEngine(
+	metaDB *meta.DB,
+	mediaStore *media.Store,
+	scheduler *queue.Scheduler,
+	vaultDir string,
+	userAgent string,
+	logger *slog.Logger,
+) *Engine {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if userAgent == "" {
+		userAgent = "Yunge/1.0 (+https://github.com/yunge-org/yunge)"
+	}
+	return &Engine{
+		metaDB:     metaDB,
+		mediaStore: mediaStore,
+		scheduler:  scheduler,
+		vaultDir:   vaultDir,
+		httpClient: security.NewSafeHTTPClient(25 * time.Second),
+		userAgent:  userAgent,
+		logger:     logger,
+	}
+}
+
+// SetHTTPClient overrides the HTTP client (intended for httptest-based unit tests).
+func (e *Engine) SetHTTPClient(c *http.Client) {
+	if c != nil {
+		e.httpClient = c
+	}
+}
+
+// CommitRequest configures Dry-Run filtering and site assignment before batch enqueueing.
+type CommitRequest struct {
+	SelectedPrefixes []string `json:"selected_prefixes"`
+	SelectedURLs     []string `json:"selected_urls"`
+	IncludeRegex     string   `json:"include_regex"`
+	ExcludeRegex     string   `json:"exclude_regex"`
+	GroupID          string   `json:"group_id"`
+	Title            string   `json:"title"`
+	ContentSelector  string   `json:"content_selector"`
+	RemoveSelectors  []string `json:"remove_selectors"`
+	SyncEnabled      bool     `json:"sync_enabled"`
+}
+
+// CommitResult summarizes a committed discovery harvest batch.
+type CommitResult struct {
+	SiteID        string `json:"site_id"`
+	EnqueuedCount int    `json:"enqueued_count"`
+	SkippedCount  int    `json:"skipped_count"`
+}
+
+// Discover probes entryURL, persists deduplicated candidates in discovery_candidates,
+// caches site favicon into CAS, and returns the Dry-Run batch view.
+func (e *Engine) Discover(ctx context.Context, entryURL string) (meta.DiscoveryBatchView, error) {
+	canonEntry, host, err := capture.CanonicalizeURL(entryURL)
+	if err != nil {
+		return meta.DiscoveryBatchView{}, fmt.Errorf("invalid entry url %q: %w", entryURL, err)
+	}
+	parsedEntry, _ := url.Parse(canonEntry)
+	baseOrigin := parsedEntry.Scheme + "://" + parsedEntry.Host
+
+	siteKey := capture.SiteKeyForURL(canonEntry)
+	title := host
+	baseURL := baseOrigin
+	if owner, repo, ok := capture.ParseGitHubRepo(canonEntry); ok {
+		title = owner + "/" + repo
+		baseURL = "https://github.com/" + owner + "/" + repo
+	}
+
+	site, err := e.metaDB.UpsertSite(ctx, meta.Site{
+		SiteKey: siteKey,
+		Host:    host,
+		Title:   title,
+		BaseURL: baseURL,
+		Mode:    "adhoc",
+	})
+	if err != nil {
+		return meta.DiscoveryBatchView{}, fmt.Errorf("upsert site: %w", err)
+	}
+
+	e.logger.Info("discovery started",
+		"site_id", site.ID,
+		"site_key", site.SiteKey,
+		"entry_url", logging.RedactURL(canonEntry),
+	)
+
+	batchID := meta.NewID()
+	seen := make(map[string]meta.DiscoveryCandidate)
+	addCandidate := func(rawURL, via, lastMod string) {
+		if len(seen) >= maxDiscoveryURLs {
+			return
+		}
+		canon, cHost, cErr := capture.CanonicalizeURL(rawURL)
+		if cErr != nil || cHost != host {
+			return
+		}
+		hash := capture.URLHash(canon)
+		if _, dup := seen[hash]; dup {
+			return
+		}
+		prefix := ExtractPathPrefix(canon)
+		decision := "pending"
+		if IsDefaultExcludedPrefix(prefix) {
+			decision = "excluded"
+		}
+		seen[hash] = meta.DiscoveryCandidate{
+			SiteID:        site.ID,
+			BatchID:       batchID,
+			URL:           canon,
+			CanonicalURL:  canon,
+			URLHash:       hash,
+			PathPrefix:    prefix,
+			DiscoveredVia: via,
+			LastMod:       strings.TrimSpace(lastMod),
+			Decision:      decision,
+		}
+	}
+
+	// Special adapter: GitHub repository README / directory tree discovery of in-repo Markdown articles.
+	if owner, repo, isGH := capture.ParseGitHubRepo(canonEntry); isGH {
+		if pageHTML, _, err := e.fetchHTML(ctx, canonEntry); err == nil {
+			if pageTitle := extractPageTitle(pageHTML); pageTitle != "" && site.Title == owner+"/"+repo {
+				_, _ = e.metaDB.UpdateSite(ctx, site.ID, meta.SitePatch{Title: &pageTitle})
+			}
+			e.discoverGitHubRepoMarkdown(pageHTML, canonEntry, owner, repo, addCandidate)
+			e.tryCacheFavicon(ctx, site.ID, pageHTML, canonEntry, baseOrigin)
+		} else {
+			e.logger.Warn("github discovery fetch failed", "url", logging.RedactURL(canonEntry), "err", err)
+		}
+	} else {
+		// Tier 1: robots.txt & sitemap.xml recursion.
+		sitemaps := e.findSitemapURLs(ctx, baseOrigin, site.Config.SitemapURL)
+		smVisited := make(map[string]bool)
+		for _, sm := range sitemaps {
+			if len(seen) >= maxDiscoveryURLs || len(smVisited) >= maxSitemapFetches {
+				break
+			}
+			e.walkSitemap(ctx, sm, host, 0, smVisited, addCandidate)
+		}
+
+		// Fetch entry HTML once to discover RSS/Atom feeds, favicon, and fallback archive links.
+		entryHTML, _, entryErr := e.fetchHTML(ctx, canonEntry)
+		if entryErr == nil {
+			if pt := extractPageTitle(entryHTML); pt != "" && site.Title == host {
+				_, _ = e.metaDB.UpdateSite(ctx, site.ID, meta.SitePatch{Title: &pt})
+			}
+			e.tryCacheFavicon(ctx, site.ID, entryHTML, canonEntry, baseOrigin)
+
+			// Tier 3: RSS / Atom feed links supplement recent posts.
+			feedURLs := findFeedURLs(entryHTML, canonEntry, host)
+			if site.Config.RSSURL != "" {
+				feedURLs = append([]string{site.Config.RSSURL}, feedURLs...)
+			}
+			for i, fURL := range feedURLs {
+				if i >= maxFeedFetches || len(seen) >= maxDiscoveryURLs {
+					break
+				}
+				e.discoverFeed(ctx, fURL, addCandidate)
+			}
+		} else {
+			e.logger.Warn("discovery entry fetch failed", "url", logging.RedactURL(canonEntry), "err", entryErr)
+		}
+
+		// Tier 2: same-host archive pagination crawl when sitemap yielded few articles.
+		if len(seen) < 5 {
+			seeds := []string{canonEntry, baseOrigin + "/archives", baseOrigin + "/posts", baseOrigin + "/blog"}
+			e.crawlArchives(ctx, seeds, host, addCandidate)
+		}
+	}
+
+	items := make([]meta.DiscoveryCandidate, 0, len(seen))
+	for _, c := range seen {
+		items = append(items, c)
+	}
+	if len(items) == 0 {
+		return meta.DiscoveryBatchView{}, fmt.Errorf("no candidate articles discovered from %s", logging.RedactURL(canonEntry))
+	}
+
+	if err := e.metaDB.InsertDiscoveryCandidates(ctx, batchID, site.ID, items); err != nil {
+		return meta.DiscoveryBatchView{}, fmt.Errorf("save discovery candidates: %w", err)
+	}
+	_ = e.metaDB.UpdateSiteDiscoveryMeta(ctx, site.ID, meta.NowRFC3339(), "", "")
+
+	e.logger.Info("discovery finished",
+		"batch_id", batchID,
+		"site_id", site.ID,
+		"candidates", len(items),
+	)
+	return e.metaDB.GetDiscoveryBatch(ctx, batchID, true)
+}
+
+// Commit marks selected candidates from a Dry-Run batch, updates site config/group as tracked,
+// syncs site.json, and enqueues capture_static jobs at PrioritySiteHarvest (80).
+func (e *Engine) Commit(ctx context.Context, batchID string, req CommitRequest) (CommitResult, error) {
+	view, err := e.metaDB.GetDiscoveryBatch(ctx, batchID, true)
+	if err != nil {
+		return CommitResult{}, err
+	}
+
+	var incRE, excRE *regexp.Regexp
+	incPattern := strings.TrimSpace(req.IncludeRegex)
+	if incPattern == "" && len(view.Site.Config.IncludePatterns) > 0 {
+		incPattern = strings.TrimSpace(view.Site.Config.IncludePatterns[0])
+	}
+	if incPattern != "" {
+		incRE, err = regexp.Compile(incPattern)
+		if err != nil {
+			return CommitResult{}, fmt.Errorf("invalid include_regex: %w", err)
+		}
+	}
+	excPattern := strings.TrimSpace(req.ExcludeRegex)
+	if excPattern == "" && len(view.Site.Config.ExcludePatterns) > 0 {
+		excPattern = strings.TrimSpace(view.Site.Config.ExcludePatterns[0])
+	}
+	if excPattern != "" {
+		excRE, err = regexp.Compile(excPattern)
+		if err != nil {
+			return CommitResult{}, fmt.Errorf("invalid exclude_regex: %w", err)
+		}
+	}
+
+	// Promote site to tracked with updated blogger metadata & extraction rules.
+	mode := "tracked"
+	cfg := view.Site.Config
+	if strings.TrimSpace(req.ContentSelector) != "" {
+		cfg.ContentSelector = strings.TrimSpace(req.ContentSelector)
+	} else if def := capture.DefaultContentSelector(view.Site.Host); def != "" && cfg.ContentSelector == "" {
+		cfg.ContentSelector = def
+	}
+	if req.RemoveSelectors != nil {
+		cfg.RemoveSelectors = req.RemoveSelectors
+	}
+	if strings.TrimSpace(req.IncludeRegex) != "" {
+		cfg.IncludePatterns = []string{strings.TrimSpace(req.IncludeRegex)}
+	}
+	if strings.TrimSpace(req.ExcludeRegex) != "" {
+		cfg.ExcludePatterns = []string{strings.TrimSpace(req.ExcludeRegex)}
+	}
+	patch := meta.SitePatch{
+		Mode:        &mode,
+		Config:      &cfg,
+		SyncEnabled: &req.SyncEnabled,
+	}
+	if strings.TrimSpace(req.GroupID) != "" {
+		gid := strings.TrimSpace(req.GroupID)
+		patch.GroupID = &gid
+	}
+	if strings.TrimSpace(req.Title) != "" {
+		t := strings.TrimSpace(req.Title)
+		patch.Title = &t
+	}
+	updatedSite, err := e.metaDB.UpdateSite(ctx, view.Site.ID, patch)
+	if err != nil {
+		return CommitResult{}, fmt.Errorf("update site for harvest: %w", err)
+	}
+	gName, gIcon := "", ""
+	if updatedSite.GroupID != "" {
+		if g, gErr := e.metaDB.GetSiteGroup(ctx, updatedSite.GroupID); gErr == nil {
+			gName, gIcon = g.Name, g.Icon
+		}
+	}
+	if err := vault.SyncSiteMeta(e.vaultDir, updatedSite, gName, gIcon); err != nil {
+		e.logger.Warn("sync site.json during discovery commit failed", "site_id", updatedSite.ID, "err", err)
+	}
+
+	prefixSet := make(map[string]bool, len(req.SelectedPrefixes))
+	for _, p := range req.SelectedPrefixes {
+		prefixSet[p] = true
+	}
+	urlSet := make(map[string]bool, len(req.SelectedURLs))
+	for _, u := range req.SelectedURLs {
+		urlSet[strings.TrimSpace(u)] = true
+	}
+
+	var res CommitResult
+	res.SiteID = updatedSite.ID
+	for _, c := range view.Candidates {
+		if c.Decision == "already_archived" || c.Decision == "enqueued" {
+			res.SkippedCount++
+			continue
+		}
+		matched := false
+		if len(urlSet) > 0 {
+			matched = urlSet[c.URL] || urlSet[c.CanonicalURL]
+		} else if len(prefixSet) > 0 {
+			matched = prefixSet[c.PathPrefix]
+		} else {
+			matched = c.Decision == "pending"
+		}
+		if matched && incRE != nil && !incRE.MatchString(c.CanonicalURL) {
+			matched = false
+		}
+		if matched && excRE != nil && excRE.MatchString(c.CanonicalURL) {
+			matched = false
+		}
+		if !matched {
+			_ = e.metaDB.UpdateDiscoveryCandidateDecision(ctx, c.ID, "excluded")
+			res.SkippedCount++
+			continue
+		}
+		if _, err := e.scheduler.Enqueue(ctx, "capture_static", c.CanonicalURL, updatedSite.ID, "", queue.PrioritySiteHarvest); err != nil {
+			e.logger.Warn("enqueue discovered article failed", "url", logging.RedactURL(c.CanonicalURL), "err", err)
+			res.SkippedCount++
+			continue
+		}
+		_ = e.metaDB.UpdateDiscoveryCandidateDecision(ctx, c.ID, "enqueued")
+		res.EnqueuedCount++
+	}
+	return res, nil
+}
+
+func (e *Engine) discoverGitHubRepoMarkdown(pageHTML, baseURL, owner, repo string, add func(string, string, string)) {
+	doc, err := goquery.NewDocumentFromReader(strings.NewReader(pageHTML))
+	if err != nil {
+		return
+	}
+	base, _ := url.Parse(baseURL)
+	wantPrefix := strings.ToLower("/" + owner + "/" + repo + "/blob/")
+
+	// Scan article.markdown-body first (README table of contents), then any remaining repo .md links.
+	scan := func(sel *goquery.Selection) {
+		sel.Find("a[href]").Each(func(_ int, a *goquery.Selection) {
+			href := strings.TrimSpace(a.AttrOr("href", ""))
+			if href == "" || strings.HasPrefix(href, "#") {
+				return
+			}
+			ref, err := url.Parse(href)
+			if err != nil {
+				return
+			}
+			abs := base.ResolveReference(ref)
+			if !strings.EqualFold(abs.Hostname(), "github.com") {
+				return
+			}
+			lowerPath := strings.ToLower(abs.Path)
+			if !strings.HasPrefix(lowerPath, wantPrefix) {
+				return
+			}
+			if strings.HasSuffix(lowerPath, ".md") || strings.HasSuffix(lowerPath, ".markdown") {
+				abs.Fragment = ""
+				abs.RawQuery = ""
+				add(abs.String(), "archive_crawl", "")
+			}
+		})
+	}
+	if mdBody := doc.Find("article.markdown-body"); mdBody.Length() > 0 {
+		scan(mdBody)
+	}
+	scan(doc.Selection)
+}
+
+func (e *Engine) findSitemapURLs(ctx context.Context, baseOrigin, configured string) []string {
+	var list []string
+	seen := make(map[string]bool)
+	push := func(u string) {
+		u = strings.TrimSpace(u)
+		if u != "" && !seen[u] {
+			seen[u] = true
+			list = append(list, u)
+		}
+	}
+	if configured != "" {
+		push(configured)
+	}
+	if robotsBytes, _, err := e.fetchRaw(ctx, baseOrigin+"/robots.txt", 1<<20); err == nil {
+		scanner := bufio.NewScanner(bytes.NewReader(robotsBytes))
+		for scanner.Scan() {
+			line := strings.TrimSpace(scanner.Text())
+			if strings.HasPrefix(strings.ToLower(line), "sitemap:") {
+				smURL := strings.TrimSpace(line[len("sitemap:"):])
+				push(smURL)
+			}
+		}
+	}
+	push(baseOrigin + "/sitemap.xml")
+	push(baseOrigin + "/sitemap_index.xml")
+	return list
+}
+
+type sitemapIndexXML struct {
+	Sitemaps []struct {
+		Loc     string `xml:"loc"`
+		LastMod string `xml:"lastmod"`
+	} `xml:"sitemap"`
+}
+
+type urlSetXML struct {
+	URLs []struct {
+		Loc     string `xml:"loc"`
+		LastMod string `xml:"lastmod"`
+	} `xml:"url"`
+}
+
+func (e *Engine) walkSitemap(ctx context.Context, smURL, targetHost string, depth int, visited map[string]bool, add func(string, string, string)) {
+	if depth > maxSitemapDepth || len(visited) >= maxSitemapFetches {
+		return
+	}
+	canonSM, smHost, err := capture.CanonicalizeURL(smURL)
+	if err != nil || smHost != targetHost || visited[canonSM] {
+		return
+	}
+	visited[canonSM] = true
+	raw, ct, err := e.fetchRaw(ctx, canonSM, maxSitemapXMLBytes)
+	if err != nil {
+		return
+	}
+	data := raw
+	if strings.HasSuffix(strings.ToLower(canonSM), ".gz") || strings.Contains(strings.ToLower(ct), "gzip") {
+		gr, gErr := gzip.NewReader(bytes.NewReader(raw))
+		if gErr != nil {
+			return
+		}
+		decompressed, dErr := io.ReadAll(io.LimitReader(gr, maxSitemapXMLBytes+1))
+		_ = gr.Close()
+		if dErr != nil || int64(len(decompressed)) > maxSitemapXMLBytes {
+			return
+		}
+		data = decompressed
+	}
+
+	var idx sitemapIndexXML
+	if err := xml.Unmarshal(data, &idx); err == nil && len(idx.Sitemaps) > 0 {
+		for _, sm := range idx.Sitemaps {
+			e.walkSitemap(ctx, sm.Loc, targetHost, depth+1, visited, add)
+		}
+		return
+	}
+	var set urlSetXML
+	if err := xml.Unmarshal(data, &set); err == nil && len(set.URLs) > 0 {
+		for _, u := range set.URLs {
+			add(u.Loc, "sitemap", u.LastMod)
+		}
+	}
+}
+
+func (e *Engine) discoverFeed(ctx context.Context, feedURL string, add func(string, string, string)) {
+	raw, _, err := e.fetchRaw(ctx, feedURL, 5<<20)
+	if err != nil {
+		return
+	}
+	_, items, err := connectors.ParseFeed(raw)
+	if err != nil {
+		return
+	}
+	for _, it := range items {
+		add(it.URL, "rss", it.Published)
+	}
+}
+
+func (e *Engine) crawlArchives(ctx context.Context, seeds []string, targetHost string, add func(string, string, string)) {
+	type queueItem struct {
+		url   string
+		depth int
+	}
+	visited := make(map[string]bool)
+	q := make([]queueItem, 0, len(seeds))
+	for _, s := range seeds {
+		q = append(q, queueItem{url: s, depth: 0})
+	}
+	visits := 0
+	for len(q) > 0 && visits < maxPaginationVisits {
+		cur := q[0]
+		q = q[1:]
+		if cur.depth > maxArchiveDepth {
+			continue
+		}
+		canon, h, err := capture.CanonicalizeURL(cur.url)
+		if err != nil || h != targetHost || visited[canon] {
+			continue
+		}
+		visited[canon] = true
+		visits++
+
+		htmlStr, _, err := e.fetchHTML(ctx, canon)
+		if err != nil {
+			continue
+		}
+		doc, err := goquery.NewDocumentFromReader(strings.NewReader(htmlStr))
+		if err != nil {
+			continue
+		}
+		base, _ := url.Parse(canon)
+		doc.Find("a[href]").Each(func(_ int, a *goquery.Selection) {
+			href := strings.TrimSpace(a.AttrOr("href", ""))
+			if href == "" || strings.HasPrefix(href, "#") {
+				return
+			}
+			ref, err := url.Parse(href)
+			if err != nil {
+				return
+			}
+			abs := base.ResolveReference(ref)
+			if abs.Scheme != "http" && abs.Scheme != "https" {
+				return
+			}
+			if !strings.EqualFold(abs.Hostname(), targetHost) {
+				return
+			}
+			abs.Fragment = ""
+			rel := strings.ToLower(a.AttrOr("rel", ""))
+			if strings.Contains(rel, "next") || isPaginationLink(abs.Path) {
+				if cur.depth+1 <= maxArchiveDepth && !visited[abs.String()] {
+					q = append(q, queueItem{url: abs.String(), depth: cur.depth + 1})
+				}
+				return
+			}
+			add(abs.String(), "archive_crawl", "")
+		})
+	}
+}
+
+func (e *Engine) tryCacheFavicon(ctx context.Context, siteID, pageHTML, pageURL, baseOrigin string) {
+	if e.mediaStore == nil {
+		return
+	}
+	favURL := findFaviconURL(pageHTML, pageURL)
+	if favURL == "" {
+		favURL = baseOrigin + "/favicon.ico"
+	}
+	canon, _, err := capture.CanonicalizeURL(favURL)
+	if err != nil {
+		return
+	}
+	raw, ct, err := e.fetchRaw(ctx, canon, 1<<20)
+	if err != nil || len(raw) == 0 {
+		return
+	}
+	blob, _, err := e.mediaStore.Ingest(ctx, raw, ct, canon)
+	if err != nil {
+		return
+	}
+	if err := e.metaDB.UpdateSiteFavicon(ctx, siteID, blob.SHA256); err != nil {
+		e.logger.Warn("save favicon sha failed", "site_id", siteID, "err", err)
+	}
+}
+
+func (e *Engine) fetchHTML(ctx context.Context, targetURL string) (string, string, error) {
+	raw, ct, err := e.fetchRaw(ctx, targetURL, security.MaxHTMLBytes)
+	if err != nil {
+		return "", ct, err
+	}
+	return string(raw), ct, nil
+}
+
+func (e *Engine) fetchRaw(ctx context.Context, targetURL string, maxBytes int64) ([]byte, string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	req.Header.Set("User-Agent", e.userAgent)
+	req.Header.Set("Accept-Encoding", "gzip, deflate, br")
+	resp, err := e.httpClient.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, "", fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	data, err := security.ReadLimitedBody(resp, maxBytes)
+	if err != nil {
+		return nil, "", err
+	}
+	return data, resp.Header.Get("Content-Type"), nil
+}
+
+func findFeedURLs(pageHTML, pageURL, targetHost string) []string {
+	doc, err := goquery.NewDocumentFromReader(strings.NewReader(pageHTML))
+	if err != nil {
+		return nil
+	}
+	base, _ := url.Parse(pageURL)
+	seen := make(map[string]bool)
+	var out []string
+	doc.Find(`link[rel="alternate"]`).Each(func(_ int, s *goquery.Selection) {
+		if len(out) >= maxFeedFetches {
+			return
+		}
+		typ := strings.ToLower(s.AttrOr("type", ""))
+		if !strings.Contains(typ, "rss") && !strings.Contains(typ, "atom") {
+			return
+		}
+		href := strings.TrimSpace(s.AttrOr("href", ""))
+		if href == "" {
+			return
+		}
+		ref, err := url.Parse(href)
+		if err != nil {
+			return
+		}
+		abs := base.ResolveReference(ref)
+		if !strings.EqualFold(abs.Hostname(), targetHost) {
+			return
+		}
+		norm := abs.String()
+		if seen[norm] {
+			return
+		}
+		seen[norm] = true
+		out = append(out, norm)
+	})
+	return out
+}
+
+func findFaviconURL(pageHTML, pageURL string) string {
+	doc, err := goquery.NewDocumentFromReader(strings.NewReader(pageHTML))
+	if err != nil {
+		return ""
+	}
+	base, _ := url.Parse(pageURL)
+	for _, sel := range []string{`link[rel="icon"]`, `link[rel="shortcut icon"]`, `link[rel="apple-touch-icon"]`} {
+		if href := strings.TrimSpace(doc.Find(sel).First().AttrOr("href", "")); href != "" {
+			if ref, err := url.Parse(href); err == nil {
+				return base.ResolveReference(ref).String()
+			}
+		}
+	}
+	return ""
+}
+
+func extractPageTitle(pageHTML string) string {
+	doc, err := goquery.NewDocumentFromReader(strings.NewReader(pageHTML))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(doc.Find("title").First().Text())
+}
+
+func isPaginationLink(p string) bool {
+	lp := strings.ToLower(p)
+	return strings.Contains(lp, "/page/") || strings.Contains(lp, "/archives/page/")
+}

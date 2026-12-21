@@ -15,19 +15,28 @@ import (
 	"github.com/yunge-org/yunge/internal/vault"
 )
 
-// Runner coordinates background capture workers, lease recovery, pruning, and async FTS5 indexing.
+// DiscoverFunc executes a discover_site job (injected from cmd/yunge to avoid import cycles).
+type DiscoverFunc func(ctx context.Context, targetURL, siteID string) (int, error)
+
+// Runner coordinates background capture workers, lease recovery, pruning, origin checks, and async FTS5 indexing.
 type Runner struct {
-	scheduler *Scheduler
-	pipeline  *capture.Pipeline
-	metaDB    *meta.DB
-	searchDB  *search.DB
-	vaultDir  string
-	workers   int
-	logger    *slog.Logger
+	scheduler  *Scheduler
+	pipeline   *capture.Pipeline
+	metaDB     *meta.DB
+	searchDB   *search.DB
+	vaultDir   string
+	workers    int
+	logger     *slog.Logger
+	discoverFn DiscoverFunc
 
 	jobWake chan struct{}
 	ftsWake chan struct{}
 	wg      sync.WaitGroup
+}
+
+// SetDiscoverFunc registers the callback that executes discover_site jobs.
+func (r *Runner) SetDiscoverFunc(fn DiscoverFunc) {
+	r.discoverFn = fn
 }
 
 // NewRunner creates a Runner with bounded worker concurrency.
@@ -188,10 +197,79 @@ func (r *Runner) executeJob(ctx context.Context, workerID string, job meta.Crawl
 			}
 			return
 		}
+		if res.NeedsBrowserFallback {
+			if _, enqErr := r.scheduler.Enqueue(ctx, "capture_browser", job.TargetURL, job.SiteID, res.Article.ID, PriorityManual); enqErr != nil {
+				r.logger.Warn("failed enqueueing L2 browser fallback", "job_id", job.ID, "err", enqErr)
+			} else {
+				r.logger.Info("enqueued L2 browser fallback", "job_id", job.ID, "url", logging.RedactURL(job.TargetURL))
+				r.NotifyJob()
+			}
+		}
 		if err := r.scheduler.Complete(ctx, job, res.HTTPStatus); err != nil {
 			r.logger.Error("failed completing job", "job_id", job.ID, "err", err)
 		}
 		r.NotifyFTS()
+
+	case "capture_browser":
+		res, err := r.pipeline.CaptureURLBrowser(ctx, job.TargetURL, "manual", fmt.Sprintf("%d", job.ID))
+		stopHB()
+		if err != nil {
+			r.logger.Warn("browser capture job failed",
+				"job_id", job.ID,
+				"host", job.TargetHost,
+				"http_status", res.HTTPStatus,
+				"err", err,
+			)
+			if failErr := r.scheduler.Fail(ctx, job, res.HTTPStatus, err); failErr != nil {
+				r.logger.Error("failed recording browser job failure", "job_id", job.ID, "err", failErr)
+			}
+			return
+		}
+		if err := r.scheduler.Complete(ctx, job, res.HTTPStatus); err != nil {
+			r.logger.Error("failed completing browser job", "job_id", job.ID, "err", err)
+		}
+		r.NotifyFTS()
+
+	case "discover_site":
+		if r.discoverFn == nil {
+			stopHB()
+			_ = r.scheduler.Fail(ctx, job, 0, fmt.Errorf("discovery engine not configured"))
+			return
+		}
+		enqueued, err := r.discoverFn(ctx, job.TargetURL, job.SiteID)
+		stopHB()
+		if err != nil {
+			r.logger.Warn("discover_site job failed", "job_id", job.ID, "err", err)
+			_ = r.scheduler.Fail(ctx, job, 0, err)
+			return
+		}
+		r.logger.Info("discover_site completed", "job_id", job.ID, "enqueued", enqueued)
+		if err := r.scheduler.Complete(ctx, job, 200); err != nil {
+			r.logger.Error("failed completing discover job", "job_id", job.ID, "err", err)
+		}
+		if enqueued > 0 {
+			r.NotifyJob()
+		}
+
+	case "check_origin":
+		status, httpCode, err := r.pipeline.CheckOrigin(ctx, job.TargetURL)
+		stopHB()
+		nowStr := meta.NowRFC3339()
+		if job.ArticleID != "" {
+			if updErr := r.metaDB.UpdateArticleOriginStatus(ctx, job.ArticleID, status, nowStr); updErr != nil {
+				r.logger.Warn("update origin status failed", "article_id", job.ArticleID, "err", updErr)
+			} else if art, gErr := r.metaDB.GetArticle(ctx, job.ArticleID); gErr == nil {
+				_ = vault.SyncArticleMeta(r.vaultDir, art)
+			}
+		}
+		if err != nil && status == "unknown" {
+			_ = r.scheduler.Fail(ctx, job, httpCode, err)
+			return
+		}
+		if err := r.scheduler.Complete(ctx, job, httpCode); err != nil {
+			r.logger.Error("failed completing origin check", "job_id", job.ID, "err", err)
+		}
+
 	default:
 		stopHB()
 		err := fmt.Errorf("unsupported job_type %q", job.JobType)
@@ -265,8 +343,10 @@ func (r *Runner) IndexPendingFTS(ctx context.Context, limit int) (int, error) {
 func (r *Runner) maintenanceLoop(ctx context.Context) {
 	leaseTicker := time.NewTicker(30 * time.Second)
 	pruneTicker := time.NewTicker(6 * time.Hour)
+	originTicker := time.NewTicker(12 * time.Hour)
 	defer leaseTicker.Stop()
 	defer pruneTicker.Stop()
+	defer originTicker.Stop()
 
 	for {
 		select {
@@ -284,6 +364,22 @@ func (r *Runner) maintenanceLoop(ctx context.Context) {
 				r.logger.Warn("done job pruning failed", "err", err)
 			} else if n > 0 {
 				r.logger.Info("pruned old completed crawl jobs", "count", n)
+			}
+		case <-originTicker.C:
+			// Schedule low-priority liveness checks for articles not checked in 30 days.
+			cutoff := time.Now().UTC().AddDate(0, 0, -30).Format(time.RFC3339Nano)
+			stale, err := r.metaDB.ListStaleOriginArticles(ctx, cutoff, 20)
+			if err != nil {
+				r.logger.Warn("list stale origin articles failed", "err", err)
+				continue
+			}
+			for _, a := range stale {
+				if _, enqErr := r.scheduler.Enqueue(ctx, "check_origin", a.OriginalURL, a.SiteID, a.ID, PriorityOriginCheck); enqErr != nil {
+					r.logger.Warn("enqueue origin check failed", "article_id", a.ID, "err", enqErr)
+				}
+			}
+			if len(stale) > 0 {
+				r.NotifyJob()
 			}
 		}
 	}

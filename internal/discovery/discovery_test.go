@@ -1,0 +1,106 @@
+package discovery
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"testing"
+
+	"github.com/yunge-org/yunge/internal/db/meta"
+	"github.com/yunge-org/yunge/internal/queue"
+)
+
+func TestDiscoverSitemapGzipAndCommit(t *testing.T) {
+	var gzBuf bytes.Buffer
+	gw := gzip.NewWriter(&gzBuf)
+	_, _ = gw.Write([]byte(`<?xml version="1.0"?><urlset><url><loc>URL_PLACEHOLDER/posts/one</loc><lastmod>2025-11-01</lastmod></url><url><loc>URL_PLACEHOLDER/posts/two</loc></url><url><loc>URL_PLACEHOLDER/tags/go</loc></url></urlset>`))
+	_ = gw.Close()
+
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/robots.txt":
+			_, _ = w.Write([]byte("Sitemap: " + srvURL + "/sitemap_index.xml\n"))
+		case "/sitemap_index.xml":
+			_, _ = w.Write([]byte(`<?xml version="1.0"?><sitemapindex><sitemap><loc>` + srvURL + `/sitemap-posts.xml.gz</loc></sitemap></sitemapindex>`))
+		case "/sitemap-posts.xml.gz":
+			var b bytes.Buffer
+			g := gzip.NewWriter(&b)
+			_, _ = g.Write([]byte(`<?xml version="1.0"?><urlset><url><loc>` + srvURL + `/posts/one</loc><lastmod>2025-11-01</lastmod></url><url><loc>` + srvURL + `/posts/two</loc></url><url><loc>` + srvURL + `/tags/go</loc></url></urlset>`))
+			_ = g.Close()
+			w.Header().Set("Content-Type", "application/gzip")
+			_, _ = w.Write(b.Bytes())
+		case "/":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><head><title>Sample Blog</title><link rel="alternate" type="application/rss+xml" href="/feed.xml"></head><body>hello</body></html>`))
+		case "/feed.xml":
+			_, _ = w.Write([]byte(`<?xml version="1.0"?><rss version="2.0"><channel><title>Sample</title><item><link>` + srvURL + `/posts/three</link></item></channel></rss>`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	dir := t.TempDir()
+	metaDB, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+	sched := queue.NewScheduler(metaDB)
+	eng := NewEngine(metaDB, nil, sched, filepath.Join(dir, "vault"), "YungeTest/1.0", nil)
+	eng.SetHTTPClient(srv.Client())
+
+	view, err := eng.Discover(context.Background(), srv.URL)
+	if err != nil {
+		t.Fatalf("discover: %v", err)
+	}
+	if view.Total != 4 {
+		t.Fatalf("expected 4 candidates (3 posts + 1 tag), got %d", view.Total)
+	}
+
+	grp, err := metaDB.CreateSiteGroup(context.Background(), "Go Blogs", "🐹", 1)
+	if err != nil {
+		t.Fatalf("create group: %v", err)
+	}
+	commitRes, err := eng.Commit(context.Background(), view.BatchID, CommitRequest{
+		SelectedPrefixes: []string{"/posts/"},
+		GroupID:          grp.ID,
+		ContentSelector:  "article.post",
+	})
+	if err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	if commitRes.EnqueuedCount != 3 || commitRes.SkippedCount != 1 {
+		t.Fatalf("unexpected commit result: %+v", commitRes)
+	}
+}
+
+func TestDiscoverGitHubRepoMarkdownLinks(t *testing.T) {
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<html><head><title>GitHub - leavesczy/AndroidGuide</title></head><body><article class="markdown-body"><ul><li><a href="/leavesczy/AndroidGuide/blob/master/Handler.md">Handler</a></li><li><a href="/leavesczy/AndroidGuide/blob/master/Compose.md">Compose</a></li><li><a href="/leavesczy/OtherRepo/blob/master/Ignore.md">Ignore</a></li></ul></article></body></html>`))
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	// Exercise the helper directly to verify repo-scoped filtering.
+	found := make(map[string]bool)
+	eng := &Engine{}
+	eng.discoverGitHubRepoMarkdown(
+		`<article class="markdown-body"><a href="/leavesczy/AndroidGuide/blob/master/Handler.md">H</a><a href="/leavesczy/AndroidGuide/blob/master/Compose.md">C</a><a href="/leavesczy/OtherRepo/blob/master/No.md">N</a><a href="/leavesczy/AndroidGuide/blob/master/file.png">Img</a></article>`,
+		"https://github.com/leavesczy/AndroidGuide/tree/master",
+		"leavesczy",
+		"AndroidGuide",
+		func(u, via, lm string) { found[u] = true },
+	)
+	if len(found) != 2 {
+		t.Fatalf("expected exactly 2 repo markdown links, got %+v", found)
+	}
+	_ = srvURL
+}
