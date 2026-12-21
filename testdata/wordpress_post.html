@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>WordPress 文章与 srcset 高清图测试</title>
+  <meta name="author" content="Chen">
+</head>
+<body>
+  <header>站点导航栏</header>
+  <main>
+    <div class="entry-content">
+      <p>许多 WordPress 站点会使用 srcset 提供多种分辨率的配图，同时在正文容器内夹杂评论框、相关阅读和广告区块。通过站点级 content_selector 和 remove_selectors 配置，我们可以精准剥离噪音并提取出最干净的正文内容，配合自动挑选最高分辨率图片的能力，在本地磁盘保存最清晰且无水印的离线副本。</p>
+      <img src="/img/low.png" srcset="/img/low.png 400w, /img/high.png 1200w" alt="高清配图">
+      <div class="share-buttons">分享到微博/微信</div>
+      <div class="comments">用户评论区干扰内容</div>
+      <p>这段文字用于确保正文总字数稳定超过质量门禁的最小字符数阈值，同时验证自定义 CSS 选择器提取模式下的双轨输出（纯净 Markdown 与去毒语义 HTML）均能完整保留作者、标题、摘要与本地图片相对路径。</p>
+    </div>
+  </main>
+  <footer>版权所有</footer>
+</body>
+</html>

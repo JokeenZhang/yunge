@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>Hexo 代码块与 MathJax 测试</title>
+  <meta name="author" content="Zhou">
+  <meta property="article:published_time" content="2025-05-12T10:30:00Z">
+</head>
+<body>
+  <div class="post-body">
+    <p>这是一篇用于验证 Hexo 主题下代码块行号剔除、MathJax 公式抢救以及图片懒加载还原的回归测试样例文章。我们确保在正文提取之后，行号列不会被错误地拼接到源代码里面，这样无论是阅读还是复制到本地 IDE 中执行都不会出现任何多余数字。</p>
+    <figure class="highlight python">
+      <table>
+        <tbody>
+          <tr>
+            <td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span></pre></td>
+            <td class="code"><pre><span class="line">def greet(name):</span><span class="line">    return f"hello {name}"</span></pre></td>
+          </tr>
+        </tbody>
+      </table>
+    </figure>
+    <p>公式测试：<script type="math/tex; mode=display">a^2 + b^2 = c^2</script></p>
+    <noscript><img src="/images/diagram.png" alt="Diagram"></noscript>
+    <p>另外还需要保证在表格和折叠块中保留原始语义结构，以便在纯净图文模式之外可以通过沙箱语义原貌模式完整查看合并单元格等复杂排版内容。</p>
+    <details open><summary>查看详情</summary><table><tr><td colspan="2">合并单元格内容</td></tr></table></details>
+  </div>
+</body>
+</html>

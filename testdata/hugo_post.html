@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>在 NAS 上运行低内存 Go 服务</title>
+  <meta name="author" content="Lin">
+  <meta property="article:published_time" content="2025-11-08T08:00:00Z">
+  <meta name="description" content="使用 GOMEMLIMIT 与 SQLite WAL 打造稳定耐跑的自托管归档系统。">
+</head>
+<body>
+  <nav>首页 / 归档 / 关于</nav>
+  <article class="post-content">
+    <h1>在 NAS 上运行低内存 Go 服务</h1>
+    <p>独立个人博客很容易因为域名过期或服务器停运而彻底失联。为了长期无人值守地保存这些有价值的技术文章，我们设计了芸阁归档系统。系统以文件系统为第一真相源，所有文章都落盘为纯净的 Markdown 和去毒后的语义 HTML，配图全部通过内容寻址池去重存储。</p>
+    <p>行内公式可以写成 <span class="katex"><annotation encoding="application/x-tex">E = mc^2</annotation></span>，而块级公式如下：</p>
+    <div class="katex-display"><annotation encoding="application/x-tex">\int_0^\infty e^{-x^2}\,dx = \frac{\sqrt{\pi}}{2}</annotation></div>
+    <p>下面是一个带懒加载属性与相对路径的架构图，以及一张需要去掉 Referer 才能抓取的图片：</p>
+    <img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" data-src="/assets/arch.png" alt="架构图">
+    <img data-original="https://blog.example.test/assets/no-referer.png" alt="防盗链图">
+    <div class="highlight">
+      <button class="copy-code-button">Copy</button>
+      <pre><span class="line-numbers">1</span><code class="language-go">package main
+
+func main() {
+    println("hello yunge")
+}</code></pre>
+    </div>
+    <p>通过合理配置容器内存上限与 SQLite 缓存大小，服务在只有少数人日常阅读时能够长期保持在 30MB 到 60MB 的常驻内存范围内，即使在批量抓取文章时也能够稳定控制在预设峰值之内并在任务结束后快速归还操作系统。</p>
+  </article>
+  <aside>侧边栏推荐与广告</aside>
+</body>
+</html>

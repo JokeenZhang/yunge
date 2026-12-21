@@ -1,0 +1,417 @@
+package capture
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	htmltomarkdown "github.com/JohannesKaufmann/html-to-markdown/v2"
+	"github.com/PuerkitoBio/goquery"
+	"github.com/markusmobius/go-trafilatura"
+	"gopkg.in/yaml.v3"
+
+	"github.com/yunge-org/yunge/internal/db/meta"
+	"github.com/yunge-org/yunge/internal/logging"
+	"github.com/yunge-org/yunge/internal/media"
+	"github.com/yunge-org/yunge/internal/security"
+	"github.com/yunge-org/yunge/internal/vault"
+)
+
+// ExtractedArticle holds the dual-track outputs and localization stats for a single page.
+type ExtractedArticle struct {
+	Title         string
+	Author        string
+	Excerpt       string
+	PublishedAt   string
+	WordCount     int
+	ArticleMD     string
+	CleanHTML     string
+	BodyText      string
+	Blobs         []vault.BlobEntry
+	TotalImages   int
+	FailedImages  int
+	TotalImgBytes int64
+}
+
+// QualityIssue describes why an extracted page failed the automated quality gate.
+type QualityIssue struct {
+	Code    string
+	Message string
+}
+
+// CheckQualityGate detects anti-bot walls, SPA empty shells, thin extractions, and broken images.
+func CheckQualityGate(rawHTML string, ext ExtractedArticle) *QualityIssue {
+	titleLower := strings.ToLower(ext.Title)
+	blockMarkers := []string{
+		"just a moment",
+		"attention required",
+		"access denied",
+		"403 forbidden",
+		"cloudflare",
+		"verify you are human",
+	}
+	for _, m := range blockMarkers {
+		if strings.Contains(titleLower, m) {
+			return &QualityIssue{Code: "blocked_title", Message: "title matches anti-bot/block page marker: " + m}
+		}
+	}
+
+	rawLower := strings.ToLower(rawHTML)
+	spaMarkers := []string{
+		`<div id="app"></div>`,
+		`<div id="root"></div>`,
+		`<div id="__next"></div>`,
+	}
+	bodyRunes := utf8.RuneCountInString(strings.TrimSpace(ext.BodyText))
+	for _, m := range spaMarkers {
+		if strings.Contains(rawLower, m) && bodyRunes < 200 {
+			return &QualityIssue{Code: "spa_empty_shell", Message: "page appears to be an unrendered SPA shell"}
+		}
+	}
+
+	if bodyRunes < 200 {
+		return &QualityIssue{Code: "thin_content", Message: fmt.Sprintf("extracted body too short (%d chars < 200)", bodyRunes)}
+	}
+	if ext.TotalImages >= 2 && ext.FailedImages*2 > ext.TotalImages {
+		return &QualityIssue{
+			Code:    "images_failed",
+			Message: fmt.Sprintf("more than half of article images failed (%d/%d)", ext.FailedImages, ext.TotalImages),
+		}
+	}
+	return nil
+}
+
+// ExtractAndLocalize extracts article content (preferring siteCfg.ContentSelector over
+// go-trafilatura), localizes images into mediaStore, and builds article.md + clean.html.
+func ExtractAndLocalize(
+	ctx context.Context,
+	pre PreprocessResult,
+	finalURL string,
+	siteCfg meta.SiteConfig,
+	client *http.Client,
+	mediaStore *media.Store,
+	userAgent string,
+	logger *slog.Logger,
+) (ExtractedArticle, error) {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	parsedURL, _ := url.Parse(finalURL)
+	doc, err := goquery.NewDocumentFromReader(strings.NewReader(pre.HTML))
+	if err != nil {
+		return ExtractedArticle{}, fmt.Errorf("parse preprocessed html: %w", err)
+	}
+
+	var result ExtractedArticle
+	contentHTML := ""
+
+	if selector := strings.TrimSpace(siteCfg.ContentSelector); selector != "" {
+		node := doc.Find(selector).First()
+		if node.Length() > 0 {
+			for _, rem := range siteCfg.RemoveSelectors {
+				rem = strings.TrimSpace(rem)
+				if rem != "" {
+					node.Find(rem).Remove()
+				}
+			}
+			// Remove common non-article noise elements inside custom containers.
+			node.Find("script, style, .comments, #comments, .toc, .share-buttons").Remove()
+			contentHTML, err = node.Html()
+			if err != nil {
+				return ExtractedArticle{}, fmt.Errorf("render content_selector html: %w", err)
+			}
+			result.Title = extractTitleFallback(doc.Selection)
+			result.Author = extractAuthorFallback(doc.Selection)
+			result.Excerpt = extractExcerptFallback(doc.Selection)
+			result.PublishedAt = extractDateFallback(doc.Selection)
+		} else {
+			logger.Warn("configured content_selector matched no element, falling back to trafilatura",
+				"url", logging.RedactURL(finalURL),
+				"selector", selector,
+			)
+		}
+	}
+
+	if contentHTML == "" {
+		trRes, trErr := trafilatura.Extract(strings.NewReader(pre.HTML), trafilatura.Options{
+			OriginalURL:    parsedURL,
+			IncludeImages:  true,
+			IncludeLinks:   true,
+			ExcludeTables:  false,
+			EnableFallback: true,
+		})
+		if trErr != nil {
+			return ExtractedArticle{}, fmt.Errorf("trafilatura extract: %w", trErr)
+		}
+		if trRes != nil {
+			result.Title = strings.TrimSpace(trRes.Metadata.Title)
+			result.Author = strings.TrimSpace(trRes.Metadata.Author)
+			result.Excerpt = strings.TrimSpace(trRes.Metadata.Description)
+			if !trRes.Metadata.Date.IsZero() {
+				result.PublishedAt = trRes.Metadata.Date.UTC().Format(time.RFC3339)
+			}
+			if trRes.ContentNode != nil {
+				var buf bytes.Buffer
+				if err := goquery.NewDocumentFromNode(trRes.ContentNode).Find("body").First().Each(func(_ int, s *goquery.Selection) {
+					h, _ := s.Html()
+					buf.WriteString(h)
+				}); err == nil {
+					contentHTML = buf.String()
+				}
+				if contentHTML == "" {
+					h, _ := goquery.NewDocumentFromNode(trRes.ContentNode).Html()
+					contentHTML = h
+				}
+			}
+		}
+	}
+
+	if result.Title == "" {
+		result.Title = extractTitleFallback(doc.Selection)
+	}
+	if result.Author == "" {
+		result.Author = extractAuthorFallback(doc.Selection)
+	}
+	if result.PublishedAt == "" {
+		result.PublishedAt = extractDateFallback(doc.Selection)
+	}
+	if result.Title == "" {
+		result.Title = finalURL
+	}
+
+	// Localize images inside the extracted content fragment.
+	frag, err := goquery.NewDocumentFromReader(strings.NewReader("<body>" + contentHTML + "</body>"))
+	if err != nil {
+		return ExtractedArticle{}, fmt.Errorf("parse extracted fragment: %w", err)
+	}
+	seenBlobs := make(map[string]struct{})
+	var totalBytes int64
+	frag.Find("img").EachWithBreak(func(_ int, img *goquery.Selection) bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		src := strings.TrimSpace(img.AttrOr("src", ""))
+		if src == "" || strings.HasPrefix(src, "data:") || strings.HasPrefix(src, "../../../../_blobs/") {
+			return true
+		}
+		if mediaStore == nil || client == nil {
+			return true
+		}
+		result.TotalImages++
+		if totalBytes >= security.MaxArticleTotalBytes {
+			result.FailedImages++
+			logger.Warn("article media budget exhausted, skipping image", "url", logging.RedactURL(finalURL), "img", logging.RedactURL(src))
+			return true
+		}
+		rawImg, mimeType, fetchErr := fetchImageWithRefererFallback(ctx, client, src, finalURL, userAgent)
+		if fetchErr != nil {
+			result.FailedImages++
+			logger.Warn("image fetch failed", "url", logging.RedactURL(finalURL), "img", logging.RedactURL(src), "err", fetchErr)
+			return true
+		}
+		if totalBytes+int64(len(rawImg)) > security.MaxArticleTotalBytes {
+			result.FailedImages++
+			logger.Warn("image exceeds remaining article media budget", "url", logging.RedactURL(finalURL), "img", logging.RedactURL(src))
+			return true
+		}
+		blob, _, ingestErr := mediaStore.Ingest(ctx, rawImg, mimeType, src)
+		if ingestErr != nil {
+			result.FailedImages++
+			logger.Warn("image ingest failed", "url", logging.RedactURL(finalURL), "img", logging.RedactURL(src), "err", ingestErr)
+			return true
+		}
+		totalBytes += blob.SizeBytes
+		img.SetAttr("src", media.ArticleRelPath(blob.SHA256, blob.Ext))
+		if _, exists := seenBlobs[blob.SHA256]; !exists {
+			seenBlobs[blob.SHA256] = struct{}{}
+			result.Blobs = append(result.Blobs, vault.BlobEntry{
+				SHA256:      blob.SHA256,
+				MimeType:    blob.MimeType,
+				Ext:         blob.Ext,
+				SizeBytes:   blob.SizeBytes,
+				OrigBytes:   blob.OrigBytes,
+				Width:       blob.Width,
+				Height:      blob.Height,
+				OriginalURL: src,
+			})
+		}
+		return true
+	})
+	result.TotalImgBytes = totalBytes
+
+	localizedHTML, err := frag.Find("body").First().Html()
+	if err != nil {
+		return ExtractedArticle{}, fmt.Errorf("serialize localized html: %w", err)
+	}
+
+	sanitizedBody, err := security.SanitizeHTML(localizedHTML)
+	if err != nil {
+		return ExtractedArticle{}, fmt.Errorf("sanitize clean html: %w", err)
+	}
+
+	mdBody, err := htmltomarkdown.ConvertString(sanitizedBody)
+	if err != nil {
+		return ExtractedArticle{}, fmt.Errorf("convert html to markdown: %w", err)
+	}
+	mdBody = RestoreFormulas(mdBody, pre.Formulas)
+	mdBody = strings.TrimSpace(mdBody)
+
+	plainText := strings.TrimSpace(frag.Find("body").Text())
+	plainText = RestoreFormulas(plainText, pre.Formulas)
+	result.BodyText = plainText
+	result.WordCount = utf8.RuneCountInString(plainText)
+	if result.Excerpt == "" {
+		result.Excerpt = makeExcerpt(plainText, 180)
+	}
+
+	fm, err := buildFrontmatter(result, finalURL)
+	if err != nil {
+		return ExtractedArticle{}, err
+	}
+	result.ArticleMD = fm + "\n" + mdBody + "\n"
+	result.CleanHTML = buildCleanHTMLDoc(result.Title, RestoreFormulasHTML(sanitizedBody, pre.Formulas))
+	return result, nil
+}
+
+func fetchImageWithRefererFallback(ctx context.Context, client *http.Client, imgURL, referer, userAgent string) ([]byte, string, error) {
+	data, ct, status, _, err := fetchBytes(ctx, client, imgURL, referer, userAgent, security.MaxImageBytes)
+	if err == nil {
+		return data, ct, nil
+	}
+	// Retry once without Referer when hotlink protection returns 401/403.
+	if status == http.StatusForbidden || status == http.StatusUnauthorized {
+		data2, ct2, _, _, err2 := fetchBytes(ctx, client, imgURL, "", userAgent, security.MaxImageBytes)
+		if err2 == nil {
+			return data2, ct2, nil
+		}
+		return nil, "", err2
+	}
+	return nil, "", err
+}
+
+func buildFrontmatter(ext ExtractedArticle, finalURL string) (string, error) {
+	type frontmatter struct {
+		Title       string `yaml:"title"`
+		SourceURL   string `yaml:"source_url"`
+		Author      string `yaml:"author,omitempty"`
+		PublishedAt string `yaml:"published_at,omitempty"`
+		ArchivedAt  string `yaml:"archived_at"`
+		Excerpt     string `yaml:"excerpt,omitempty"`
+	}
+	fm := frontmatter{
+		Title:       ext.Title,
+		SourceURL:   finalURL,
+		Author:      ext.Author,
+		PublishedAt: ext.PublishedAt,
+		ArchivedAt:  time.Now().UTC().Format(time.RFC3339),
+		Excerpt:     ext.Excerpt,
+	}
+	raw, err := yaml.Marshal(fm)
+	if err != nil {
+		return "", fmt.Errorf("marshal frontmatter: %w", err)
+	}
+	return "---\n" + string(raw) + "---\n", nil
+}
+
+func buildCleanHTMLDoc(title, bodyHTML string) string {
+	escTitle := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;").Replace(title)
+	return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>` + escTitle + `</title>
+<style>
+body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; line-height: 1.7; max-width: 780px; margin: 2rem auto; padding: 0 1.25rem; color: #1f2328; }
+img { max-width: 100%; height: auto; border-radius: 6px; }
+pre { background: #f6f8fa; padding: 1rem; overflow-x: auto; border-radius: 6px; }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; }
+table { border-collapse: collapse; width: 100%; margin: 1.25rem 0; }
+th, td { border: 1px solid #d0d7de; padding: 0.5rem 0.75rem; text-align: left; }
+blockquote { border-left: 3px solid #d0d7de; margin: 1rem 0; padding-left: 1rem; color: #57606a; }
+details { border: 1px solid #d0d7de; border-radius: 6px; padding: 0.5rem 0.75rem; margin: 1rem 0; }
+</style>
+</head>
+<body>
+<article>
+<h1>` + escTitle + `</h1>
+` + bodyHTML + `
+</article>
+</body>
+</html>
+`
+}
+
+func extractTitleFallback(doc *goquery.Selection) string {
+	if t := strings.TrimSpace(doc.Find(`meta[property="og:title"]`).AttrOr("content", "")); t != "" {
+		return t
+	}
+	if t := strings.TrimSpace(doc.Find("title").First().Text()); t != "" {
+		return t
+	}
+	return strings.TrimSpace(doc.Find("h1").First().Text())
+}
+
+func extractAuthorFallback(doc *goquery.Selection) string {
+	if a := strings.TrimSpace(doc.Find(`meta[name="author"]`).AttrOr("content", "")); a != "" {
+		return a
+	}
+	return strings.TrimSpace(doc.Find(`[rel="author"], .author`).First().Text())
+}
+
+func extractExcerptFallback(doc *goquery.Selection) string {
+	if d := strings.TrimSpace(doc.Find(`meta[property="og:description"]`).AttrOr("content", "")); d != "" {
+		return d
+	}
+	return strings.TrimSpace(doc.Find(`meta[name="description"]`).AttrOr("content", ""))
+}
+
+func extractDateFallback(doc *goquery.Selection) string {
+	for _, sel := range []string{
+		`meta[property="article:published_time"]`,
+		`meta[name="pubdate"]`,
+		`meta[name="publishdate"]`,
+	} {
+		if v := strings.TrimSpace(doc.Find(sel).AttrOr("content", "")); v != "" {
+			if norm := normalizeDate(v); norm != "" {
+				return norm
+			}
+		}
+	}
+	if v := strings.TrimSpace(doc.Find("time[datetime]").First().AttrOr("datetime", "")); v != "" {
+		if norm := normalizeDate(v); norm != "" {
+			return norm
+		}
+	}
+	return ""
+}
+
+func normalizeDate(raw string) string {
+	layouts := []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05",
+		"2006-01-02",
+	}
+	for _, l := range layouts {
+		if t, err := time.Parse(l, raw); err == nil {
+			return t.UTC().Format(time.RFC3339)
+		}
+	}
+	return ""
+}
+
+func makeExcerpt(text string, maxRunes int) string {
+	clean := strings.Join(strings.Fields(text), " ")
+	runes := []rune(clean)
+	if len(runes) <= maxRunes {
+		return clean
+	}
+	return string(runes[:maxRunes]) + "…"
+}

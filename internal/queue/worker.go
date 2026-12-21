@@ -1,0 +1,290 @@
+package queue
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/yunge-org/yunge/internal/capture"
+	"github.com/yunge-org/yunge/internal/db/meta"
+	"github.com/yunge-org/yunge/internal/db/search"
+	"github.com/yunge-org/yunge/internal/logging"
+	"github.com/yunge-org/yunge/internal/vault"
+)
+
+// Runner coordinates background capture workers, lease recovery, pruning, and async FTS5 indexing.
+type Runner struct {
+	scheduler *Scheduler
+	pipeline  *capture.Pipeline
+	metaDB    *meta.DB
+	searchDB  *search.DB
+	vaultDir  string
+	workers   int
+	logger    *slog.Logger
+
+	jobWake chan struct{}
+	ftsWake chan struct{}
+	wg      sync.WaitGroup
+}
+
+// NewRunner creates a Runner with bounded worker concurrency.
+func NewRunner(
+	scheduler *Scheduler,
+	pipeline *capture.Pipeline,
+	metaDB *meta.DB,
+	searchDB *search.DB,
+	vaultDir string,
+	workers int,
+	logger *slog.Logger,
+) *Runner {
+	if workers < 1 {
+		workers = 2
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Runner{
+		scheduler: scheduler,
+		pipeline:  pipeline,
+		metaDB:    metaDB,
+		searchDB:  searchDB,
+		vaultDir:  vaultDir,
+		workers:   workers,
+		logger:    logger,
+		jobWake:   make(chan struct{}, 1),
+		ftsWake:   make(chan struct{}, 1),
+	}
+}
+
+// NotifyJob wakes an idle capture worker immediately after enqueueing.
+func (r *Runner) NotifyJob() {
+	select {
+	case r.jobWake <- struct{}{}:
+	default:
+	}
+}
+
+// NotifyFTS wakes the asynchronous FTS5 indexer immediately after archiving or editing tags.
+func (r *Runner) NotifyFTS() {
+	select {
+	case r.ftsWake <- struct{}{}:
+	default:
+	}
+}
+
+// Start recovers any stale leases immediately and launches worker, maintenance, and FTS5 goroutines.
+func (r *Runner) Start(ctx context.Context) {
+	if recovered, err := r.scheduler.RecoverStaleLeases(ctx); err != nil {
+		r.logger.Warn("initial stale lease recovery failed", "err", err)
+	} else if recovered > 0 {
+		r.logger.Info("recovered stale crawl leases on startup", "count", recovered)
+	}
+
+	for i := 0; i < r.workers; i++ {
+		workerID := fmt.Sprintf("worker-%d", i+1)
+		r.wg.Add(1)
+		go func(id string) {
+			defer r.wg.Done()
+			r.workerLoop(ctx, id)
+		}(workerID)
+	}
+
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		r.ftsLoop(ctx)
+	}()
+
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		r.maintenanceLoop(ctx)
+	}()
+}
+
+// Wait blocks until all background goroutines exit cleanly.
+func (r *Runner) Wait() {
+	r.wg.Wait()
+}
+
+func (r *Runner) workerLoop(ctx context.Context, workerID string) {
+	ticker := time.NewTicker(1 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		job, err := r.scheduler.Claim(ctx, workerID)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			r.logger.Warn("claim job failed", "worker", workerID, "err", err)
+		} else if job != nil {
+			r.executeJob(ctx, workerID, *job)
+			continue
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-r.jobWake:
+		case <-ticker.C:
+		}
+	}
+}
+
+func (r *Runner) executeJob(ctx context.Context, workerID string, job meta.CrawlJob) {
+	r.logger.Info("job claimed",
+		"worker", workerID,
+		"job_id", job.ID,
+		"job_type", job.JobType,
+		"host", job.TargetHost,
+		"attempt", job.Attempt,
+		"url", logging.RedactURL(job.TargetURL),
+	)
+
+	// Renew job lease periodically while executing slow multi-image captures.
+	hbCtx, cancelHB := context.WithCancel(ctx)
+	hbDone := make(chan struct{})
+	go func() {
+		defer close(hbDone)
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-hbCtx.Done():
+				return
+			case <-ticker.C:
+				if err := r.scheduler.RenewLease(hbCtx, job.ID, workerID); err != nil {
+					r.logger.Warn("lease renewal failed", "job_id", job.ID, "worker", workerID, "err", err)
+					return
+				}
+			}
+		}
+	}()
+	stopHB := func() {
+		cancelHB()
+		<-hbDone
+	}
+
+	switch job.JobType {
+	case "capture_static":
+		res, err := r.pipeline.CaptureURL(ctx, job.TargetURL, "manual", fmt.Sprintf("%d", job.ID))
+		stopHB()
+		if err != nil {
+			r.logger.Warn("capture job failed",
+				"job_id", job.ID,
+				"host", job.TargetHost,
+				"http_status", res.HTTPStatus,
+				"err", err,
+			)
+			if failErr := r.scheduler.Fail(ctx, job, res.HTTPStatus, err); failErr != nil {
+				r.logger.Error("failed recording job failure", "job_id", job.ID, "err", failErr)
+			}
+			return
+		}
+		if err := r.scheduler.Complete(ctx, job, res.HTTPStatus); err != nil {
+			r.logger.Error("failed completing job", "job_id", job.ID, "err", err)
+		}
+		r.NotifyFTS()
+	default:
+		stopHB()
+		err := fmt.Errorf("unsupported job_type %q", job.JobType)
+		r.logger.Warn("skipping unsupported job type", "job_id", job.ID, "job_type", job.JobType)
+		if failErr := r.scheduler.Fail(ctx, job, 0, err); failErr != nil {
+			r.logger.Error("failed recording unsupported job error", "job_id", job.ID, "err", failErr)
+		}
+	}
+}
+
+func (r *Runner) ftsLoop(ctx context.Context) {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		if n, err := r.IndexPendingFTS(ctx, 20); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			r.logger.Warn("fts indexing pass failed", "err", err)
+		} else if n == 20 {
+			continue
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-r.ftsWake:
+		case <-ticker.C:
+		}
+	}
+}
+
+// IndexPendingFTS indexes up to limit unindexed articles into search.sqlite.
+func (r *Runner) IndexPendingFTS(ctx context.Context, limit int) (int, error) {
+	pending, err := r.metaDB.ListPendingFTSArticles(ctx, limit)
+	if err != nil {
+		return 0, err
+	}
+	indexed := 0
+	for _, a := range pending {
+		mdBytes, err := vault.ReadArticleFile(r.vaultDir, a.VaultRelPath, "article.md")
+		if err != nil {
+			// Skip without marking fts_indexed=1 so transient IO errors retry on the next pass.
+			r.logger.Warn("fts index: read article.md failed, deferring", "article_id", a.ID, "path", a.VaultRelPath, "err", err)
+			continue
+		}
+		body := vault.StripFrontmatter(string(mdBytes))
+		err = r.searchDB.Upsert(ctx, search.Document{
+			ArticleID: a.ID,
+			SiteHost:  a.SiteHost,
+			Title:     a.Title,
+			Author:    a.Author,
+			TagsText:  strings.Join(a.Tags, " "),
+			BodyText:  body,
+		})
+		if err != nil {
+			return indexed, fmt.Errorf("upsert fts doc %s: %w", a.ID, err)
+		}
+		if err := r.metaDB.MarkArticleFTSIndexed(ctx, a.ID); err != nil {
+			return indexed, fmt.Errorf("mark fts_indexed %s: %w", a.ID, err)
+		}
+		indexed++
+	}
+	return indexed, nil
+}
+
+func (r *Runner) maintenanceLoop(ctx context.Context) {
+	leaseTicker := time.NewTicker(30 * time.Second)
+	pruneTicker := time.NewTicker(6 * time.Hour)
+	defer leaseTicker.Stop()
+	defer pruneTicker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-leaseTicker.C:
+			if n, err := r.scheduler.RecoverStaleLeases(ctx); err != nil {
+				r.logger.Warn("periodic stale lease recovery failed", "err", err)
+			} else if n > 0 {
+				r.logger.Info("recovered stale crawl leases", "count", n)
+				r.NotifyJob()
+			}
+		case <-pruneTicker.C:
+			if n, err := r.scheduler.PruneOldDoneJobs(ctx); err != nil {
+				r.logger.Warn("done job pruning failed", "err", err)
+			} else if n > 0 {
+				r.logger.Info("pruned old completed crawl jobs", "count", n)
+			}
+		}
+	}
+}
