@@ -117,6 +117,7 @@ func RebuildIndex(ctx context.Context, vaultDir string, metaDB *meta.DB, searchD
 
 	// Step 2: Walk sites/ and adhoc/ for every meta.json article manifest.
 	seenBlobs := make(map[string]struct{})
+	hotURLHashes := make(map[string]struct{})
 	for _, root := range []string{"sites", "adhoc"} {
 		absRoot := filepath.Join(vaultDir, root)
 		if _, err := os.Stat(absRoot); os.IsNotExist(err) {
@@ -284,7 +285,176 @@ func RebuildIndex(ctx context.Context, vaultDir string, metaDB *meta.DB, searchD
 			if err := metaDB.MarkArticleFTSIndexed(ctx, art.ID); err != nil {
 				return err
 			}
+			hotURLHashes[am.URLHash] = struct{}{}
 			stats.Articles++
+			return nil
+		})
+		if err != nil {
+			return stats, err
+		}
+	}
+
+	// Step 3: Restore cold-tier articles indexed under _cold/**/*.vpack.idx.
+	// Skip any url_hash already restored from hot storage so newer re-captures are never overwritten.
+	coldRoot := filepath.Join(vaultDir, "_cold")
+	if _, err := os.Stat(coldRoot); err == nil {
+		err = filepath.WalkDir(coldRoot, func(path string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if d.IsDir() || !strings.HasSuffix(d.Name(), ".vpack.idx") {
+				return nil
+			}
+			packRel, rErr := filepath.Rel(vaultDir, strings.TrimSuffix(path, ".idx"))
+			if rErr != nil {
+				return rErr
+			}
+			packRel = filepath.ToSlash(packRel)
+			idxRaw, rErr := os.ReadFile(path)
+			if rErr != nil {
+				logger.Warn("rebuild: read cold index failed", "path", path, "err", rErr)
+				stats.Skipped++
+				return nil
+			}
+			var entries []ColdEntry
+			if err := json.Unmarshal(idxRaw, &entries); err != nil {
+				logger.Warn("rebuild: invalid cold index", "path", path, "err", err)
+				stats.Skipped++
+				return nil
+			}
+			for _, ce := range entries {
+				coldRef := fmt.Sprintf("%s#%d:%d", packRel, ce.Offset, ce.Length)
+				bundle, bErr := ReadColdBundle(vaultDir, coldRef)
+				if bErr != nil {
+					logger.Warn("rebuild: read cold bundle failed", "ref", coldRef, "err", bErr)
+					stats.Skipped++
+					continue
+				}
+				am := bundle.Meta
+				if _, existsHot := hotURLHashes[am.URLHash]; existsHot {
+					continue
+				}
+				siteID, ok := siteIDs[am.SiteKey]
+				if !ok {
+					mode := firstNonEmpty(am.SiteMode, "adhoc")
+					baseURL := am.SiteBaseURL
+					if baseURL == "" && am.SiteHost != "" {
+						baseURL = "https://" + am.SiteHost
+					}
+					s, err := metaDB.UpsertSite(ctx, meta.Site{
+						SiteKey: am.SiteKey,
+						Host:    am.SiteHost,
+						Title:   firstNonEmpty(am.SiteTitle, am.SiteHost, am.SiteKey),
+						BaseURL: baseURL,
+						Mode:    mode,
+					})
+					if err != nil {
+						return err
+					}
+					siteID = s.ID
+					siteIDs[am.SiteKey] = siteID
+					stats.Sites++
+				}
+				art, err := metaDB.UpsertArticle(ctx, meta.Article{
+					ID:             am.ID,
+					SiteID:         siteID,
+					OriginalURL:    am.OriginalURL,
+					CanonicalURL:   am.CanonicalURL,
+					URLHash:        am.URLHash,
+					Title:          am.Title,
+					Author:         am.Author,
+					Excerpt:        am.Excerpt,
+					PublishedAt:    am.PublishedAt,
+					WordCount:      am.WordCount,
+					IsStarred:      am.IsStarred,
+					ReadStatus:     firstNonEmpty(am.ReadStatus, "unread"),
+					UserNote:       am.UserNote,
+					ArchiveStatus:  firstNonEmpty(am.ArchiveStatus, "archived"),
+					CaptureEngine:  am.CaptureEngine,
+					IngestSource:   firstNonEmpty(am.IngestSource, "manual"),
+					OriginStatus:   firstNonEmpty(am.OriginStatus, "unknown"),
+					StorageTier:    "cold",
+					VaultRelPath:   coldRef,
+					ContentSHA256:  am.ContentSHA256,
+					TotalSizeBytes: am.TotalSize,
+					FTSIndexed:     false,
+					ArchivedAt:     am.ArchivedAt,
+					CreatedAt:      am.CreatedAt,
+					UpdatedAt:      am.UpdatedAt,
+				})
+				if err != nil {
+					return err
+				}
+				if len(am.Tags) > 0 {
+					if err := metaDB.SetArticleTags(ctx, art.ID, am.Tags); err != nil {
+						return fmt.Errorf("rebuild cold tags for %s: %w", art.ID, err)
+					}
+				}
+				for _, cname := range am.Collections {
+					cname = strings.TrimSpace(cname)
+					if cname == "" {
+						continue
+					}
+					cid, exists := collectionIDs[cname]
+					if !exists {
+						c, cErr := metaDB.EnsureCollection(ctx, cname)
+						if cErr != nil {
+							return fmt.Errorf("rebuild cold collection %q: %w", cname, cErr)
+						}
+						cid = c.ID
+						collectionIDs[cname] = cid
+						stats.Collections++
+					}
+					if err := metaDB.AddArticleToCollection(ctx, cid, art.ID); err != nil {
+						return fmt.Errorf("link cold collection %q: %w", cname, err)
+					}
+				}
+				var refs []meta.ArticleBlobRef
+				for _, be := range am.Blobs {
+					if be.SHA256 == "" {
+						continue
+					}
+					if _, seen := seenBlobs[be.SHA256]; !seen {
+						if err := metaDB.UpsertBlob(ctx, meta.Blob{
+							SHA256:    be.SHA256,
+							MimeType:  firstNonEmpty(be.MimeType, "application/octet-stream"),
+							Ext:       firstNonEmpty(be.Ext, "bin"),
+							SizeBytes: be.SizeBytes,
+							OrigBytes: be.OrigBytes,
+							Width:     be.Width,
+							Height:    be.Height,
+						}, ""); err != nil {
+							return fmt.Errorf("rebuild cold blob %s: %w", be.SHA256, err)
+						}
+						seenBlobs[be.SHA256] = struct{}{}
+						stats.Blobs++
+					}
+					refs = append(refs, meta.ArticleBlobRef{
+						ArticleID:   art.ID,
+						BlobSHA256:  be.SHA256,
+						OriginalURL: be.OriginalURL,
+					})
+				}
+				if len(refs) > 0 {
+					if err := metaDB.ReplaceArticleBlobs(ctx, art.ID, refs); err != nil {
+						return fmt.Errorf("rebuild cold article_blobs for %s: %w", art.ID, err)
+					}
+				}
+				if err := searchDB.Upsert(ctx, search.Document{
+					ArticleID: art.ID,
+					SiteHost:  am.SiteHost,
+					Title:     am.Title,
+					Author:    am.Author,
+					TagsText:  strings.Join(am.Tags, " "),
+					BodyText:  StripFrontmatter(bundle.ArticleMD),
+				}); err != nil {
+					return fmt.Errorf("rebuild cold fts for %s: %w", art.ID, err)
+				}
+				if err := metaDB.MarkArticleFTSIndexed(ctx, art.ID); err != nil {
+					return fmt.Errorf("mark cold fts_indexed for %s: %w", art.ID, err)
+				}
+				stats.Articles++
+			}
 			return nil
 		})
 		if err != nil {

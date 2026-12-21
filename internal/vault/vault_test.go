@@ -1,10 +1,14 @@
 package vault
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/yunge-org/yunge/internal/db/meta"
@@ -139,4 +143,140 @@ func TestAtomicWriteSyncAndRebuildRoundTrip(t *testing.T) {
 
 	_ = searchDB.Close()
 	_ = metaDB.Close()
+}
+
+func TestExportZIPColdPackRebuildAndGC(t *testing.T) {
+	dir := t.TempDir()
+	vaultDir := filepath.Join(dir, "vault")
+	metaDB, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+	searchDB, err := search.Open(filepath.Join(dir, "search.sqlite"))
+	if err != nil {
+		t.Fatalf("open search db: %v", err)
+	}
+	defer func() { _ = searchDB.Close() }()
+	ctx := context.Background()
+
+	if err := Init(vaultDir); err != nil {
+		t.Fatalf("init vault: %v", err)
+	}
+	liveSHA := strings.Repeat("a", 64)
+	orphanSHA := strings.Repeat("b", 64)
+	liveBlob := filepath.Join(vaultDir, "_blobs", "aa", "aa", liveSHA+".png")
+	orphanBlob := filepath.Join(vaultDir, "_blobs", "bb", "bb", orphanSHA+".png")
+	_ = os.MkdirAll(filepath.Dir(liveBlob), 0o755)
+	_ = os.MkdirAll(filepath.Dir(orphanBlob), 0o755)
+	_ = os.WriteFile(liveBlob, []byte("LIVEPNG"), 0o644)
+	_ = os.WriteFile(orphanBlob, []byte("ORPHANPNG"), 0o644)
+	oldTime := time.Now().Add(-48 * time.Hour)
+	_ = os.Chtimes(orphanBlob, oldTime, oldTime)
+
+	site, err := metaDB.UpsertSite(ctx, meta.Site{
+		SiteKey: "old.example.com",
+		Host:    "old.example.com",
+		Title:   "Old Blog",
+		BaseURL: "https://old.example.com",
+		Mode:    "tracked",
+	})
+	if err != nil {
+		t.Fatalf("upsert site: %v", err)
+	}
+	oldPub := time.Now().UTC().AddDate(-1, 0, 0).Format(time.RFC3339)
+	relDir := ArticleRelDir("tracked", site.SiteKey, oldPub, "1122334455", "Cold Archive Test")
+	md := "---\ntitle: Cold Archive Test\n---\n\n![img](../../../../_blobs/aa/aa/" + liveSHA + ".png)\n\nCold frame search keyword.\n"
+	am := ArticleMeta{
+		ID:            meta.NewID(),
+		SiteKey:       site.SiteKey,
+		SiteHost:      site.Host,
+		SiteTitle:     site.Title,
+		SiteBaseURL:   site.BaseURL,
+		SiteMode:      "tracked",
+		OriginalURL:   "https://old.example.com/cold",
+		CanonicalURL:  "https://old.example.com/cold",
+		URLHash:       "1122334455",
+		Title:         "Cold Archive Test",
+		PublishedAt:   oldPub,
+		ArchiveStatus: "archived",
+		Blobs:         []BlobEntry{{SHA256: liveSHA, MimeType: "image/png", Ext: "png", SizeBytes: 7, OrigBytes: 7}},
+	}
+	if _, err := WriteArticleAtomic(vaultDir, "cold1", relDir, am, md, "<p>cold html</p>"); err != nil {
+		t.Fatalf("write article: %v", err)
+	}
+	art, err := metaDB.UpsertArticle(ctx, meta.Article{
+		ID:            am.ID,
+		SiteID:        site.ID,
+		OriginalURL:   am.OriginalURL,
+		CanonicalURL:  am.CanonicalURL,
+		URLHash:       am.URLHash,
+		Title:         am.Title,
+		PublishedAt:   oldPub,
+		ArchiveStatus: "archived",
+		VaultRelPath:  relDir,
+	})
+	if err != nil {
+		t.Fatalf("upsert article: %v", err)
+	}
+	_ = metaDB.UpsertBlob(ctx, meta.Blob{SHA256: liveSHA, MimeType: "image/png", Ext: "png", SizeBytes: 7, OrigBytes: 7}, "")
+	_ = metaDB.ReplaceArticleBlobs(ctx, art.ID, []meta.ArticleBlobRef{{ArticleID: art.ID, BlobSHA256: liveSHA}})
+
+	// Single-article ZIP export rewrites links to assets/.
+	var zipBuf bytes.Buffer
+	if err := ExportArticleZIP(&zipBuf, vaultDir, art); err != nil {
+		t.Fatalf("export article zip: %v", err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(zipBuf.Bytes()), int64(zipBuf.Len()))
+	if err != nil {
+		t.Fatalf("open exported zip: %v", err)
+	}
+	foundAsset := false
+	for _, f := range zr.File {
+		if f.Name == "assets/"+liveSHA+".png" {
+			foundAsset = true
+		}
+	}
+	if !foundAsset {
+		t.Fatalf("exported zip missing localized asset")
+	}
+
+	// Pack old article into cold .vpack and verify transparent O(1) read.
+	pStats, err := PackCold(ctx, vaultDir, metaDB, 90, false)
+	if err != nil || pStats.PackedCount != 1 {
+		t.Fatalf("pack cold failed: stats=%+v err=%v", pStats, err)
+	}
+	coldArt, err := metaDB.GetArticle(ctx, art.ID)
+	if err != nil || coldArt.StorageTier != "cold" || !IsColdPath(coldArt.VaultRelPath) {
+		t.Fatalf("expected cold article, got %+v err=%v", coldArt, err)
+	}
+	coldMD, err := ReadArticleFile(vaultDir, coldArt.VaultRelPath, "article.md")
+	if err != nil || !strings.Contains(string(coldMD), "Cold frame search keyword") {
+		t.Fatalf("transparent cold read failed: %q err=%v", string(coldMD), err)
+	}
+
+	// GC keeps live blob (even from cold pack) and deletes old orphan blob.
+	gcStats, err := RunGC(ctx, vaultDir, metaDB, 24, false)
+	if err != nil {
+		t.Fatalf("run gc: %v", err)
+	}
+	if gcStats.DeletedFiles != 1 {
+		t.Fatalf("expected 1 orphan deleted, got %+v", gcStats)
+	}
+	if _, err := os.Stat(liveBlob); err != nil {
+		t.Fatalf("live blob should have been preserved")
+	}
+	if _, err := os.Stat(orphanBlob); !os.IsNotExist(err) {
+		t.Fatalf("orphan blob should have been deleted")
+	}
+
+	// RebuildIndex restores cold articles cleanly.
+	rbStats, err := RebuildIndex(ctx, vaultDir, metaDB, searchDB, nil)
+	if err != nil || rbStats.Articles != 1 {
+		t.Fatalf("rebuild cold index failed: stats=%+v err=%v", rbStats, err)
+	}
+	hits, err := searchDB.Query(ctx, "keyword", 10)
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("cold article missing from rebuilt FTS index: %+v err=%v", hits, err)
+	}
 }

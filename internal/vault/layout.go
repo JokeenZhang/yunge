@@ -307,8 +307,15 @@ func WriteArticleAtomic(vaultDir string, stageID string, relDir string, am Artic
 	return am.ContentSHA256, nil
 }
 
-// ReadArticleMeta loads <vaultDir>/<relDir>/meta.json.
+// ReadArticleMeta loads <vaultDir>/<relDir>/meta.json or transparently reads a cold .vpack frame.
 func ReadArticleMeta(vaultDir, relDir string) (ArticleMeta, error) {
+	if IsColdPath(relDir) {
+		bundle, err := ReadColdBundle(vaultDir, relDir)
+		if err != nil {
+			return ArticleMeta{}, err
+		}
+		return bundle.Meta, nil
+	}
 	if !isSafeRelPath(relDir) {
 		return ArticleMeta{}, fmt.Errorf("unsafe vault relative path %q", relDir)
 	}
@@ -325,8 +332,9 @@ func ReadArticleMeta(vaultDir, relDir string) (ArticleMeta, error) {
 }
 
 // SyncArticleMeta atomically updates personal reading fields in <vaultDir>/<relDir>/meta.json.
+// Cold-tier articles stored inside immutable .vpack frames are skipped (metadata remains in meta.sqlite).
 func SyncArticleMeta(vaultDir string, a meta.Article) error {
-	if a.VaultRelPath == "" {
+	if a.VaultRelPath == "" || IsColdPath(a.VaultRelPath) {
 		return nil
 	}
 	if !isSafeRelPath(a.VaultRelPath) {
@@ -399,13 +407,28 @@ func SyncSiteMeta(vaultDir string, s meta.Site, groupName, groupIcon string) err
 	return writeJSONAtomic(vaultDir, siteJSON, sm)
 }
 
-// ReadArticleFile reads article.md or clean.html from a hot article directory.
+// ReadArticleFile reads article.md, clean.html, or meta.json from either a hot directory
+// or a cold seekable Zstd .vpack frame.
 func ReadArticleFile(vaultDir, relDir, filename string) ([]byte, error) {
-	if !isSafeRelPath(relDir) {
-		return nil, fmt.Errorf("unsafe vault relative path %q", relDir)
-	}
 	if filename != "article.md" && filename != "clean.html" && filename != "meta.json" {
 		return nil, fmt.Errorf("disallowed article filename %q", filename)
+	}
+	if IsColdPath(relDir) {
+		bundle, err := ReadColdBundle(vaultDir, relDir)
+		if err != nil {
+			return nil, err
+		}
+		switch filename {
+		case "article.md":
+			return []byte(bundle.ArticleMD), nil
+		case "clean.html":
+			return []byte(bundle.CleanHTML), nil
+		case "meta.json":
+			return json.MarshalIndent(bundle.Meta, "", "  ")
+		}
+	}
+	if !isSafeRelPath(relDir) {
+		return nil, fmt.Errorf("unsafe vault relative path %q", relDir)
 	}
 	return os.ReadFile(filepath.Join(vaultDir, filepath.FromSlash(relDir), filename))
 }
