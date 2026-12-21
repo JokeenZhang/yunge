@@ -1,0 +1,25 @@
+# Compiled binaries
+/yunge
+/yunge-*
+*.exe
+*.out
+*.test
+
+# Local runtime data and SQLite files
+data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.db-wal
+*.db-shm
+
+# Logs and coverage
+*.log
+coverage.txt
+coverage.html
+
+# OS and editor artifacts
+.DS_Store
+.idea/
+.vscode/

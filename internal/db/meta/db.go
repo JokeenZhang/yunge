@@ -1,0 +1,179 @@
+package meta
+
+import (
+	"context"
+	"database/sql"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+
+	_ "modernc.org/sqlite"
+)
+
+// ErrNotFound is returned when a requested entity does not exist.
+var ErrNotFound = errors.New("not found")
+
+// DB wraps dual SQLite connection pools for meta.sqlite:
+// a single-connection writer pool and a bounded reader pool.
+type DB struct {
+	path  string
+	write *sql.DB
+	read  *sql.DB
+}
+
+// Open initializes meta.sqlite with WAL mode, foreign keys, busy timeout,
+// bounded page cache, and runs idempotent schema migrations.
+func Open(path string) (*DB, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, fmt.Errorf("create meta db dir: %w", err)
+	}
+
+	writeDB, err := sql.Open("sqlite", buildDSN(path, true))
+	if err != nil {
+		return nil, fmt.Errorf("open meta write db: %w", err)
+	}
+	writeDB.SetMaxOpenConns(1)
+	writeDB.SetMaxIdleConns(1)
+
+	readDB, err := sql.Open("sqlite", buildDSN(path, false))
+	if err != nil {
+		_ = writeDB.Close()
+		return nil, fmt.Errorf("open meta read db: %w", err)
+	}
+	readDB.SetMaxOpenConns(4)
+	readDB.SetMaxIdleConns(4)
+
+	d := &DB{
+		path:  path,
+		write: writeDB,
+		read:  readDB,
+	}
+	if err := d.migrate(context.Background()); err != nil {
+		_ = d.Close()
+		return nil, err
+	}
+	return d, nil
+}
+
+// Close closes both read and write pools.
+func (d *DB) Close() error {
+	var firstErr error
+	if d.read != nil {
+		if err := d.read.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if d.write != nil {
+		if err := d.write.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// WritePool exposes the single-writer pool for transactions and tests.
+func (d *DB) WritePool() *sql.DB { return d.write }
+
+// ReadPool exposes the reader pool for tests and inspection.
+func (d *DB) ReadPool() *sql.DB { return d.read }
+
+func buildDSN(path string, writable bool) string {
+	params := url.Values{}
+	if writable {
+		params.Add("_pragma", "journal_mode(WAL)")
+		params.Add("_pragma", "synchronous(NORMAL)")
+		params.Add("_txlock", "immediate")
+	} else {
+		params.Add("mode", "ro")
+	}
+	params.Add("_pragma", "foreign_keys(ON)")
+	params.Add("_pragma", "busy_timeout(5000)")
+	// Cap SQLite page cache to ~16 MB per database to stay within memory budget.
+	params.Add("_pragma", "cache_size(-16000)")
+	params.Add("_pragma", "temp_store(MEMORY)")
+	return "file:" + filepath.ToSlash(path) + "?" + params.Encode()
+}
+
+func (d *DB) migrate(ctx context.Context) error {
+	var current int
+	if err := d.write.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&current); err != nil {
+		return fmt.Errorf("read schema version: %w", err)
+	}
+	for _, m := range schemaMigrations {
+		if m.version <= current {
+			continue
+		}
+		tx, err := d.write.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("begin migration v%d: %w", m.version, err)
+		}
+		if _, err := tx.ExecContext(ctx, m.sql); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("exec migration v%d: %w", m.version, err)
+		}
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", m.version)); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("set user_version v%d: %w", m.version, err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit migration v%d: %w", m.version, err)
+		}
+	}
+	return nil
+}
+
+// EncodeCursor encodes a (sortTime, id) keyset pagination cursor.
+func EncodeCursor(sortTime, id string) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(sortTime + "\x00" + id))
+}
+
+// DecodeCursor decodes a keyset pagination cursor into (sortTime, id).
+func DecodeCursor(raw string) (string, string, error) {
+	if raw == "" {
+		return "", "", nil
+	}
+	b, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		return "", "", fmt.Errorf("decode cursor: %w", err)
+	}
+	parts := strings.SplitN(string(b), "\x00", 2)
+	if len(parts) != 2 || parts[1] == "" {
+		return "", "", fmt.Errorf("invalid cursor format")
+	}
+	return parts[0], parts[1], nil
+}
+
+// ResetAll truncates all data tables inside a transaction (used by rebuild-index).
+func (d *DB) ResetAll(ctx context.Context) error {
+	tx, err := d.write.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin reset tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmts := []string{
+		`DELETE FROM article_tags`,
+		`DELETE FROM tags`,
+		`DELETE FROM article_blobs`,
+		`DELETE FROM blob_ingest_map`,
+		`DELETE FROM blobs`,
+		`DELETE FROM collection_articles`,
+		`DELETE FROM collections`,
+		`DELETE FROM discovery_candidates`,
+		`DELETE FROM crawl_jobs`,
+		`DELETE FROM host_rate_limits`,
+		`DELETE FROM articles`,
+		`DELETE FROM sites`,
+		`DELETE FROM site_groups`,
+	}
+	for _, s := range stmts {
+		if _, err := tx.ExecContext(ctx, s); err != nil {
+			return fmt.Errorf("reset table (%s): %w", s, err)
+		}
+	}
+	return tx.Commit()
+}

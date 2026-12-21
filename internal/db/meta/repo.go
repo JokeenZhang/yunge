@@ -1,0 +1,1261 @@
+package meta
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+)
+
+// CreateSiteGroup inserts a new blogger group.
+func (d *DB) CreateSiteGroup(ctx context.Context, name, icon string, sortOrder int) (SiteGroup, error) {
+	g := SiteGroup{
+		ID:        NewID(),
+		Name:      strings.TrimSpace(name),
+		Icon:      strings.TrimSpace(icon),
+		SortOrder: sortOrder,
+		CreatedAt: NowRFC3339(),
+	}
+	if g.Name == "" {
+		return g, fmt.Errorf("group name is required")
+	}
+	_, err := d.write.ExecContext(
+		ctx,
+		`INSERT INTO site_groups (id, name, icon, sort_order, created_at) VALUES (?, ?, ?, ?, ?)`,
+		g.ID, g.Name, g.Icon, g.SortOrder, g.CreatedAt,
+	)
+	if err != nil {
+		return g, fmt.Errorf("insert site group: %w", err)
+	}
+	return g, nil
+}
+
+// UpsertSiteGroup inserts or updates a site group with a known ID (used by rebuild-index).
+func (d *DB) UpsertSiteGroup(ctx context.Context, g SiteGroup) error {
+	if g.ID == "" {
+		g.ID = NewID()
+	}
+	if g.CreatedAt == "" {
+		g.CreatedAt = NowRFC3339()
+	}
+	_, err := d.write.ExecContext(
+		ctx,
+		`INSERT INTO site_groups (id, name, icon, sort_order, created_at)
+		 VALUES (?, ?, ?, ?, ?)
+		 ON CONFLICT(name) DO UPDATE SET icon = excluded.icon, sort_order = excluded.sort_order`,
+		g.ID, g.Name, g.Icon, g.SortOrder, g.CreatedAt,
+	)
+	return err
+}
+
+// ListSiteGroups returns all blogger groups ordered by sort_order then name.
+func (d *DB) ListSiteGroups(ctx context.Context) ([]SiteGroup, error) {
+	rows, err := d.read.QueryContext(
+		ctx,
+		`SELECT id, name, icon, sort_order, created_at FROM site_groups ORDER BY sort_order ASC, name ASC`,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list site groups: %w", err)
+	}
+	defer rows.Close()
+
+	var out []SiteGroup
+	for rows.Next() {
+		var g SiteGroup
+		if err := rows.Scan(&g.ID, &g.Name, &g.Icon, &g.SortOrder, &g.CreatedAt); err != nil {
+			return nil, fmt.Errorf("scan site group: %w", err)
+		}
+		out = append(out, g)
+	}
+	return out, rows.Err()
+}
+
+// GetSiteGroup returns a single group by ID.
+func (d *DB) GetSiteGroup(ctx context.Context, id string) (SiteGroup, error) {
+	var g SiteGroup
+	err := d.read.QueryRowContext(
+		ctx,
+		`SELECT id, name, icon, sort_order, created_at FROM site_groups WHERE id = ?`,
+		id,
+	).Scan(&g.ID, &g.Name, &g.Icon, &g.SortOrder, &g.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return g, ErrNotFound
+	}
+	return g, err
+}
+
+// GetSiteGroupByName returns a single group by exact name.
+func (d *DB) GetSiteGroupByName(ctx context.Context, name string) (SiteGroup, error) {
+	var g SiteGroup
+	err := d.read.QueryRowContext(
+		ctx,
+		`SELECT id, name, icon, sort_order, created_at FROM site_groups WHERE name = ?`,
+		name,
+	).Scan(&g.ID, &g.Name, &g.Icon, &g.SortOrder, &g.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return g, ErrNotFound
+	}
+	return g, err
+}
+
+// UpdateSiteGroup modifies group fields.
+func (d *DB) UpdateSiteGroup(ctx context.Context, id string, name, icon *string, sortOrder *int) (SiteGroup, error) {
+	g, err := d.GetSiteGroup(ctx, id)
+	if err != nil {
+		return g, err
+	}
+	if name != nil {
+		trimmed := strings.TrimSpace(*name)
+		if trimmed == "" {
+			return g, fmt.Errorf("group name cannot be empty")
+		}
+		g.Name = trimmed
+	}
+	if icon != nil {
+		g.Icon = strings.TrimSpace(*icon)
+	}
+	if sortOrder != nil {
+		g.SortOrder = *sortOrder
+	}
+	_, err = d.write.ExecContext(
+		ctx,
+		`UPDATE site_groups SET name = ?, icon = ?, sort_order = ? WHERE id = ?`,
+		g.Name, g.Icon, g.SortOrder, g.ID,
+	)
+	if err != nil {
+		return g, fmt.Errorf("update site group: %w", err)
+	}
+	return g, nil
+}
+
+// DeleteSiteGroup deletes a blogger group; member sites keep group_id = NULL.
+func (d *DB) DeleteSiteGroup(ctx context.Context, id string) error {
+	res, err := d.write.ExecContext(ctx, `DELETE FROM site_groups WHERE id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("delete site group: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// UpsertSite inserts a site or returns the existing row matched by site_key.
+func (d *DB) UpsertSite(ctx context.Context, s Site) (Site, error) {
+	if existing, err := d.GetSiteByKey(ctx, s.SiteKey); err == nil {
+		return existing, nil
+	} else if !errors.Is(err, ErrNotFound) {
+		return s, err
+	}
+
+	now := NowRFC3339()
+	if s.ID == "" {
+		s.ID = NewID()
+	}
+	if s.Mode == "" {
+		s.Mode = "adhoc"
+	}
+	if s.ConfigJSON == "" {
+		encoded, err := EncodeSiteConfig(s.Config)
+		if err != nil {
+			return s, err
+		}
+		s.ConfigJSON = encoded
+	}
+	if s.CreatedAt == "" {
+		s.CreatedAt = now
+	}
+	if s.UpdatedAt == "" {
+		s.UpdatedAt = now
+	}
+
+	_, err := d.write.ExecContext(
+		ctx,
+		`INSERT INTO sites (
+			id, site_key, host, group_id, title, description, base_url,
+			favicon_blob_sha256, mode, sort_order, config_json, sync_enabled,
+			last_discovered_at, sitemap_etag, sitemap_last_modified, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(site_key) DO NOTHING`,
+		s.ID, s.SiteKey, strings.ToLower(s.Host), nullIfEmpty(s.GroupID), s.Title, s.Description, s.BaseURL,
+		s.FaviconBlobSHA256, s.Mode, s.SortOrder, s.ConfigJSON, boolToInt(s.SyncEnabled),
+		nullIfEmpty(s.LastDiscoveredAt), nullIfEmpty(s.SitemapETag), nullIfEmpty(s.SitemapLastModified),
+		s.CreatedAt, s.UpdatedAt,
+	)
+	if err != nil {
+		return s, fmt.Errorf("insert site: %w", err)
+	}
+	return d.GetSiteByKey(ctx, s.SiteKey)
+}
+
+// ForceUpsertSite inserts or overwrites a site record (used by rebuild-index).
+func (d *DB) ForceUpsertSite(ctx context.Context, s Site) error {
+	now := NowRFC3339()
+	if s.ID == "" {
+		s.ID = NewID()
+	}
+	if s.Mode == "" {
+		s.Mode = "adhoc"
+	}
+	if s.ConfigJSON == "" {
+		encoded, err := EncodeSiteConfig(s.Config)
+		if err != nil {
+			return err
+		}
+		s.ConfigJSON = encoded
+	}
+	if s.CreatedAt == "" {
+		s.CreatedAt = now
+	}
+	if s.UpdatedAt == "" {
+		s.UpdatedAt = now
+	}
+	_, err := d.write.ExecContext(
+		ctx,
+		`INSERT INTO sites (
+			id, site_key, host, group_id, title, description, base_url,
+			favicon_blob_sha256, mode, sort_order, config_json, sync_enabled,
+			created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(site_key) DO UPDATE SET
+			host = excluded.host,
+			group_id = excluded.group_id,
+			title = excluded.title,
+			description = excluded.description,
+			base_url = excluded.base_url,
+			favicon_blob_sha256 = excluded.favicon_blob_sha256,
+			mode = excluded.mode,
+			sort_order = excluded.sort_order,
+			config_json = excluded.config_json,
+			sync_enabled = excluded.sync_enabled,
+			updated_at = excluded.updated_at`,
+		s.ID, s.SiteKey, strings.ToLower(s.Host), nullIfEmpty(s.GroupID), s.Title, s.Description, s.BaseURL,
+		s.FaviconBlobSHA256, s.Mode, s.SortOrder, s.ConfigJSON, boolToInt(s.SyncEnabled),
+		s.CreatedAt, s.UpdatedAt,
+	)
+	return err
+}
+
+// GetSite fetches a site by ID along with article counts.
+func (d *DB) GetSite(ctx context.Context, id string) (Site, error) {
+	const q = `
+SELECT
+	s.id, s.site_key, s.host, COALESCE(s.group_id, ''), s.title, s.description,
+	s.base_url, s.favicon_blob_sha256, s.mode, s.sort_order, s.config_json,
+	s.sync_enabled, COALESCE(s.last_discovered_at, ''), COALESCE(s.sitemap_etag, ''),
+	COALESCE(s.sitemap_last_modified, ''), s.created_at, s.updated_at,
+	(SELECT COUNT(*) FROM articles a WHERE a.site_id = s.id) AS article_count,
+	(SELECT COUNT(*) FROM articles a WHERE a.site_id = s.id AND a.origin_status IN ('dead_404', 'dead_dns')) AS dead_count
+FROM sites s
+WHERE s.id = ?`
+	return scanSiteRow(d.read.QueryRowContext(ctx, q, id))
+}
+
+// GetSiteByKey fetches a site by its directory key.
+func (d *DB) GetSiteByKey(ctx context.Context, siteKey string) (Site, error) {
+	const q = `
+SELECT
+	s.id, s.site_key, s.host, COALESCE(s.group_id, ''), s.title, s.description,
+	s.base_url, s.favicon_blob_sha256, s.mode, s.sort_order, s.config_json,
+	s.sync_enabled, COALESCE(s.last_discovered_at, ''), COALESCE(s.sitemap_etag, ''),
+	COALESCE(s.sitemap_last_modified, ''), s.created_at, s.updated_at,
+	(SELECT COUNT(*) FROM articles a WHERE a.site_id = s.id) AS article_count,
+	(SELECT COUNT(*) FROM articles a WHERE a.site_id = s.id AND a.origin_status IN ('dead_404', 'dead_dns')) AS dead_count
+FROM sites s
+WHERE s.site_key = ?`
+	return scanSiteRow(d.read.QueryRowContext(ctx, q, siteKey))
+}
+
+// ListSites returns all sites ordered by sort_order then title.
+func (d *DB) ListSites(ctx context.Context, modeFilter string) ([]Site, error) {
+	base := `
+SELECT
+	s.id, s.site_key, s.host, COALESCE(s.group_id, ''), s.title, s.description,
+	s.base_url, s.favicon_blob_sha256, s.mode, s.sort_order, s.config_json,
+	s.sync_enabled, COALESCE(s.last_discovered_at, ''), COALESCE(s.sitemap_etag, ''),
+	COALESCE(s.sitemap_last_modified, ''), s.created_at, s.updated_at,
+	(SELECT COUNT(*) FROM articles a WHERE a.site_id = s.id) AS article_count,
+	(SELECT COUNT(*) FROM articles a WHERE a.site_id = s.id AND a.origin_status IN ('dead_404', 'dead_dns')) AS dead_count
+FROM sites s`
+	var args []any
+	if modeFilter != "" {
+		base += ` WHERE s.mode = ?`
+		args = append(args, modeFilter)
+	}
+	base += ` ORDER BY s.sort_order ASC, s.title ASC, s.site_key ASC`
+
+	rows, err := d.read.QueryContext(ctx, base, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list sites: %w", err)
+	}
+	defer rows.Close()
+
+	var out []Site
+	for rows.Next() {
+		s, err := scanSiteRows(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// SitePatch holds optional updates to a site record.
+type SitePatch struct {
+	GroupID     *string
+	Title       *string
+	Description *string
+	Mode        *string
+	SortOrder   *int
+	Config      *SiteConfig
+	SyncEnabled *bool
+}
+
+// UpdateSite applies partial updates to a site record.
+func (d *DB) UpdateSite(ctx context.Context, id string, patch SitePatch) (Site, error) {
+	s, err := d.GetSite(ctx, id)
+	if err != nil {
+		return s, err
+	}
+	if patch.GroupID != nil {
+		s.GroupID = strings.TrimSpace(*patch.GroupID)
+	}
+	if patch.Title != nil {
+		s.Title = strings.TrimSpace(*patch.Title)
+	}
+	if patch.Description != nil {
+		s.Description = strings.TrimSpace(*patch.Description)
+	}
+	if patch.Mode != nil {
+		if *patch.Mode != "adhoc" && *patch.Mode != "tracked" {
+			return s, fmt.Errorf("invalid site mode %q", *patch.Mode)
+		}
+		s.Mode = *patch.Mode
+	}
+	if patch.SortOrder != nil {
+		s.SortOrder = *patch.SortOrder
+	}
+	if patch.Config != nil {
+		encoded, err := EncodeSiteConfig(*patch.Config)
+		if err != nil {
+			return s, err
+		}
+		s.Config = *patch.Config
+		s.ConfigJSON = encoded
+	}
+	if patch.SyncEnabled != nil {
+		s.SyncEnabled = *patch.SyncEnabled
+	}
+	s.UpdatedAt = NowRFC3339()
+
+	_, err = d.write.ExecContext(
+		ctx,
+		`UPDATE sites
+		 SET group_id = ?, title = ?, description = ?, mode = ?, sort_order = ?,
+		     config_json = ?, sync_enabled = ?, updated_at = ?
+		 WHERE id = ?`,
+		nullIfEmpty(s.GroupID), s.Title, s.Description, s.Mode, s.SortOrder,
+		s.ConfigJSON, boolToInt(s.SyncEnabled), s.UpdatedAt, s.ID,
+	)
+	if err != nil {
+		return s, fmt.Errorf("update site: %w", err)
+	}
+	return s, nil
+}
+
+func scanSiteRow(row *sql.Row) (Site, error) {
+	var s Site
+	var syncInt int
+	err := row.Scan(
+		&s.ID, &s.SiteKey, &s.Host, &s.GroupID, &s.Title, &s.Description,
+		&s.BaseURL, &s.FaviconBlobSHA256, &s.Mode, &s.SortOrder, &s.ConfigJSON,
+		&syncInt, &s.LastDiscoveredAt, &s.SitemapETag, &s.SitemapLastModified,
+		&s.CreatedAt, &s.UpdatedAt, &s.ArticleCount, &s.OriginDeadCount,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return s, ErrNotFound
+	}
+	if err != nil {
+		return s, err
+	}
+	s.SyncEnabled = syncInt != 0
+	s.Config = ParseSiteConfig(s.ConfigJSON)
+	return s, nil
+}
+
+func scanSiteRows(rows *sql.Rows) (Site, error) {
+	var s Site
+	var syncInt int
+	err := rows.Scan(
+		&s.ID, &s.SiteKey, &s.Host, &s.GroupID, &s.Title, &s.Description,
+		&s.BaseURL, &s.FaviconBlobSHA256, &s.Mode, &s.SortOrder, &s.ConfigJSON,
+		&syncInt, &s.LastDiscoveredAt, &s.SitemapETag, &s.SitemapLastModified,
+		&s.CreatedAt, &s.UpdatedAt, &s.ArticleCount, &s.OriginDeadCount,
+	)
+	if err != nil {
+		return s, err
+	}
+	s.SyncEnabled = syncInt != 0
+	s.Config = ParseSiteConfig(s.ConfigJSON)
+	return s, nil
+}
+
+// UpsertArticle inserts or updates an article keyed by url_hash.
+func (d *DB) UpsertArticle(ctx context.Context, a Article) (Article, error) {
+	now := NowRFC3339()
+	if a.ID == "" {
+		a.ID = NewID()
+	}
+	if a.ReadStatus == "" {
+		a.ReadStatus = "unread"
+	}
+	if a.ArchiveStatus == "" {
+		a.ArchiveStatus = "pending"
+	}
+	if a.IngestSource == "" {
+		a.IngestSource = "manual"
+	}
+	if a.OriginStatus == "" {
+		a.OriginStatus = "unknown"
+	}
+	if a.StorageTier == "" {
+		a.StorageTier = "hot"
+	}
+	if a.CreatedAt == "" {
+		a.CreatedAt = now
+	}
+	if a.UpdatedAt == "" {
+		a.UpdatedAt = now
+	}
+
+	_, err := d.write.ExecContext(
+		ctx,
+		`INSERT INTO articles (
+			id, site_id, original_url, canonical_url, url_hash, title, author, excerpt,
+			published_at, word_count, is_starred, read_status, user_note, archive_status,
+			capture_engine, ingest_source, origin_status, origin_last_checked_at,
+			storage_tier, vault_rel_path, content_sha256, total_size_bytes,
+			fts_indexed, archived_at, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(url_hash) DO UPDATE SET
+			title = excluded.title,
+			author = excluded.author,
+			excerpt = excluded.excerpt,
+			published_at = COALESCE(excluded.published_at, articles.published_at),
+			word_count = excluded.word_count,
+			archive_status = excluded.archive_status,
+			capture_engine = excluded.capture_engine,
+			origin_status = excluded.origin_status,
+			origin_last_checked_at = COALESCE(excluded.origin_last_checked_at, articles.origin_last_checked_at),
+			vault_rel_path = excluded.vault_rel_path,
+			content_sha256 = excluded.content_sha256,
+			total_size_bytes = excluded.total_size_bytes,
+			fts_indexed = excluded.fts_indexed,
+			archived_at = COALESCE(excluded.archived_at, articles.archived_at),
+			updated_at = excluded.updated_at`,
+		a.ID, a.SiteID, a.OriginalURL, a.CanonicalURL, a.URLHash, a.Title, a.Author, a.Excerpt,
+		nullIfEmpty(a.PublishedAt), a.WordCount, boolToInt(a.IsStarred), a.ReadStatus, a.UserNote,
+		a.ArchiveStatus, a.CaptureEngine, a.IngestSource, a.OriginStatus, nullIfEmpty(a.OriginLastCheckedAt),
+		a.StorageTier, a.VaultRelPath, a.ContentSHA256, a.TotalSizeBytes,
+		boolToInt(a.FTSIndexed), nullIfEmpty(a.ArchivedAt), a.CreatedAt, a.UpdatedAt,
+	)
+	if err != nil {
+		return a, fmt.Errorf("upsert article: %w", err)
+	}
+	return d.GetArticleByURLHash(ctx, a.URLHash)
+}
+
+// GetArticle fetches an article with joined site info, tags, and collections.
+func (d *DB) GetArticle(ctx context.Context, id string) (Article, error) {
+	const q = `
+SELECT
+	a.id, a.site_id, s.site_key, s.host, s.title,
+	a.original_url, a.canonical_url, a.url_hash, a.title, a.author, a.excerpt,
+	COALESCE(a.published_at, ''), a.word_count, a.is_starred, a.read_status, a.user_note,
+	a.archive_status, a.capture_engine, a.ingest_source, a.origin_status,
+	COALESCE(a.origin_last_checked_at, ''), a.storage_tier, a.vault_rel_path,
+	a.content_sha256, a.total_size_bytes, a.fts_indexed,
+	COALESCE(a.archived_at, ''), a.created_at, a.updated_at
+FROM articles a
+JOIN sites s ON s.id = a.site_id
+WHERE a.id = ?`
+	art, err := scanArticleRow(d.read.QueryRowContext(ctx, q, id))
+	if err != nil {
+		return art, err
+	}
+	if err := d.hydrateArticleRelations(ctx, &art); err != nil {
+		return art, err
+	}
+	return art, nil
+}
+
+// GetArticleByURLHash fetches an article by its SHA-256 canonical URL hash.
+func (d *DB) GetArticleByURLHash(ctx context.Context, urlHash string) (Article, error) {
+	var id string
+	err := d.read.QueryRowContext(ctx, `SELECT id FROM articles WHERE url_hash = ?`, urlHash).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Article{}, ErrNotFound
+	}
+	if err != nil {
+		return Article{}, err
+	}
+	return d.GetArticle(ctx, id)
+}
+
+func (d *DB) hydrateArticleRelations(ctx context.Context, a *Article) error {
+	tags, err := d.ListArticleTags(ctx, a.ID)
+	if err != nil {
+		return err
+	}
+	a.Tags = tags
+
+	rows, err := d.read.QueryContext(
+		ctx,
+		`SELECT c.id, c.name
+		 FROM collections c
+		 JOIN collection_articles ca ON ca.collection_id = c.id
+		 WHERE ca.article_id = ?
+		 ORDER BY c.sort_order ASC, c.name ASC`,
+		a.ID,
+	)
+	if err != nil {
+		return fmt.Errorf("list article collections: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid, cname string
+		if err := rows.Scan(&cid, &cname); err != nil {
+			return err
+		}
+		a.CollectionIDs = append(a.CollectionIDs, cid)
+		a.CollectionNames = append(a.CollectionNames, cname)
+	}
+	return rows.Err()
+}
+
+// ArticlePatch holds optional user-editable fields on an article.
+type ArticlePatch struct {
+	IsStarred     *bool
+	ReadStatus    *string
+	UserNote      *string
+	Tags          *[]string
+	CollectionIDs *[]string
+}
+
+// UpdateArticle updates personal reading fields, tags, and collections atomically.
+func (d *DB) UpdateArticle(ctx context.Context, id string, patch ArticlePatch) (Article, error) {
+	art, err := d.GetArticle(ctx, id)
+	if err != nil {
+		return art, err
+	}
+	if patch.IsStarred != nil {
+		art.IsStarred = *patch.IsStarred
+	}
+	if patch.ReadStatus != nil {
+		switch *patch.ReadStatus {
+		case "unread", "reading", "read":
+			art.ReadStatus = *patch.ReadStatus
+		default:
+			return art, fmt.Errorf("invalid read_status %q", *patch.ReadStatus)
+		}
+	}
+	if patch.UserNote != nil {
+		art.UserNote = *patch.UserNote
+	}
+	now := NowRFC3339()
+
+	tx, err := d.write.BeginTx(ctx, nil)
+	if err != nil {
+		return art, fmt.Errorf("begin article update tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(
+		ctx,
+		`UPDATE articles
+		 SET is_starred = ?, read_status = ?, user_note = ?, fts_indexed = ?, updated_at = ?
+		 WHERE id = ?`,
+		boolToInt(art.IsStarred), art.ReadStatus, art.UserNote,
+		boolToInt(art.FTSIndexed && patch.Tags == nil), now, id,
+	); err != nil {
+		return art, fmt.Errorf("update article row: %w", err)
+	}
+
+	if patch.Tags != nil {
+		if err := replaceArticleTagsTx(ctx, tx, id, *patch.Tags); err != nil {
+			return art, err
+		}
+	}
+	if patch.CollectionIDs != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM collection_articles WHERE article_id = ?`, id); err != nil {
+			return art, fmt.Errorf("clear article collections: %w", err)
+		}
+		for i, cid := range *patch.CollectionIDs {
+			cid = strings.TrimSpace(cid)
+			if cid == "" {
+				continue
+			}
+			if _, err := tx.ExecContext(
+				ctx,
+				`INSERT OR IGNORE INTO collection_articles (collection_id, article_id, sort_order, added_at)
+				 VALUES (?, ?, ?, ?)`,
+				cid, id, i, now,
+			); err != nil {
+				return art, fmt.Errorf("insert article collection: %w", err)
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return art, fmt.Errorf("commit article update tx: %w", err)
+	}
+	return d.GetArticle(ctx, id)
+}
+
+// ListArticles executes a keyset-paginated article query ordered by COALESCE(published_at, created_at) DESC, id DESC.
+func (d *DB) ListArticles(ctx context.Context, f ArticleFilter) (ArticleListPage, error) {
+	if f.Limit <= 0 || f.Limit > 100 {
+		f.Limit = 25
+	}
+
+	var where []string
+	var args []any
+
+	if f.SiteID != "" {
+		where = append(where, "a.site_id = ?")
+		args = append(args, f.SiteID)
+	}
+	if f.GroupID != "" {
+		where = append(where, "s.group_id = ?")
+		args = append(args, f.GroupID)
+	}
+	if f.CollectionID != "" {
+		where = append(where, "EXISTS (SELECT 1 FROM collection_articles ca WHERE ca.article_id = a.id AND ca.collection_id = ?)")
+		args = append(args, f.CollectionID)
+	}
+	if f.Tag != "" {
+		where = append(where, "EXISTS (SELECT 1 FROM article_tags atg JOIN tags t ON t.id = atg.tag_id WHERE atg.article_id = a.id AND t.name = ? COLLATE NOCASE)")
+		args = append(args, f.Tag)
+	}
+	if f.Mode != "" {
+		where = append(where, "s.mode = ?")
+		args = append(args, f.Mode)
+	}
+	if f.IsStarred != nil {
+		where = append(where, "a.is_starred = ?")
+		args = append(args, boolToInt(*f.IsStarred))
+	}
+	if f.ReadStatus != "" {
+		where = append(where, "a.read_status = ?")
+		args = append(args, f.ReadStatus)
+	}
+	if f.OriginDead {
+		where = append(where, "a.origin_status IN ('dead_404', 'dead_dns')")
+	} else if f.OriginStatus != "" {
+		where = append(where, "a.origin_status = ?")
+		args = append(args, f.OriginStatus)
+	}
+	if f.NeedsManual {
+		where = append(where, "a.archive_status IN ('needs_manual', 'failed')")
+	} else if f.ArchiveStatus != "" {
+		where = append(where, "a.archive_status = ?")
+		args = append(args, f.ArchiveStatus)
+	}
+	if f.QueryLike != "" {
+		pat := "%" + escapeLike(strings.TrimSpace(f.QueryLike)) + "%"
+		where = append(where, `(a.title LIKE ? ESCAPE '\' OR EXISTS (SELECT 1 FROM article_tags atg JOIN tags t ON t.id = atg.tag_id WHERE atg.article_id = a.id AND t.name LIKE ? ESCAPE '\'))`)
+		args = append(args, pat, pat)
+	}
+	if f.CursorTime != "" && f.CursorID != "" {
+		where = append(where, "(COALESCE(a.published_at, a.created_at) < ? OR (COALESCE(a.published_at, a.created_at) = ? AND a.id < ?))")
+		args = append(args, f.CursorTime, f.CursorTime, f.CursorID)
+	}
+
+	var sb strings.Builder
+	sb.WriteString(`
+SELECT
+	a.id, a.site_id, s.site_key, s.host, s.title,
+	a.original_url, a.canonical_url, a.url_hash, a.title, a.author, a.excerpt,
+	COALESCE(a.published_at, ''), a.word_count, a.is_starred, a.read_status, a.user_note,
+	a.archive_status, a.capture_engine, a.ingest_source, a.origin_status,
+	COALESCE(a.origin_last_checked_at, ''), a.storage_tier, a.vault_rel_path,
+	a.content_sha256, a.total_size_bytes, a.fts_indexed,
+	COALESCE(a.archived_at, ''), a.created_at, a.updated_at,
+	COALESCE(a.published_at, a.created_at) AS sort_time
+FROM articles a
+JOIN sites s ON s.id = a.site_id`)
+	if len(where) > 0 {
+		sb.WriteString(" WHERE ")
+		sb.WriteString(strings.Join(where, " AND "))
+	}
+	sb.WriteString(" ORDER BY sort_time DESC, a.id DESC LIMIT ?")
+	args = append(args, f.Limit+1)
+
+	rows, err := d.read.QueryContext(ctx, sb.String(), args...)
+	if err != nil {
+		return ArticleListPage{}, fmt.Errorf("list articles: %w", err)
+	}
+	defer rows.Close()
+
+	var items []Article
+	var lastSortTime string
+	for rows.Next() {
+		var a Article
+		var starredInt, ftsInt int
+		var sortTime string
+		err := rows.Scan(
+			&a.ID, &a.SiteID, &a.SiteKey, &a.SiteHost, &a.SiteTitle,
+			&a.OriginalURL, &a.CanonicalURL, &a.URLHash, &a.Title, &a.Author, &a.Excerpt,
+			&a.PublishedAt, &a.WordCount, &starredInt, &a.ReadStatus, &a.UserNote,
+			&a.ArchiveStatus, &a.CaptureEngine, &a.IngestSource, &a.OriginStatus,
+			&a.OriginLastCheckedAt, &a.StorageTier, &a.VaultRelPath,
+			&a.ContentSHA256, &a.TotalSizeBytes, &ftsInt,
+			&a.ArchivedAt, &a.CreatedAt, &a.UpdatedAt, &sortTime,
+		)
+		if err != nil {
+			return ArticleListPage{}, fmt.Errorf("scan article: %w", err)
+		}
+		a.IsStarred = starredInt != 0
+		a.FTSIndexed = ftsInt != 0
+		items = append(items, a)
+		lastSortTime = sortTime
+	}
+	if err := rows.Err(); err != nil {
+		return ArticleListPage{}, err
+	}
+
+	page := ArticleListPage{}
+	if len(items) > f.Limit {
+		page.HasMore = true
+		items = items[:f.Limit]
+		// Recompute sort time of the actual last returned item.
+		last := items[len(items)-1]
+		lastST := last.PublishedAt
+		if lastST == "" {
+			lastST = last.CreatedAt
+		}
+		page.NextCursor = EncodeCursor(lastST, last.ID)
+	} else {
+		_ = lastSortTime
+	}
+	page.Items = items
+	return page, nil
+}
+
+// GetArticlesByIDs loads articles preserving caller order.
+func (d *DB) GetArticlesByIDs(ctx context.Context, ids []string) ([]Article, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	placeholders := strings.Repeat("?,", len(ids))
+	placeholders = placeholders[:len(placeholders)-1]
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	q := fmt.Sprintf(`
+SELECT
+	a.id, a.site_id, s.site_key, s.host, s.title,
+	a.original_url, a.canonical_url, a.url_hash, a.title, a.author, a.excerpt,
+	COALESCE(a.published_at, ''), a.word_count, a.is_starred, a.read_status, a.user_note,
+	a.archive_status, a.capture_engine, a.ingest_source, a.origin_status,
+	COALESCE(a.origin_last_checked_at, ''), a.storage_tier, a.vault_rel_path,
+	a.content_sha256, a.total_size_bytes, a.fts_indexed,
+	COALESCE(a.archived_at, ''), a.created_at, a.updated_at
+FROM articles a
+JOIN sites s ON s.id = a.site_id
+WHERE a.id IN (%s)`, placeholders)
+
+	rows, err := d.read.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	byID := make(map[string]Article, len(ids))
+	for rows.Next() {
+		a, err := scanArticleRows(rows)
+		if err != nil {
+			return nil, err
+		}
+		byID[a.ID] = a
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	out := make([]Article, 0, len(byID))
+	for _, id := range ids {
+		if a, ok := byID[id]; ok {
+			out = append(out, a)
+		}
+	}
+	return out, nil
+}
+
+// ListPendingFTSArticles returns archived articles waiting to be indexed into search.sqlite.
+func (d *DB) ListPendingFTSArticles(ctx context.Context, limit int) ([]Article, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := d.read.QueryContext(
+		ctx,
+		`SELECT
+			a.id, a.site_id, s.site_key, s.host, s.title,
+			a.original_url, a.canonical_url, a.url_hash, a.title, a.author, a.excerpt,
+			COALESCE(a.published_at, ''), a.word_count, a.is_starred, a.read_status, a.user_note,
+			a.archive_status, a.capture_engine, a.ingest_source, a.origin_status,
+			COALESCE(a.origin_last_checked_at, ''), a.storage_tier, a.vault_rel_path,
+			a.content_sha256, a.total_size_bytes, a.fts_indexed,
+			COALESCE(a.archived_at, ''), a.created_at, a.updated_at
+		 FROM articles a
+		 JOIN sites s ON s.id = a.site_id
+		 WHERE a.fts_indexed = 0 AND a.vault_rel_path != ''
+		 ORDER BY a.updated_at ASC
+		 LIMIT ?`,
+		limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []Article
+	for rows.Next() {
+		a, err := scanArticleRows(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		tags, err := d.ListArticleTags(ctx, out[i].ID)
+		if err != nil {
+			return nil, err
+		}
+		out[i].Tags = tags
+	}
+	return out, nil
+}
+
+// MarkArticleFTSIndexed sets fts_indexed = 1 for the given article.
+func (d *DB) MarkArticleFTSIndexed(ctx context.Context, id string) error {
+	_, err := d.write.ExecContext(ctx, `UPDATE articles SET fts_indexed = 1 WHERE id = ?`, id)
+	return err
+}
+
+// SetArticleTags replaces all tags on an article.
+func (d *DB) SetArticleTags(ctx context.Context, articleID string, tags []string) error {
+	tx, err := d.write.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := replaceArticleTagsTx(ctx, tx, articleID, tags); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func replaceArticleTagsTx(ctx context.Context, tx *sql.Tx, articleID string, tags []string) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM article_tags WHERE article_id = ?`, articleID); err != nil {
+		return fmt.Errorf("clear article tags: %w", err)
+	}
+	seen := make(map[string]struct{}, len(tags))
+	for _, raw := range tags {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			continue
+		}
+		lower := strings.ToLower(name)
+		if _, dup := seen[lower]; dup {
+			continue
+		}
+		seen[lower] = struct{}{}
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO tags (name) VALUES (?)`, name); err != nil {
+			return fmt.Errorf("insert tag %q: %w", name, err)
+		}
+		var tagID int64
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM tags WHERE name = ? COLLATE NOCASE`, name).Scan(&tagID); err != nil {
+			return fmt.Errorf("lookup tag %q: %w", name, err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO article_tags (article_id, tag_id) VALUES (?, ?)`, articleID, tagID); err != nil {
+			return fmt.Errorf("link article tag: %w", err)
+		}
+	}
+	return nil
+}
+
+// ListArticleTags returns tag names associated with an article.
+func (d *DB) ListArticleTags(ctx context.Context, articleID string) ([]string, error) {
+	rows, err := d.read.QueryContext(
+		ctx,
+		`SELECT t.name
+		 FROM tags t
+		 JOIN article_tags atg ON atg.tag_id = t.id
+		 WHERE atg.article_id = ?
+		 ORDER BY t.name ASC`,
+		articleID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		out = append(out, name)
+	}
+	return out, rows.Err()
+}
+
+// ListTags returns all tags with their article counts.
+func (d *DB) ListTags(ctx context.Context) ([]TagSummary, error) {
+	rows, err := d.read.QueryContext(
+		ctx,
+		`SELECT t.id, t.name, COUNT(atg.article_id) AS cnt
+		 FROM tags t
+		 LEFT JOIN article_tags atg ON atg.tag_id = t.id
+		 GROUP BY t.id
+		 HAVING cnt > 0
+		 ORDER BY cnt DESC, t.name ASC`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []TagSummary
+	for rows.Next() {
+		var ts TagSummary
+		if err := rows.Scan(&ts.ID, &ts.Name, &ts.ArticleCount); err != nil {
+			return nil, err
+		}
+		out = append(out, ts)
+	}
+	return out, rows.Err()
+}
+
+// CreateCollection creates a cross-site topic collection.
+func (d *DB) CreateCollection(ctx context.Context, name, description string, sortOrder int) (Collection, error) {
+	now := NowRFC3339()
+	c := Collection{
+		ID:          NewID(),
+		Name:        strings.TrimSpace(name),
+		Description: strings.TrimSpace(description),
+		SortOrder:   sortOrder,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	if c.Name == "" {
+		return c, fmt.Errorf("collection name is required")
+	}
+	_, err := d.write.ExecContext(
+		ctx,
+		`INSERT INTO collections (id, name, description, sort_order, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?)`,
+		c.ID, c.Name, c.Description, c.SortOrder, c.CreatedAt, c.UpdatedAt,
+	)
+	if err != nil {
+		return c, fmt.Errorf("insert collection: %w", err)
+	}
+	return c, nil
+}
+
+// EnsureCollection returns an existing collection by name or creates it.
+func (d *DB) EnsureCollection(ctx context.Context, name string) (Collection, error) {
+	name = strings.TrimSpace(name)
+	var c Collection
+	err := d.read.QueryRowContext(
+		ctx,
+		`SELECT id, name, description, sort_order, created_at, updated_at FROM collections WHERE name = ?`,
+		name,
+	).Scan(&c.ID, &c.Name, &c.Description, &c.SortOrder, &c.CreatedAt, &c.UpdatedAt)
+	if err == nil {
+		return c, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return c, err
+	}
+	return d.CreateCollection(ctx, name, "", 0)
+}
+
+// GetCollection returns a collection with its article count.
+func (d *DB) GetCollection(ctx context.Context, id string) (Collection, error) {
+	var c Collection
+	err := d.read.QueryRowContext(
+		ctx,
+		`SELECT c.id, c.name, c.description, c.sort_order, c.created_at, c.updated_at,
+		        (SELECT COUNT(*) FROM collection_articles ca WHERE ca.collection_id = c.id)
+		 FROM collections c WHERE c.id = ?`,
+		id,
+	).Scan(&c.ID, &c.Name, &c.Description, &c.SortOrder, &c.CreatedAt, &c.UpdatedAt, &c.ArticleCount)
+	if errors.Is(err, sql.ErrNoRows) {
+		return c, ErrNotFound
+	}
+	return c, err
+}
+
+// ListCollections returns all topic collections ordered by sort_order then name.
+func (d *DB) ListCollections(ctx context.Context) ([]Collection, error) {
+	rows, err := d.read.QueryContext(
+		ctx,
+		`SELECT c.id, c.name, c.description, c.sort_order, c.created_at, c.updated_at,
+		        (SELECT COUNT(*) FROM collection_articles ca WHERE ca.collection_id = c.id)
+		 FROM collections c
+		 ORDER BY c.sort_order ASC, c.name ASC`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Collection
+	for rows.Next() {
+		var c Collection
+		if err := rows.Scan(&c.ID, &c.Name, &c.Description, &c.SortOrder, &c.CreatedAt, &c.UpdatedAt, &c.ArticleCount); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// UpdateCollection updates a topic collection.
+func (d *DB) UpdateCollection(ctx context.Context, id string, name, description *string, sortOrder *int) (Collection, error) {
+	c, err := d.GetCollection(ctx, id)
+	if err != nil {
+		return c, err
+	}
+	if name != nil {
+		trimmed := strings.TrimSpace(*name)
+		if trimmed == "" {
+			return c, fmt.Errorf("collection name cannot be empty")
+		}
+		c.Name = trimmed
+	}
+	if description != nil {
+		c.Description = strings.TrimSpace(*description)
+	}
+	if sortOrder != nil {
+		c.SortOrder = *sortOrder
+	}
+	c.UpdatedAt = NowRFC3339()
+	_, err = d.write.ExecContext(
+		ctx,
+		`UPDATE collections SET name = ?, description = ?, sort_order = ?, updated_at = ? WHERE id = ?`,
+		c.Name, c.Description, c.SortOrder, c.UpdatedAt, c.ID,
+	)
+	return c, err
+}
+
+// DeleteCollection removes a collection and its membership rows.
+func (d *DB) DeleteCollection(ctx context.Context, id string) error {
+	res, err := d.write.ExecContext(ctx, `DELETE FROM collections WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// AddArticleToCollection links an article to a collection.
+func (d *DB) AddArticleToCollection(ctx context.Context, collectionID, articleID string) error {
+	_, err := d.write.ExecContext(
+		ctx,
+		`INSERT OR IGNORE INTO collection_articles (collection_id, article_id, sort_order, added_at)
+		 VALUES (?, ?, 0, ?)`,
+		collectionID, articleID, NowRFC3339(),
+	)
+	return err
+}
+
+// RemoveArticleFromCollection unlinks an article from a collection.
+func (d *DB) RemoveArticleFromCollection(ctx context.Context, collectionID, articleID string) error {
+	_, err := d.write.ExecContext(
+		ctx,
+		`DELETE FROM collection_articles WHERE collection_id = ? AND article_id = ?`,
+		collectionID, articleID,
+	)
+	return err
+}
+
+// LookupBlobByRawSHA256 returns an existing blob matched via blob_ingest_map.
+func (d *DB) LookupBlobByRawSHA256(ctx context.Context, rawSHA256 string) (Blob, error) {
+	var b Blob
+	err := d.read.QueryRowContext(
+		ctx,
+		`SELECT b.sha256, b.mime_type, b.ext, b.size_bytes, b.orig_bytes,
+		        COALESCE(b.width, 0), COALESCE(b.height, 0), b.created_at
+		 FROM blob_ingest_map m
+		 JOIN blobs b ON b.sha256 = m.blob_sha256
+		 WHERE m.raw_sha256 = ?`,
+		rawSHA256,
+	).Scan(&b.SHA256, &b.MimeType, &b.Ext, &b.SizeBytes, &b.OrigBytes, &b.Width, &b.Height, &b.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return b, ErrNotFound
+	}
+	return b, err
+}
+
+// GetBlob fetches a blob row by final content SHA-256.
+func (d *DB) GetBlob(ctx context.Context, sha256 string) (Blob, error) {
+	var b Blob
+	err := d.read.QueryRowContext(
+		ctx,
+		`SELECT sha256, mime_type, ext, size_bytes, orig_bytes, COALESCE(width, 0), COALESCE(height, 0), created_at
+		 FROM blobs WHERE sha256 = ?`,
+		sha256,
+	).Scan(&b.SHA256, &b.MimeType, &b.Ext, &b.SizeBytes, &b.OrigBytes, &b.Width, &b.Height, &b.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return b, ErrNotFound
+	}
+	return b, err
+}
+
+// UpsertBlob records a blob and optionally registers a raw_sha256 -> blob_sha256 shortcut.
+func (d *DB) UpsertBlob(ctx context.Context, b Blob, rawSHA256 string) error {
+	if b.CreatedAt == "" {
+		b.CreatedAt = NowRFC3339()
+	}
+	tx, err := d.write.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(
+		ctx,
+		`INSERT INTO blobs (sha256, mime_type, ext, size_bytes, orig_bytes, width, height, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(sha256) DO NOTHING`,
+		b.SHA256, b.MimeType, b.Ext, b.SizeBytes, b.OrigBytes, b.Width, b.Height, b.CreatedAt,
+	); err != nil {
+		return fmt.Errorf("upsert blob: %w", err)
+	}
+	if rawSHA256 != "" {
+		if _, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO blob_ingest_map (raw_sha256, blob_sha256, created_at)
+			 VALUES (?, ?, ?)
+			 ON CONFLICT(raw_sha256) DO NOTHING`,
+			rawSHA256, b.SHA256, b.CreatedAt,
+		); err != nil {
+			return fmt.Errorf("upsert blob ingest map: %w", err)
+		}
+	}
+	return tx.Commit()
+}
+
+// ReplaceArticleBlobs replaces the blob references for an article.
+func (d *DB) ReplaceArticleBlobs(ctx context.Context, articleID string, refs []ArticleBlobRef) error {
+	tx, err := d.write.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM article_blobs WHERE article_id = ?`, articleID); err != nil {
+		return err
+	}
+	for _, r := range refs {
+		if _, err := tx.ExecContext(
+			ctx,
+			`INSERT OR IGNORE INTO article_blobs (article_id, blob_sha256, original_url) VALUES (?, ?, ?)`,
+			articleID, r.BlobSHA256, r.OriginalURL,
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// GetViewCounts returns counts for sidebar smart views.
+func (d *DB) GetViewCounts(ctx context.Context) (ViewCounts, error) {
+	var vc ViewCounts
+	err := d.read.QueryRowContext(
+		ctx,
+		`SELECT
+			(SELECT COUNT(*) FROM articles),
+			(SELECT COUNT(*) FROM articles WHERE is_starred = 1),
+			(SELECT COUNT(*) FROM articles WHERE read_status = 'unread'),
+			(SELECT COUNT(*) FROM articles WHERE origin_status IN ('dead_404', 'dead_dns')),
+			(SELECT COUNT(*) FROM articles a JOIN sites s ON s.id = a.site_id WHERE s.mode = 'adhoc'),
+			(SELECT COUNT(*) FROM articles WHERE archive_status IN ('needs_manual', 'failed')),
+			(SELECT COUNT(*) FROM crawl_jobs WHERE status IN ('queued', 'running', 'retrying'))`,
+	).Scan(&vc.All, &vc.Starred, &vc.Unread, &vc.OriginDead, &vc.Adhoc, &vc.NeedsManual, &vc.QueuedJobs)
+	return vc, err
+}
+
+func scanArticleRow(row *sql.Row) (Article, error) {
+	var a Article
+	var starredInt, ftsInt int
+	err := row.Scan(
+		&a.ID, &a.SiteID, &a.SiteKey, &a.SiteHost, &a.SiteTitle,
+		&a.OriginalURL, &a.CanonicalURL, &a.URLHash, &a.Title, &a.Author, &a.Excerpt,
+		&a.PublishedAt, &a.WordCount, &starredInt, &a.ReadStatus, &a.UserNote,
+		&a.ArchiveStatus, &a.CaptureEngine, &a.IngestSource, &a.OriginStatus,
+		&a.OriginLastCheckedAt, &a.StorageTier, &a.VaultRelPath,
+		&a.ContentSHA256, &a.TotalSizeBytes, &ftsInt,
+		&a.ArchivedAt, &a.CreatedAt, &a.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return a, ErrNotFound
+	}
+	if err != nil {
+		return a, err
+	}
+	a.IsStarred = starredInt != 0
+	a.FTSIndexed = ftsInt != 0
+	return a, nil
+}
+
+func scanArticleRows(rows *sql.Rows) (Article, error) {
+	var a Article
+	var starredInt, ftsInt int
+	err := rows.Scan(
+		&a.ID, &a.SiteID, &a.SiteKey, &a.SiteHost, &a.SiteTitle,
+		&a.OriginalURL, &a.CanonicalURL, &a.URLHash, &a.Title, &a.Author, &a.Excerpt,
+		&a.PublishedAt, &a.WordCount, &starredInt, &a.ReadStatus, &a.UserNote,
+		&a.ArchiveStatus, &a.CaptureEngine, &a.IngestSource, &a.OriginStatus,
+		&a.OriginLastCheckedAt, &a.StorageTier, &a.VaultRelPath,
+		&a.ContentSHA256, &a.TotalSizeBytes, &ftsInt,
+		&a.ArchivedAt, &a.CreatedAt, &a.UpdatedAt,
+	)
+	if err != nil {
+		return a, err
+	}
+	a.IsStarred = starredInt != 0
+	a.FTSIndexed = ftsInt != 0
+	return a, nil
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func nullIfEmpty(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+func escapeLike(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `%`, `\%`)
+	s = strings.ReplaceAll(s, `_`, `\_`)
+	return s
+}

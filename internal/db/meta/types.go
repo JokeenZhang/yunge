@@ -1,0 +1,215 @@
+package meta
+
+import (
+	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"time"
+
+	"github.com/oklog/ulid/v2"
+)
+
+// NewID generates a lexicographically sortable ULID string.
+func NewID() string {
+	return ulid.MustNew(ulid.Timestamp(time.Now().UTC()), rand.Reader).String()
+}
+
+// NowRFC3339 returns the current UTC timestamp formatted with nanosecond precision
+// so lexicographical sorting preserves strict chronological order.
+func NowRFC3339() string {
+	return time.Now().UTC().Format(time.RFC3339Nano)
+}
+
+// SiteConfig stores per-site extraction and politeness overrides inside sites.config_json.
+type SiteConfig struct {
+	ContentSelector string   `json:"content_selector,omitempty"`
+	RemoveSelectors []string `json:"remove_selectors,omitempty"`
+	IncludePatterns []string `json:"include_patterns,omitempty"`
+	ExcludePatterns []string `json:"exclude_patterns,omitempty"`
+	SitemapURL      string   `json:"sitemap_url,omitempty"`
+	RSSURL          string   `json:"rss_url,omitempty"`
+	RateLimitMS     int      `json:"rate_limit_ms,omitempty"`
+}
+
+// ParseSiteConfig decodes a raw JSON config string into SiteConfig.
+func ParseSiteConfig(raw string) SiteConfig {
+	var cfg SiteConfig
+	if raw == "" || raw == "{}" {
+		return cfg
+	}
+	_ = json.Unmarshal([]byte(raw), &cfg)
+	return cfg
+}
+
+// EncodeSiteConfig marshals SiteConfig into compact JSON.
+func EncodeSiteConfig(cfg SiteConfig) (string, error) {
+	b, err := json.Marshal(cfg)
+	if err != nil {
+		return "", fmt.Errorf("marshal site config: %w", err)
+	}
+	return string(b), nil
+}
+
+// SiteGroup represents a blogger organization group.
+type SiteGroup struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Icon      string `json:"icon"`
+	SortOrder int    `json:"sort_order"`
+	CreatedAt string `json:"created_at"`
+}
+
+// Site represents a blog or host tracked by Yunge.
+type Site struct {
+	ID                  string     `json:"id"`
+	SiteKey             string     `json:"site_key"`
+	Host                string     `json:"host"`
+	GroupID             string     `json:"group_id"`
+	Title               string     `json:"title"`
+	Description         string     `json:"description"`
+	BaseURL             string     `json:"base_url"`
+	FaviconBlobSHA256   string     `json:"favicon_blob_sha256"`
+	Mode                string     `json:"mode"`
+	SortOrder           int        `json:"sort_order"`
+	ConfigJSON          string     `json:"config_json"`
+	Config              SiteConfig `json:"config"`
+	SyncEnabled         bool       `json:"sync_enabled"`
+	LastDiscoveredAt    string     `json:"last_discovered_at,omitempty"`
+	SitemapETag         string     `json:"sitemap_etag,omitempty"`
+	SitemapLastModified string     `json:"sitemap_last_modified,omitempty"`
+	ArticleCount        int        `json:"article_count,omitempty"`
+	OriginDeadCount     int        `json:"origin_dead_count,omitempty"`
+	CreatedAt           string     `json:"created_at"`
+	UpdatedAt           string     `json:"updated_at"`
+}
+
+// Article represents an archived or queued article record in meta.sqlite.
+type Article struct {
+	ID                  string   `json:"id"`
+	SiteID              string   `json:"site_id"`
+	SiteKey             string   `json:"site_key,omitempty"`
+	SiteHost            string   `json:"site_host,omitempty"`
+	SiteTitle           string   `json:"site_title,omitempty"`
+	OriginalURL         string   `json:"original_url"`
+	CanonicalURL        string   `json:"canonical_url"`
+	URLHash             string   `json:"url_hash"`
+	Title               string   `json:"title"`
+	Author              string   `json:"author"`
+	Excerpt             string   `json:"excerpt"`
+	PublishedAt         string   `json:"published_at,omitempty"`
+	WordCount           int      `json:"word_count"`
+	IsStarred           bool     `json:"is_starred"`
+	ReadStatus          string   `json:"read_status"`
+	UserNote            string   `json:"user_note"`
+	ArchiveStatus       string   `json:"archive_status"`
+	CaptureEngine       string   `json:"capture_engine"`
+	IngestSource        string   `json:"ingest_source"`
+	OriginStatus        string   `json:"origin_status"`
+	OriginLastCheckedAt string   `json:"origin_last_checked_at,omitempty"`
+	StorageTier         string   `json:"storage_tier"`
+	VaultRelPath        string   `json:"vault_rel_path"`
+	ContentSHA256       string   `json:"content_sha256"`
+	TotalSizeBytes      int64    `json:"total_size_bytes"`
+	FTSIndexed          bool     `json:"fts_indexed"`
+	ArchivedAt          string   `json:"archived_at,omitempty"`
+	CreatedAt           string   `json:"created_at"`
+	UpdatedAt           string   `json:"updated_at"`
+	Tags                []string `json:"tags,omitempty"`
+	CollectionIDs       []string `json:"collection_ids,omitempty"`
+	CollectionNames     []string `json:"collection_names,omitempty"`
+}
+
+// ArticleFilter controls cursor-paginated queries over articles.
+type ArticleFilter struct {
+	SiteID        string
+	GroupID       string
+	CollectionID  string
+	Tag           string
+	Mode          string
+	IsStarred     *bool
+	ReadStatus    string
+	OriginStatus  string
+	OriginDead    bool
+	ArchiveStatus string
+	NeedsManual   bool
+	QueryLike     string
+	CursorTime    string
+	CursorID      string
+	Limit         int
+}
+
+// ArticleListPage is a cursor-paginated batch of articles.
+type ArticleListPage struct {
+	Items      []Article `json:"items"`
+	NextCursor string    `json:"next_cursor,omitempty"`
+	HasMore    bool      `json:"has_more"`
+}
+
+// Collection represents a cross-site topic collection.
+type Collection struct {
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	Description  string `json:"description"`
+	SortOrder    int    `json:"sort_order"`
+	ArticleCount int    `json:"article_count,omitempty"`
+	CreatedAt    string `json:"created_at"`
+	UpdatedAt    string `json:"updated_at"`
+}
+
+// TagSummary represents a tag and its article count.
+type TagSummary struct {
+	ID           int64  `json:"id"`
+	Name         string `json:"name"`
+	ArticleCount int    `json:"article_count"`
+}
+
+// Blob represents a content-addressed media file stored under vault/_blobs/.
+type Blob struct {
+	SHA256    string `json:"sha256"`
+	MimeType  string `json:"mime_type"`
+	Ext       string `json:"ext"`
+	SizeBytes int64  `json:"size_bytes"`
+	OrigBytes int64  `json:"orig_bytes"`
+	Width     int    `json:"width"`
+	Height    int    `json:"height"`
+	CreatedAt string `json:"created_at"`
+}
+
+// ArticleBlobRef links an article to a CAS blob with its original remote URL.
+type ArticleBlobRef struct {
+	ArticleID   string `json:"article_id"`
+	BlobSHA256  string `json:"blob_sha256"`
+	OriginalURL string `json:"original_url"`
+}
+
+// CrawlJob represents a persistent asynchronous task row.
+type CrawlJob struct {
+	ID             int64  `json:"id"`
+	JobType        string `json:"job_type"`
+	ArticleID      string `json:"article_id,omitempty"`
+	SiteID         string `json:"site_id,omitempty"`
+	TargetURL      string `json:"target_url"`
+	TargetHost     string `json:"target_host"`
+	Priority       int    `json:"priority"`
+	Status         string `json:"status"`
+	Attempt        int    `json:"attempt"`
+	MaxAttempts    int    `json:"max_attempts"`
+	RunAfter       string `json:"run_after"`
+	LockedBy       string `json:"locked_by,omitempty"`
+	LeaseExpiresAt string `json:"lease_expires_at,omitempty"`
+	LastHTTPStatus int    `json:"last_http_status,omitempty"`
+	LastError      string `json:"last_error"`
+	CreatedAt      string `json:"created_at"`
+	FinishedAt     string `json:"finished_at,omitempty"`
+}
+
+// ViewCounts holds aggregate counts displayed in the left navigation sidebar.
+type ViewCounts struct {
+	All         int `json:"all"`
+	Starred     int `json:"starred"`
+	Unread      int `json:"unread"`
+	OriginDead  int `json:"origin_dead"`
+	Adhoc       int `json:"adhoc"`
+	NeedsManual int `json:"needs_manual"`
+	QueuedJobs  int `json:"queued_jobs"`
+}

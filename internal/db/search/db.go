@@ -1,0 +1,247 @@
+package search
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"unicode/utf8"
+
+	_ "modernc.org/sqlite"
+)
+
+// Document is the searchable representation of an archived article.
+type Document struct {
+	ArticleID string
+	SiteHost  string
+	Title     string
+	Author    string
+	TagsText  string
+	BodyText  string
+}
+
+// Hit represents a matched FTS5 article result with a snippet.
+type Hit struct {
+	ArticleID string  `json:"article_id"`
+	SiteHost  string  `json:"site_host"`
+	Title     string  `json:"title"`
+	Snippet   string  `json:"snippet"`
+	Rank      float64 `json:"rank"`
+}
+
+// DB wraps dual SQLite connection pools for search.sqlite (FTS5 trigram).
+type DB struct {
+	path  string
+	write *sql.DB
+	read  *sql.DB
+}
+
+// Open initializes search.sqlite with WAL mode, bounded cache size, and FTS5 schema.
+func Open(path string) (*DB, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, fmt.Errorf("create search db dir: %w", err)
+	}
+
+	writeDSN := buildDSN(path, true)
+	writeDB, err := sql.Open("sqlite", writeDSN)
+	if err != nil {
+		return nil, fmt.Errorf("open search write db: %w", err)
+	}
+	writeDB.SetMaxOpenConns(1)
+	writeDB.SetMaxIdleConns(1)
+
+	readDSN := buildDSN(path, false)
+	readDB, err := sql.Open("sqlite", readDSN)
+	if err != nil {
+		_ = writeDB.Close()
+		return nil, fmt.Errorf("open search read db: %w", err)
+	}
+	readDB.SetMaxOpenConns(4)
+	readDB.SetMaxIdleConns(4)
+
+	d := &DB{
+		path:  path,
+		write: writeDB,
+		read:  readDB,
+	}
+	if err := d.migrate(context.Background()); err != nil {
+		_ = d.Close()
+		return nil, err
+	}
+	return d, nil
+}
+
+// Close closes both read and write pools cleanly.
+func (d *DB) Close() error {
+	var firstErr error
+	if d.read != nil {
+		if err := d.read.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if d.write != nil {
+		if err := d.write.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// WritePool exposes the single-writer pool (used for tests and pragma checks).
+func (d *DB) WritePool() *sql.DB { return d.write }
+
+// ReadPool exposes the reader pool (used for tests and pragma checks).
+func (d *DB) ReadPool() *sql.DB { return d.read }
+
+func buildDSN(path string, writable bool) string {
+	params := url.Values{}
+	if writable {
+		params.Add("_pragma", "journal_mode(WAL)")
+		params.Add("_pragma", "synchronous(NORMAL)")
+		params.Add("_txlock", "immediate")
+	} else {
+		params.Add("mode", "ro")
+	}
+	params.Add("_pragma", "busy_timeout(5000)")
+	// Cap SQLite page cache to ~16 MB to keep resident memory well below budget.
+	params.Add("_pragma", "cache_size(-16000)")
+	params.Add("_pragma", "temp_store(MEMORY)")
+	return "file:" + filepath.ToSlash(path) + "?" + params.Encode()
+}
+
+func (d *DB) migrate(ctx context.Context) error {
+	const ddl = `
+CREATE VIRTUAL TABLE IF NOT EXISTS articles_fts USING fts5(
+	article_id UNINDEXED,
+	site_host,
+	title,
+	author,
+	tags_text,
+	body_text,
+	tokenize = 'trigram case_sensitive 0'
+);
+`
+	if _, err := d.write.ExecContext(ctx, ddl); err != nil {
+		return fmt.Errorf("migrate search fts5 table: %w", err)
+	}
+	return nil
+}
+
+// Upsert replaces any existing index entry for doc.ArticleID and inserts the fresh document.
+func (d *DB) Upsert(ctx context.Context, doc Document) error {
+	tx, err := d.write.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin fts upsert tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM articles_fts WHERE article_id = ?`, doc.ArticleID); err != nil {
+		return fmt.Errorf("delete stale fts row: %w", err)
+	}
+	if _, err := tx.ExecContext(
+		ctx,
+		`INSERT INTO articles_fts (article_id, site_host, title, author, tags_text, body_text) VALUES (?, ?, ?, ?, ?, ?)`,
+		doc.ArticleID,
+		doc.SiteHost,
+		doc.Title,
+		doc.Author,
+		doc.TagsText,
+		doc.BodyText,
+	); err != nil {
+		return fmt.Errorf("insert fts row: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit fts upsert tx: %w", err)
+	}
+	return nil
+}
+
+// Delete removes an article from the FTS5 index.
+func (d *DB) Delete(ctx context.Context, articleID string) error {
+	if _, err := d.write.ExecContext(ctx, `DELETE FROM articles_fts WHERE article_id = ?`, articleID); err != nil {
+		return fmt.Errorf("delete fts row: %w", err)
+	}
+	return nil
+}
+
+// Reset clears all indexed documents, typically before a full rebuild-index scan.
+func (d *DB) Reset(ctx context.Context) error {
+	if _, err := d.write.ExecContext(ctx, `DELETE FROM articles_fts`); err != nil {
+		return fmt.Errorf("reset fts table: %w", err)
+	}
+	return nil
+}
+
+// Query executes a trigram FTS5 search. Queries shorter than 3 runes return an empty slice
+// because trigram tokenizers cannot match <3-character terms; callers must fall back to LIKE.
+func (d *DB) Query(ctx context.Context, rawQuery string, limit int) ([]Hit, error) {
+	q := strings.TrimSpace(rawQuery)
+	if utf8.RuneCountInString(q) < 3 {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 100 {
+		limit = 30
+	}
+
+	matchExpr := BuildMatchExpr(q)
+	if matchExpr == "" {
+		return nil, nil
+	}
+
+	const stmt = `
+SELECT
+	article_id,
+	site_host,
+	title,
+	snippet(articles_fts, 5, '<mark>', '</mark>', '…', 24) AS snippet,
+	bm25(articles_fts, 0.0, 1.5, 5.0, 2.0, 3.0, 1.0) AS rank
+FROM articles_fts
+WHERE articles_fts MATCH ?
+ORDER BY rank ASC
+LIMIT ?
+`
+	rows, err := d.read.QueryContext(ctx, stmt, matchExpr, limit)
+	if err != nil {
+		return nil, fmt.Errorf("fts query %q: %w", matchExpr, err)
+	}
+	defer rows.Close()
+
+	var hits []Hit
+	for rows.Next() {
+		var h Hit
+		if err := rows.Scan(&h.ArticleID, &h.SiteHost, &h.Title, &h.Snippet, &h.Rank); err != nil {
+			return nil, fmt.Errorf("scan fts hit: %w", err)
+		}
+		hits = append(hits, h)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate fts hits: %w", err)
+	}
+	return hits, nil
+}
+
+// BuildMatchExpr quotes whitespace-separated tokens as literal FTS5 phrases so arbitrary
+// user input with quotes, punctuation, or operators cannot trigger syntax errors.
+func BuildMatchExpr(raw string) string {
+	fields := strings.Fields(strings.TrimSpace(raw))
+	if len(fields) == 0 {
+		return ""
+	}
+	quoted := make([]string, 0, len(fields))
+	for _, f := range fields {
+		if utf8.RuneCountInString(f) < 3 {
+			continue
+		}
+		escaped := strings.ReplaceAll(f, `"`, `""`)
+		quoted = append(quoted, `"`+escaped+`"`)
+	}
+	if len(quoted) == 0 {
+		// Fall back to quoting the whole input if the full string has >= 3 runes.
+		escaped := strings.ReplaceAll(strings.TrimSpace(raw), `"`, `""`)
+		return `"` + escaped + `"`
+	}
+	return strings.Join(quoted, " AND ")
+}
