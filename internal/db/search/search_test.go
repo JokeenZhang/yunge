@@ -69,4 +69,14 @@ func TestFTS5TrigramSearchAndSafety(t *testing.T) {
 	if _, err := db.Query(ctx, `"unclosed AND OR * (sqlite)`, 10); err != nil {
 		t.Fatalf("special char query failed: %v", err)
 	}
+
+	// Site-scoped QueryPage restricts hits strictly to matching site_host and reports total count.
+	siteHits, total, err := db.QueryPage(ctx, "sqlite", "blog.example.com", 10, 0)
+	if err != nil || total != 1 || len(siteHits) != 1 || siteHits[0].ArticleID != "art-1" {
+		t.Fatalf("unexpected site-scoped query: hits=%+v total=%d err=%v", siteHits, total, err)
+	}
+	noneHits, noneTotal, err := db.QueryPage(ctx, "sqlite", "notes.example.org", 10, 0)
+	if err != nil || noneTotal != 0 || len(noneHits) != 0 {
+		t.Fatalf("expected 0 hits on other host, got hits=%+v total=%d err=%v", noneHits, noneTotal, err)
+	}
 }

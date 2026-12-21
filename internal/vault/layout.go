@@ -444,6 +444,30 @@ func isSafeRelPath(rel string) bool {
 	return true
 }
 
+// DeleteArticleDir safely removes a hot article directory inside vault/sites/ or vault/adhoc/.
+// Cold-packed (.vpack) paths and empty/unsafe paths are ignored or rejected.
+func DeleteArticleDir(vaultDir, relDir string) error {
+	if relDir == "" || IsColdPath(relDir) {
+		return nil
+	}
+	if !isSafeRelPath(relDir) {
+		return fmt.Errorf("unsafe vault relative path %q", relDir)
+	}
+	cleanRel := filepath.ToSlash(filepath.Clean(relDir))
+	if !strings.HasPrefix(cleanRel, "sites/") && !strings.HasPrefix(cleanRel, "adhoc/") {
+		return fmt.Errorf("refusing to delete non-article vault path %q", relDir)
+	}
+	baseAbs := filepath.Clean(vaultDir)
+	targetAbs := filepath.Clean(filepath.Join(baseAbs, filepath.FromSlash(cleanRel)))
+	if targetAbs == baseAbs || !strings.HasPrefix(targetAbs, baseAbs+string(filepath.Separator)) {
+		return fmt.Errorf("resolved vault path escapes root: %q", relDir)
+	}
+	if err := os.RemoveAll(targetAbs); err != nil {
+		return fmt.Errorf("remove article dir: %w", err)
+	}
+	return nil
+}
+
 func writeJSONAtomic(vaultDir, dstPath string, v any) error {
 	b, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {

@@ -1,88 +1,121 @@
 {{define "content"}}
 <div class="topbar">
-  <h2 style="margin:0; font-size:18px;">博主分组与专题合集</h2>
+  <h2 style="margin:0; font-size:18px;">追踪博主与专题合集管理</h2>
 </div>
 
 {{if .Flash}}
 <div class="flash">{{.Flash}}</div>
 {{end}}
+{{if .FlashError}}
+<div class="flash flash-err">{{.FlashError}}</div>
+{{end}}
 
-<div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(300px, 1fr)); gap:16px; margin-bottom:16px;">
+<div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(320px, 1fr)); gap:16px; margin-bottom:16px;">
   <div class="card">
-    <div class="nav-label" style="padding:0 0 8px;">新建博主分组</div>
-    <form method="post" action="/manage/groups" style="display:flex; gap:8px;">
+    <div class="nav-label" style="padding:0 0 8px;">博主分组</div>
+    <form method="post" action="/manage/groups" style="display:flex; gap:8px; margin-bottom:12px;">
       <input type="text" name="icon" placeholder="图标" style="max-width:64px;">
       <input type="text" name="name" placeholder="分组名称（如：Go / Rust）" required>
-      <button type="submit" class="btn btn-primary">创建</button>
+      <button type="submit" class="btn btn-primary btn-sm">创建</button>
     </form>
-    <div style="margin-top:10px;">
+    <div style="display:flex; flex-direction:column; gap:6px;">
       {{range .Groups}}
-      <span class="badge" style="margin:2px;">{{if .Icon}}{{.Icon}} {{end}}{{.Name}}</span>
+      <div style="display:flex; gap:6px; align-items:center;">
+        <form method="post" action="/manage/groups/{{.ID}}/update" style="display:flex; gap:6px; flex:1; align-items:center;">
+          <input type="text" name="icon" value="{{.Icon}}" placeholder="图标" style="max-width:56px;">
+          <input type="text" name="name" value="{{.Name}}" required>
+          <button type="submit" class="btn btn-sm">保存</button>
+        </form>
+        <form method="post" action="/manage/groups/{{.ID}}/delete" onsubmit="return confirm('删除分组不会删除博主和文章，确认删除？');">
+          <button type="submit" class="btn btn-sm btn-danger">删除</button>
+        </form>
+      </div>
       {{else}}
-      <span class="muted">暂无分组</span>
+      <span class="muted" style="font-size:13px;">暂无分组，可创建后将博主归类。</span>
       {{end}}
     </div>
   </div>
 
   <div class="card">
-    <div class="nav-label" style="padding:0 0 8px;">新建专题合集</div>
-    <form method="post" action="/manage/collections" style="display:flex; flex-direction:column; gap:8px;">
+    <div class="nav-label" style="padding:0 0 8px;">专题合集</div>
+    <form method="post" action="/manage/collections" style="display:flex; flex-direction:column; gap:8px; margin-bottom:12px;">
       <input type="text" name="name" placeholder="合集名称（如：NAS 架构参考）" required>
       <input type="text" name="description" placeholder="简介（可选）">
-      <button type="submit" class="btn btn-primary" style="align-self:flex-start;">创建合集</button>
+      <button type="submit" class="btn btn-primary btn-sm" style="align-self:flex-start;">创建合集</button>
     </form>
-    <div style="margin-top:10px;">
+    <div style="display:flex; flex-direction:column; gap:8px;">
       {{range .Collections}}
-      <span class="badge" style="margin:2px;">{{.Name}} ({{.ArticleCount}})</span>
+      <div style="display:flex; gap:6px; align-items:center;">
+        <form method="post" action="/manage/collections/{{.ID}}/update" style="display:flex; gap:6px; flex:1; align-items:center; flex-wrap:wrap;">
+          <input type="text" name="name" value="{{.Name}}" required style="flex:1; min-width:120px;">
+          <input type="text" name="description" value="{{.Description}}" placeholder="简介" style="flex:1; min-width:120px;">
+          <span class="muted" style="font-size:12px;">{{.ArticleCount}} 篇</span>
+          <button type="submit" class="btn btn-sm">保存</button>
+        </form>
+        <form method="post" action="/manage/collections/{{.ID}}/delete" onsubmit="return confirm('删除合集不会删除文章，确认删除？');">
+          <button type="submit" class="btn btn-sm btn-danger">删除</button>
+        </form>
+      </div>
       {{else}}
-      <span class="muted">暂无合集</span>
+      <span class="muted" style="font-size:13px;">暂无合集。</span>
       {{end}}
     </div>
   </div>
 </div>
 
-<div class="card" style="padding:0; overflow-x:auto;">
-  <table class="data-table">
-    <thead>
-      <tr>
-        <th>域名 / Key</th>
-        <th>名称 / 模式 / 分组 / content_selector</th>
-        <th>篇数</th>
-      </tr>
-    </thead>
-    <tbody>
-      {{range .Sites}}
-      {{$siteGroupID := .GroupID}}
-      <tr>
-        <td>
-          <strong>{{.Host}}</strong>
-          <div class="muted" style="font-size:11px;">{{.SiteKey}}</div>
-        </td>
-        <td>
-          <form method="post" action="/manage/sites/{{.ID}}" style="display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
-            <input type="text" name="title" value="{{.Title}}" style="max-width:160px;">
-            <select name="mode" style="max-width:110px;">
-              <option value="adhoc" {{if eq .Mode "adhoc"}}selected{{end}}>零散</option>
-              <option value="tracked" {{if eq .Mode "tracked"}}selected{{end}}>追踪博主</option>
-            </select>
-            <select name="group_id" style="max-width:150px;">
-              <option value="">无分组</option>
-              {{range $.Groups}}
-              <option value="{{.ID}}" {{if eq .ID $siteGroupID}}selected{{end}}>{{.Name}}</option>
-              {{end}}
-            </select>
-            <input type="text" name="content_selector" value="{{.Config.ContentSelector}}" placeholder="content_selector" style="max-width:180px;">
-            <button type="submit" class="btn btn-sm">保存</button>
+<div class="card">
+  <div class="nav-label" style="padding:0 0 10px;">站点与抓取规则（共 {{len .Sites}} 个）</div>
+  <div style="display:flex; flex-direction:column; gap:10px;">
+    {{range .Sites}}
+    {{$siteGroupID := .GroupID}}
+    <div style="border:1px solid var(--border); border-radius:8px; padding:12px;">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px; flex-wrap:wrap;">
+        <div>
+          <a href="/sites/{{.ID}}" style="font-weight:600; color:var(--accent);">{{.Title}}</a>
+          <span class="muted" style="font-size:12px; margin-left:6px;">{{.Host}} · {{.ArticleCount}} 篇</span>
+        </div>
+        <div style="display:flex; gap:6px; align-items:center;">
+          <a class="btn btn-sm" href="/sites/{{.ID}}">查看文章</a>
+          {{if eq .ArticleCount 0}}
+          <form method="post" action="/manage/sites/{{.ID}}/delete" onsubmit="return confirm('确认删除这个 0 篇内容的空站点？');">
+            <button type="submit" class="btn btn-sm btn-danger">删除空站</button>
           </form>
-        </td>
-        <td>{{.ArticleCount}}</td>
-      </tr>
-      {{else}}
-      <tr>
-        <td colspan="3" class="empty-state">暂无站点记录</td>
-      </tr>
-      {{end}}
-    </tbody>
-  </table>
+          {{end}}
+        </div>
+      </div>
+      <form method="post" action="/manage/sites/{{.ID}}" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(170px, 1fr)); gap:8px; align-items:end;">
+        <div>
+          <div class="nav-label" style="padding:0 0 3px;">展示名称</div>
+          <input type="text" name="title" value="{{.Title}}">
+        </div>
+        <div>
+          <div class="nav-label" style="padding:0 0 3px;">归类方式</div>
+          <select name="mode">
+            <option value="adhoc" {{if eq .Mode "adhoc"}}selected{{end}}>零散单篇</option>
+            <option value="tracked" {{if eq .Mode "tracked"}}selected{{end}}>追踪博主</option>
+          </select>
+        </div>
+        <div>
+          <div class="nav-label" style="padding:0 0 3px;">所属分组</div>
+          <select name="group_id">
+            <option value="">不分组</option>
+            {{range $.Groups}}
+            <option value="{{.ID}}" {{if eq .ID $siteGroupID}}selected{{end}}>{{.Name}}</option>
+            {{end}}
+          </select>
+        </div>
+        <div>
+          <div class="nav-label" style="padding:0 0 3px;">正文 CSS 选择器</div>
+          <input type="text" name="content_selector" value="{{.Config.ContentSelector}}" placeholder="如 article.post">
+        </div>
+        <div>
+          <button type="submit" class="btn btn-primary btn-sm">保存设置</button>
+        </div>
+      </form>
+    </div>
+    {{else}}
+    <div class="empty-state">暂无站点记录</div>
+    {{end}}
+  </div>
 </div>
 {{end}}

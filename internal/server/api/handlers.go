@@ -687,6 +687,42 @@ func (h *Handler) UpdateArticle(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, updated)
 }
 
+// DeleteArticle handles DELETE /api/v1/articles/{id}, removing DB row, FTS entry, and hot vault directory.
+func (h *Handler) DeleteArticle(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	art, err := h.metaDB.DeleteArticle(r.Context(), id)
+	if errors.Is(err, meta.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "article not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to delete article")
+		return
+	}
+	if h.searchDB != nil {
+		if delErr := h.searchDB.Delete(r.Context(), id); delErr != nil {
+			h.logger.Warn("delete fts entry failed", "article_id", id, "err", delErr)
+		}
+	}
+	if delErr := vault.DeleteArticleDir(h.vaultDir, art.VaultRelPath); delErr != nil {
+		h.logger.Warn("delete vault article dir failed", "article_id", id, "path", art.VaultRelPath, "err", delErr)
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// DeleteSite handles DELETE /api/v1/sites/{id} only when the site has zero archived articles.
+func (h *Handler) DeleteSite(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := h.metaDB.DeleteEmptySite(r.Context(), id); errors.Is(err, meta.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "site not found")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 // Search handles GET /api/v1/search?q=... using FTS5 trigram (>=3 runes) or LIKE fallback (<3 runes).
 func (h *Handler) Search(w http.ResponseWriter, r *http.Request) {
 	q := strings.TrimSpace(r.URL.Query().Get("q"))

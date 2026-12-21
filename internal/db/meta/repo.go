@@ -363,7 +363,30 @@ func (d *DB) UpdateSite(ctx context.Context, id string, patch SitePatch) (Site, 
 	if err != nil {
 		return s, fmt.Errorf("update site: %w", err)
 	}
-	return s, nil
+	return d.GetSite(ctx, id)
+}
+
+// DeleteEmptySite deletes a site only when it has zero archived articles.
+func (d *DB) DeleteEmptySite(ctx context.Context, id string) error {
+	var exists int
+	if err := d.read.QueryRowContext(ctx, `SELECT COUNT(*) FROM sites WHERE id = ?`, id).Scan(&exists); err != nil {
+		return fmt.Errorf("check site exists: %w", err)
+	}
+	if exists == 0 {
+		return ErrNotFound
+	}
+	res, err := d.write.ExecContext(
+		ctx,
+		`DELETE FROM sites WHERE id = ? AND NOT EXISTS (SELECT 1 FROM articles WHERE site_id = ?)`,
+		id, id,
+	)
+	if err != nil {
+		return fmt.Errorf("delete empty site: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return errors.New("site still has archived articles")
+	}
+	return nil
 }
 
 func scanSiteRow(row *sql.Row) (Site, error) {
@@ -614,6 +637,22 @@ func (d *DB) UpdateArticle(ctx context.Context, id string, patch ArticlePatch) (
 		return art, fmt.Errorf("commit article update tx: %w", err)
 	}
 	return d.GetArticle(ctx, id)
+}
+
+// DeleteArticle removes an article record and returns the removed row metadata for vault/FTS cleanup.
+func (d *DB) DeleteArticle(ctx context.Context, id string) (Article, error) {
+	art, err := d.GetArticle(ctx, id)
+	if err != nil {
+		return Article{}, err
+	}
+	res, err := d.write.ExecContext(ctx, `DELETE FROM articles WHERE id = ?`, id)
+	if err != nil {
+		return Article{}, fmt.Errorf("delete article: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return Article{}, ErrNotFound
+	}
+	return art, nil
 }
 
 // ListArticles executes a keyset-paginated article query ordered by published_at (default) or archived_at DESC, id DESC.

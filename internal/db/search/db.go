@@ -178,20 +178,43 @@ func (d *DB) Reset(ctx context.Context) error {
 // Query executes a trigram FTS5 search. Queries shorter than 3 runes return an empty slice
 // because trigram tokenizers cannot match <3-character terms; callers must fall back to LIKE.
 func (d *DB) Query(ctx context.Context, rawQuery string, limit int) ([]Hit, error) {
+	hits, _, err := d.QueryPage(ctx, rawQuery, "", limit, 0)
+	return hits, err
+}
+
+// QueryPage executes a paginated trigram FTS5 search optionally scoped to a single siteHost.
+func (d *DB) QueryPage(ctx context.Context, rawQuery, siteHost string, limit, offset int) ([]Hit, int, error) {
 	q := strings.TrimSpace(rawQuery)
 	if utf8.RuneCountInString(q) < 3 {
-		return nil, nil
+		return nil, 0, nil
 	}
 	if limit <= 0 || limit > 100 {
 		limit = 30
 	}
+	if offset < 0 {
+		offset = 0
+	}
 
 	matchExpr := BuildMatchExpr(q)
 	if matchExpr == "" {
-		return nil, nil
+		return nil, 0, nil
 	}
 
-	const stmt = `
+	host := strings.TrimSpace(siteHost)
+	where := "articles_fts MATCH ?"
+	baseArgs := []any{matchExpr}
+	if host != "" {
+		where += " AND site_host = ?"
+		baseArgs = append(baseArgs, host)
+	}
+
+	var total int
+	countSQL := "SELECT COUNT(*) FROM articles_fts WHERE " + where
+	if err := d.read.QueryRowContext(ctx, countSQL, baseArgs...).Scan(&total); err != nil {
+		return nil, 0, fmt.Errorf("fts count %q: %w", matchExpr, err)
+	}
+
+	stmt := fmt.Sprintf(`
 SELECT
 	article_id,
 	site_host,
@@ -199,13 +222,14 @@ SELECT
 	snippet(articles_fts, 5, '<mark>', '</mark>', '…', 24) AS snippet,
 	bm25(articles_fts, 0.0, 1.5, 5.0, 2.0, 3.0, 1.0) AS rank
 FROM articles_fts
-WHERE articles_fts MATCH ?
+WHERE %s
 ORDER BY rank ASC
-LIMIT ?
-`
-	rows, err := d.read.QueryContext(ctx, stmt, matchExpr, limit)
+LIMIT ? OFFSET ?
+`, where)
+	args := append(append([]any{}, baseArgs...), limit, offset)
+	rows, err := d.read.QueryContext(ctx, stmt, args...)
 	if err != nil {
-		return nil, fmt.Errorf("fts query %q: %w", matchExpr, err)
+		return nil, 0, fmt.Errorf("fts query %q: %w", matchExpr, err)
 	}
 	defer rows.Close()
 
@@ -213,14 +237,14 @@ LIMIT ?
 	for rows.Next() {
 		var h Hit
 		if err := rows.Scan(&h.ArticleID, &h.SiteHost, &h.Title, &h.Snippet, &h.Rank); err != nil {
-			return nil, fmt.Errorf("scan fts hit: %w", err)
+			return nil, 0, fmt.Errorf("scan fts hit: %w", err)
 		}
 		hits = append(hits, h)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate fts hits: %w", err)
+		return nil, 0, fmt.Errorf("iterate fts hits: %w", err)
 	}
-	return hits, nil
+	return hits, total, nil
 }
 
 // BuildMatchExpr quotes whitespace-separated tokens as literal FTS5 phrases so arbitrary

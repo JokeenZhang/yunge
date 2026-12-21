@@ -94,6 +94,7 @@ func New(
 	mux.Handle("GET /api/v1/articles", s.requireAPIAuth(http.HandlerFunc(apiH.ListArticles)))
 	mux.Handle("GET /api/v1/articles/{id}", s.requireAPIAuth(http.HandlerFunc(apiH.GetArticle)))
 	mux.Handle("PATCH /api/v1/articles/{id}", s.requireAPIAuth(http.HandlerFunc(apiH.UpdateArticle)))
+	mux.Handle("DELETE /api/v1/articles/{id}", s.requireAPIAuth(http.HandlerFunc(apiH.DeleteArticle)))
 	mux.Handle("POST /api/v1/articles/{id}/recapture", s.requireAPIAuth(http.HandlerFunc(apiH.RecaptureArticle)))
 	mux.Handle("POST /api/v1/articles/{id}/check-origin", s.requireAPIAuth(http.HandlerFunc(apiH.CheckArticleOrigin)))
 	mux.Handle("GET /api/v1/articles/{id}/export", s.requireAPIAuth(http.HandlerFunc(apiH.ExportArticle)))
@@ -111,6 +112,7 @@ func New(
 	mux.Handle("GET /api/v1/sites", s.requireAPIAuth(http.HandlerFunc(apiH.ListSites)))
 	mux.Handle("GET /api/v1/sites/{id}", s.requireAPIAuth(http.HandlerFunc(apiH.GetSite)))
 	mux.Handle("PATCH /api/v1/sites/{id}", s.requireAPIAuth(http.HandlerFunc(apiH.UpdateSite)))
+	mux.Handle("DELETE /api/v1/sites/{id}", s.requireAPIAuth(http.HandlerFunc(apiH.DeleteSite)))
 	mux.Handle("POST /api/v1/sites/{id}/sync", s.requireAPIAuth(http.HandlerFunc(apiH.SyncSite)))
 	mux.Handle("POST /api/v1/sites/{id}/test-selector", s.requireAPIAuth(http.HandlerFunc(apiH.TestSelector)))
 	// Dispatch /api/v1/sites/{id}/{action} to avoid Go ServeMux ambiguity between
@@ -156,6 +158,7 @@ func New(
 	mux.Handle("POST /capture", s.requireUIAuth(http.HandlerFunc(uiH.CaptureSubmit)))
 	mux.Handle("GET /articles/{id}", s.requireUIAuth(http.HandlerFunc(uiH.ArticlePage)))
 	mux.Handle("POST /articles/{id}/update", s.requireUIAuth(http.HandlerFunc(uiH.ArticleUpdate)))
+	mux.Handle("POST /articles/{id}/delete", s.requireUIAuth(http.HandlerFunc(uiH.ArticleDeleteSubmit)))
 	mux.Handle("POST /articles/{id}/recapture", s.requireUIAuth(http.HandlerFunc(uiH.RecaptureSubmit)))
 	mux.Handle("POST /articles/{id}/check-origin", s.requireUIAuth(http.HandlerFunc(uiH.CheckOriginSubmit)))
 	mux.Handle("GET /sites/{id}", s.requireUIAuth(http.HandlerFunc(uiH.SiteHomePage)))
@@ -174,8 +177,13 @@ func New(
 	mux.Handle("POST /jobs/clear-finished", s.requireUIAuth(http.HandlerFunc(uiH.ClearFinishedSubmit)))
 	mux.Handle("GET /manage", s.requireUIAuth(http.HandlerFunc(uiH.SitesPage)))
 	mux.Handle("POST /manage/groups", s.requireUIAuth(http.HandlerFunc(uiH.CreateGroupSubmit)))
+	mux.Handle("POST /manage/groups/{id}/update", s.requireUIAuth(http.HandlerFunc(uiH.UpdateGroupSubmit)))
+	mux.Handle("POST /manage/groups/{id}/delete", s.requireUIAuth(http.HandlerFunc(uiH.DeleteGroupSubmit)))
 	mux.Handle("POST /manage/collections", s.requireUIAuth(http.HandlerFunc(uiH.CreateCollectionSubmit)))
+	mux.Handle("POST /manage/collections/{id}/update", s.requireUIAuth(http.HandlerFunc(uiH.UpdateCollectionSubmit)))
+	mux.Handle("POST /manage/collections/{id}/delete", s.requireUIAuth(http.HandlerFunc(uiH.DeleteCollectionSubmit)))
 	mux.Handle("POST /manage/sites/{id}", s.requireUIAuth(http.HandlerFunc(uiH.UpdateSiteSubmit)))
+	mux.Handle("POST /manage/sites/{id}/delete", s.requireUIAuth(http.HandlerFunc(uiH.DeleteSiteSubmit)))
 
 	s.handler = s.withMiddleware(mux)
 	return s, nil

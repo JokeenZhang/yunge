@@ -150,15 +150,19 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 		baseURL = "https://github.com/" + owner + "/" + repo
 	}
 
-	site, err := e.metaDB.UpsertSite(ctx, meta.Site{
-		SiteKey: siteKey,
-		Host:    host,
-		Title:   title,
-		BaseURL: baseURL,
-		Mode:    "adhoc",
-	})
+	site, err := e.metaDB.GetSiteByKey(ctx, siteKey)
 	if err != nil {
-		return meta.DiscoveryBatchView{}, fmt.Errorf("upsert site: %w", err)
+		if !errors.Is(err, meta.ErrNotFound) {
+			return meta.DiscoveryBatchView{}, fmt.Errorf("lookup site: %w", err)
+		}
+		// Defer site insertion until at least one candidate is discovered so failed probes leave no ghost site.
+		site = meta.Site{
+			SiteKey: siteKey,
+			Host:    host,
+			Title:   title,
+			BaseURL: baseURL,
+			Mode:    "adhoc",
+		}
 	}
 
 	e.logger.Info("discovery started",
@@ -222,13 +226,22 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 
 	// Special adapter: GitHub repository README / directory tree discovery of in-repo Markdown articles.
 	var primaryFetchErr error
+	var pendingTitle, pendingFaviconHTML string
 	if owner, repo, isGH := capture.ParseGitHubRepo(canonEntry); isGH {
 		if pageHTML, _, err := e.fetchHTML(ctx, canonEntry); err == nil {
 			if pageTitle := extractPageTitle(pageHTML); pageTitle != "" && site.Title == owner+"/"+repo {
-				_, _ = e.metaDB.UpdateSite(ctx, site.ID, meta.SitePatch{Title: &pageTitle})
+				if site.ID != "" {
+					_, _ = e.metaDB.UpdateSite(ctx, site.ID, meta.SitePatch{Title: &pageTitle})
+				} else {
+					pendingTitle = pageTitle
+				}
 			}
 			e.discoverGitHubRepoMarkdown(pageHTML, canonEntry, owner, repo, addCandidate)
-			e.tryCacheFavicon(ctx, site.ID, pageHTML, canonEntry, baseOrigin)
+			if site.ID != "" {
+				e.tryCacheFavicon(ctx, site.ID, pageHTML, canonEntry, baseOrigin)
+			} else {
+				pendingFaviconHTML = pageHTML
+			}
 		} else {
 			primaryFetchErr = err
 			e.logger.Warn("github discovery fetch failed", "url", logging.RedactURL(canonEntry), "err", err)
@@ -243,7 +256,16 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 		}
 	} else if opts.EntryPageOnly {
 		// Entry-page-only mode: skip site-wide sitemaps/RSS and collect only links inside the submitted page/column.
-		primaryFetchErr = e.discoverEntryPage(ctx, site.ID, canonEntry, baseOrigin, host, site.Title, addCandidate)
+		var entryTitle, entryHTML string
+		entryTitle, entryHTML, primaryFetchErr = e.discoverEntryPageMeta(ctx, site.ID, canonEntry, baseOrigin, host, site.Title, addCandidate)
+		if site.ID == "" {
+			if entryTitle != "" && site.Title == host {
+				pendingTitle = entryTitle
+			}
+			if entryHTML != "" {
+				pendingFaviconHTML = entryHTML
+			}
+		}
 	} else {
 		// Tier 1: robots.txt & sitemap.xml recursion.
 		sitemaps := e.findSitemapURLs(ctx, baseOrigin, site.Config.SitemapURL)
@@ -259,9 +281,17 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 		entryHTML, _, entryErr := e.fetchHTML(ctx, canonEntry)
 		if entryErr == nil {
 			if pt := extractPageTitle(entryHTML); pt != "" && site.Title == host {
-				_, _ = e.metaDB.UpdateSite(ctx, site.ID, meta.SitePatch{Title: &pt})
+				if site.ID != "" {
+					_, _ = e.metaDB.UpdateSite(ctx, site.ID, meta.SitePatch{Title: &pt})
+				} else {
+					pendingTitle = pt
+				}
 			}
-			e.tryCacheFavicon(ctx, site.ID, entryHTML, canonEntry, baseOrigin)
+			if site.ID != "" {
+				e.tryCacheFavicon(ctx, site.ID, entryHTML, canonEntry, baseOrigin)
+			} else {
+				pendingFaviconHTML = entryHTML
+			}
 
 			// Tier 3: RSS / Atom feed links supplement recent posts.
 			feedURLs := findFeedURLs(entryHTML, canonEntry, host)
@@ -295,6 +325,23 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 			return meta.DiscoveryBatchView{}, fmt.Errorf("fetch %s failed: %w", logging.RedactURL(canonEntry), primaryFetchErr)
 		}
 		return meta.DiscoveryBatchView{}, fmt.Errorf("no candidate articles discovered from %s", logging.RedactURL(canonEntry))
+	}
+
+	if site.ID == "" {
+		if pendingTitle != "" {
+			site.Title = pendingTitle
+		}
+		created, uErr := e.metaDB.UpsertSite(ctx, site)
+		if uErr != nil {
+			return meta.DiscoveryBatchView{}, fmt.Errorf("upsert site: %w", uErr)
+		}
+		site = created
+		for i := range items {
+			items[i].SiteID = site.ID
+		}
+		if pendingFaviconHTML != "" {
+			e.tryCacheFavicon(ctx, site.ID, pendingFaviconHTML, canonEntry, baseOrigin)
+		}
 	}
 
 	if err := e.metaDB.InsertDiscoveryCandidates(ctx, batchID, site.ID, items); err != nil {
@@ -883,7 +930,7 @@ func extractPageTitle(pageHTML string) string {
 	return strings.TrimSpace(doc.Find("title").First().Text())
 }
 
-func (e *Engine) discoverEntryPage(ctx context.Context, siteID, entryURL, baseOrigin, targetHost, currentTitle string, add func(string, string, string)) error {
+func (e *Engine) discoverEntryPageMeta(ctx context.Context, siteID, entryURL, baseOrigin, targetHost, currentTitle string, add func(string, string, string)) (string, string, error) {
 	type queueItem struct {
 		url   string
 		depth int
@@ -891,6 +938,7 @@ func (e *Engine) discoverEntryPage(ctx context.Context, siteID, entryURL, baseOr
 	visited := make(map[string]bool)
 	q := []queueItem{{url: entryURL, depth: 0}}
 	visits := 0
+	var firstTitle, firstHTML string
 	for len(q) > 0 && visits < maxPaginationVisits {
 		cur := q[0]
 		q = q[1:]
@@ -908,15 +956,21 @@ func (e *Engine) discoverEntryPage(ctx context.Context, siteID, entryURL, baseOr
 		if err != nil {
 			e.logger.Warn("entry page discovery fetch failed", "url", logging.RedactURL(canon), "err", err)
 			if cur.depth == 0 {
-				return err
+				return "", "", err
 			}
 			continue
 		}
 		if cur.depth == 0 {
-			if pt := extractPageTitle(htmlStr); pt != "" && currentTitle == targetHost {
-				_, _ = e.metaDB.UpdateSite(ctx, siteID, meta.SitePatch{Title: &pt})
+			firstHTML = htmlStr
+			if pt := extractPageTitle(htmlStr); pt != "" {
+				firstTitle = pt
+				if siteID != "" && currentTitle == targetHost {
+					_, _ = e.metaDB.UpdateSite(ctx, siteID, meta.SitePatch{Title: &pt})
+				}
 			}
-			e.tryCacheFavicon(ctx, siteID, htmlStr, canon, baseOrigin)
+			if siteID != "" {
+				e.tryCacheFavicon(ctx, siteID, htmlStr, canon, baseOrigin)
+			}
 		}
 		doc, err := goquery.NewDocumentFromReader(strings.NewReader(htmlStr))
 		if err != nil {
@@ -966,7 +1020,7 @@ func (e *Engine) discoverEntryPage(ctx context.Context, siteID, entryURL, baseOr
 			add(nextCanon, "archive_crawl", "")
 		})
 	}
-	return nil
+	return firstTitle, firstHTML, nil
 }
 
 func isPaginationLink(p string) bool {

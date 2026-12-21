@@ -280,3 +280,33 @@ func TestExportZIPColdPackRebuildAndGC(t *testing.T) {
 		t.Fatalf("cold article missing from rebuilt FTS index: %+v err=%v", hits, err)
 	}
 }
+
+func TestDeleteArticleDirSafety(t *testing.T) {
+	vaultDir := t.TempDir()
+	if err := DeleteArticleDir(vaultDir, "../escape"); err == nil {
+		t.Fatalf("expected traversal path rejected")
+	}
+	if err := DeleteArticleDir(vaultDir, "_blobs/aa/bb"); err == nil {
+		t.Fatalf("expected non-article path rejected")
+	}
+	if err := DeleteArticleDir(vaultDir, ""); err != nil {
+		t.Fatalf("expected empty path no-op, got %v", err)
+	}
+	if err := DeleteArticleDir(vaultDir, "cold:2025/pack.vpack#0:10"); err != nil {
+		t.Fatalf("expected cold path no-op, got %v", err)
+	}
+	hotRel := "adhoc/2026/12/2026-12-22_abcd1234_test"
+	hotAbs := filepath.Join(vaultDir, filepath.FromSlash(hotRel))
+	if err := os.MkdirAll(hotAbs, 0o755); err != nil {
+		t.Fatalf("mkdir hot dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(hotAbs, "article.md"), []byte("hi"), 0o644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	if err := DeleteArticleDir(vaultDir, hotRel); err != nil {
+		t.Fatalf("delete hot dir failed: %v", err)
+	}
+	if _, err := os.Stat(hotAbs); !os.IsNotExist(err) {
+		t.Fatalf("expected hot dir removed, err=%v", err)
+	}
+}

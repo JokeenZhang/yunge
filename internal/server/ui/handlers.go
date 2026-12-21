@@ -269,30 +269,26 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 			hasPrev = page.HasPrev
 			hasMore = page.HasMore
 		} else {
-			hits, err := h.searchDB.Query(ctx, searchQ, 100)
+			hits, ftsTotal, err := h.searchDB.QueryPage(ctx, searchQ, "", limit, (pageNum-1)*limit)
 			if err != nil {
 				http.Error(w, "search error", http.StatusInternalServerError)
 				return
 			}
-			total = len(hits)
+			total = ftsTotal
 			if total > 0 {
 				totalPages = (total + limit - 1) / limit
 			}
 			if totalPages > 0 && pageNum > totalPages {
 				pageNum = totalPages
+				hits, _, err = h.searchDB.QueryPage(ctx, searchQ, "", limit, (pageNum-1)*limit)
+				if err != nil {
+					http.Error(w, "search error", http.StatusInternalServerError)
+					return
+				}
 			}
-			start := (pageNum - 1) * limit
-			end := start + limit
-			if start > total {
-				start = total
-			}
-			if end > total {
-				end = total
-			}
-			slice := hits[start:end]
-			ids := make([]string, 0, len(slice))
-			snips := make(map[string]string, len(slice))
-			for _, hit := range slice {
+			ids := make([]string, 0, len(hits))
+			snips := make(map[string]string, len(hits))
+			for _, hit := range hits {
 				ids = append(ids, hit.ArticleID)
 				snips[hit.ArticleID] = hit.Snippet
 			}
@@ -482,10 +478,49 @@ func (h *Handler) SiteHomePage(w http.ResponseWriter, r *http.Request) {
 		f.ReadStatus = "unread"
 	}
 
-	page, err := h.metaDB.ListArticles(ctx, f)
-	if err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
+	var page meta.ArticleListPage
+	if q != "" && utf8.RuneCountInString(q) >= 3 && filter == "" && year == "" {
+		hits, ftsTotal, sErr := h.searchDB.QueryPage(ctx, q, site.Host, limit, (pageNum-1)*limit)
+		if sErr != nil {
+			http.Error(w, "search error", http.StatusInternalServerError)
+			return
+		}
+		totalPages := 0
+		if ftsTotal > 0 {
+			totalPages = (ftsTotal + limit - 1) / limit
+		}
+		if totalPages > 0 && pageNum > totalPages {
+			pageNum = totalPages
+			hits, _, sErr = h.searchDB.QueryPage(ctx, q, site.Host, limit, (pageNum-1)*limit)
+			if sErr != nil {
+				http.Error(w, "search error", http.StatusInternalServerError)
+				return
+			}
+		}
+		ids := make([]string, 0, len(hits))
+		for _, hit := range hits {
+			ids = append(ids, hit.ArticleID)
+		}
+		arts, gErr := h.metaDB.GetArticlesByIDs(ctx, ids)
+		if gErr != nil {
+			http.Error(w, "search error", http.StatusInternalServerError)
+			return
+		}
+		page = meta.ArticleListPage{
+			Items:      arts,
+			Total:      ftsTotal,
+			Page:       pageNum,
+			TotalPages: totalPages,
+			HasPrev:    pageNum > 1,
+			HasMore:    totalPages > 0 && pageNum < totalPages,
+		}
+	} else {
+		var lErr error
+		page, lErr = h.metaDB.ListArticles(ctx, f)
+		if lErr != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
 	}
 	yearCounts, err := h.metaDB.ListSiteYears(ctx, site.ID)
 	if err != nil {
@@ -608,10 +643,25 @@ func (h *Handler) DiscoverPage(w http.ResponseWriter, r *http.Request) {
 	}
 	groups, _ := h.metaDB.ListSiteGroups(ctx)
 	defaultSelector := ""
+	sampleURL := ""
 	if batch != nil {
 		defaultSelector = batch.Site.Config.ContentSelector
 		if defaultSelector == "" {
 			defaultSelector = capture.DefaultContentSelector(batch.Site.Host)
+		}
+		for _, cl := range batch.Clusters {
+			if cl.DefaultSelected && len(cl.SampleURLs) > 0 {
+				sampleURL = cl.SampleURLs[0]
+				break
+			}
+		}
+		if sampleURL == "" {
+			for _, cl := range batch.Clusters {
+				if len(cl.SampleURLs) > 0 {
+					sampleURL = cl.SampleURLs[0]
+					break
+				}
+			}
 		}
 	}
 
@@ -629,6 +679,7 @@ func (h *Handler) DiscoverPage(w http.ResponseWriter, r *http.Request) {
 		"Batch":            batch,
 		"Groups":           groups,
 		"DefaultSelector":  defaultSelector,
+		"SampleURL":        sampleURL,
 		"BuiltinRules":     capture.BuiltinSiteRules(),
 		"PrefillURL":       prefillURL,
 		"PrefillEntryOnly": prefillEntryOnly,
@@ -1279,7 +1330,100 @@ func (h *Handler) SitesPage(w http.ResponseWriter, r *http.Request) {
 		"Sites":       sites,
 		"Collections": cols,
 		"Flash":       strings.TrimSpace(r.URL.Query().Get("msg")),
+		"FlashError":  strings.TrimSpace(r.URL.Query().Get("err")),
 	})
+}
+
+// ArticleDeleteSubmit handles POST /articles/{id}/delete removing DB row, FTS entry, and hot vault dir.
+func (h *Handler) ArticleDeleteSubmit(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	_ = r.ParseForm()
+	back := safeBackURL(r.FormValue("return_to"), "/")
+	art, err := h.metaDB.DeleteArticle(r.Context(), id)
+	if errors.Is(err, meta.ErrNotFound) {
+		http.Redirect(w, r, appendQueryMsg(back, "err", "文章不存在或已被删除"), http.StatusSeeOther)
+		return
+	}
+	if err != nil {
+		http.Redirect(w, r, appendQueryMsg(back, "err", "删除失败："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	if h.searchDB != nil {
+		if delErr := h.searchDB.Delete(r.Context(), id); delErr != nil {
+			h.logger.Warn("delete fts entry failed", "article_id", id, "err", delErr)
+		}
+	}
+	if delErr := vault.DeleteArticleDir(h.vaultDir, art.VaultRelPath); delErr != nil {
+		h.logger.Warn("delete vault dir failed", "article_id", id, "path", art.VaultRelPath, "err", delErr)
+	}
+	http.Redirect(w, r, appendQueryMsg(back, "msg", "已删除文章："+art.Title), http.StatusSeeOther)
+}
+
+func appendQueryMsg(rawURL, key, val string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "/?" + key + "=" + urlQueryEscape(val)
+	}
+	q := u.Query()
+	q.Set(key, val)
+	u.RawQuery = q.Encode()
+	return u.RequestURI()
+}
+
+// UpdateGroupSubmit handles POST /manage/groups/{id}/update.
+func (h *Handler) UpdateGroupSubmit(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	_ = r.ParseForm()
+	name := strings.TrimSpace(r.FormValue("name"))
+	icon := strings.TrimSpace(r.FormValue("icon"))
+	if _, err := h.metaDB.UpdateSiteGroup(r.Context(), id, &name, &icon, nil); err != nil {
+		http.Redirect(w, r, "/manage?err="+urlQueryEscape("更新分组失败："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, "/manage?msg="+urlQueryEscape("已更新分组"), http.StatusSeeOther)
+}
+
+// DeleteGroupSubmit handles POST /manage/groups/{id}/delete.
+func (h *Handler) DeleteGroupSubmit(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := h.metaDB.DeleteSiteGroup(r.Context(), id); err != nil {
+		http.Redirect(w, r, "/manage?err="+urlQueryEscape("删除分组失败："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, "/manage?msg="+urlQueryEscape("已删除分组"), http.StatusSeeOther)
+}
+
+// UpdateCollectionSubmit handles POST /manage/collections/{id}/update.
+func (h *Handler) UpdateCollectionSubmit(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	_ = r.ParseForm()
+	name := strings.TrimSpace(r.FormValue("name"))
+	desc := strings.TrimSpace(r.FormValue("description"))
+	if _, err := h.metaDB.UpdateCollection(r.Context(), id, &name, &desc, nil); err != nil {
+		http.Redirect(w, r, "/manage?err="+urlQueryEscape("更新合集失败："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, "/manage?msg="+urlQueryEscape("已更新合集"), http.StatusSeeOther)
+}
+
+// DeleteCollectionSubmit handles POST /manage/collections/{id}/delete.
+func (h *Handler) DeleteCollectionSubmit(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := h.metaDB.DeleteCollection(r.Context(), id); err != nil {
+		http.Redirect(w, r, "/manage?err="+urlQueryEscape("删除合集失败："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, "/manage?msg="+urlQueryEscape("已删除合集"), http.StatusSeeOther)
+}
+
+// DeleteSiteSubmit handles POST /manage/sites/{id}/delete for empty sites only.
+func (h *Handler) DeleteSiteSubmit(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := h.metaDB.DeleteEmptySite(r.Context(), id); err != nil {
+		http.Redirect(w, r, "/manage?err="+urlQueryEscape("删除站点失败："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, "/manage?msg="+urlQueryEscape("已删除空站点"), http.StatusSeeOther)
 }
 
 // CreateGroupSubmit handles POST /manage/groups.

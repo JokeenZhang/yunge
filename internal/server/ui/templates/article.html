@@ -43,6 +43,10 @@
           <button type="submit" class="dropdown-item">浏览器模式重抓</button>
         </form>
         {{end}}
+        <form method="post" action="/articles/{{.Article.ID}}/delete" onsubmit="return confirm('确认永久删除这篇文章及其本地文件？');">
+          <input type="hidden" name="return_to" value="{{.BackURL}}">
+          <button type="submit" class="dropdown-item danger">删除文章</button>
+        </form>
       </div>
     </details>
   </div>

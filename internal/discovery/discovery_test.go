@@ -297,6 +297,10 @@ func TestDiscoverySurfacesFetchError(t *testing.T) {
 			t.Fatalf("expected HTTP 502 in error, got %q", err.Error())
 		}
 	}
+	// Failed discovery must not leave a ghost site in meta.sqlite.
+	if sites, lErr := metaDB.ListSites(context.Background(), ""); lErr != nil || len(sites) != 0 {
+		t.Fatalf("expected zero ghost sites after failed discovery, got sites=%+v err=%v", sites, lErr)
+	}
 }
 
 func TestDiscoveryTransientEOFRetry(t *testing.T) {

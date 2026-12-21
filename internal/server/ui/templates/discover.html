@@ -120,23 +120,34 @@
           {{end}}
         </select>
       </div>
-      <div>
-        <div class="nav-label" style="padding:0 0 4px;">正文选择器（可选）</div>
-        <input type="text" name="content_selector" value="{{.DefaultSelector}}" placeholder="如 article.post">
-      </div>
-      <div>
-        <div class="nav-label" style="padding:0 0 4px;">包含正则（可选）</div>
-        <input type="text" name="include_regex" placeholder="如 /posts/">
-      </div>
-      <div>
-        <div class="nav-label" style="padding:0 0 4px;">排除正则（可选）</div>
-        <input type="text" name="exclude_regex" placeholder="如 /drafts/">
-      </div>
       <label style="display:flex; align-items:center; gap:6px; padding-top:20px;">
         <input type="checkbox" name="sync_enabled" value="1">
         开启增量同步追踪
       </label>
     </div>
+
+    <details style="margin-bottom:12px; border:1px solid var(--border); border-radius:8px; padding:10px 12px;">
+      <summary class="muted" style="cursor:pointer; font-size:13px;">高级抓取规则（可选：正文 CSS 选择器 / 正则过滤 / 实时测试）</summary>
+      <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:10px; margin-top:10px;">
+        <div>
+          <div class="nav-label" style="padding:0 0 4px;">正文 CSS 选择器</div>
+          <input type="text" id="discover-content-selector" name="content_selector" value="{{.DefaultSelector}}" placeholder="如 article.post">
+        </div>
+        <div>
+          <div class="nav-label" style="padding:0 0 4px;">包含正则</div>
+          <input type="text" name="include_regex" placeholder="如 /posts/">
+        </div>
+        <div>
+          <div class="nav-label" style="padding:0 0 4px;">排除正则</div>
+          <input type="text" name="exclude_regex" placeholder="如 /drafts/">
+        </div>
+      </div>
+      <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:10px;">
+        <input type="url" id="selector-sample-url" value="{{.SampleURL}}" placeholder="输入一篇样例文章 URL 测试选择器" style="flex:1; min-width:220px;">
+        <button type="button" id="test-selector-btn" class="btn btn-sm">测试提取效果</button>
+      </div>
+      <div id="selector-preview-box" class="muted" style="margin-top:8px; font-size:12px; display:none; padding:8px 10px; background:var(--surface-alt); border-radius:6px;"></div>
+    </details>
 
     <button type="submit" class="btn btn-primary">确认并批量入队收割</button>
   </form>

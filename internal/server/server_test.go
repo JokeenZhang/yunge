@@ -581,3 +581,109 @@ func TestJobsPaginationAndStatusFilterHTTP(t *testing.T) {
 		t.Fatalf("GET /sites/{id} missing year tabs or pagination")
 	}
 }
+
+func TestManagementCRUDAndArticleDeleteHTTP(t *testing.T) {
+	srv, metaDB, searchDB, vaultDir := newTestServer(t, "")
+	ctx := context.Background()
+
+	// Create group and collection, then update via UI POST routes.
+	g, err := metaDB.CreateSiteGroup(ctx, "OldGroup", "📚", 0)
+	if err != nil {
+		t.Fatalf("create group: %v", err)
+	}
+	upGrp := httptest.NewRequest(http.MethodPost, "/manage/groups/"+g.ID+"/update", bytes.NewBufferString("name=NewGroup&icon=🚀"))
+	upGrp.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	upGrpRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(upGrpRec, upGrp)
+	if upGrpRec.Code != http.StatusSeeOther {
+		t.Fatalf("update group status=%d", upGrpRec.Code)
+	}
+	if got, _ := metaDB.GetSiteGroup(ctx, g.ID); got.Name != "NewGroup" {
+		t.Fatalf("expected renamed group NewGroup, got %+v", got)
+	}
+
+	c, err := metaDB.CreateCollection(ctx, "OldCol", "desc", 0)
+	if err != nil {
+		t.Fatalf("create collection: %v", err)
+	}
+	upCol := httptest.NewRequest(http.MethodPost, "/manage/collections/"+c.ID+"/update", bytes.NewBufferString("name=NewCol&description=updated"))
+	upCol.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	upColRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(upColRec, upCol)
+	if upColRec.Code != http.StatusSeeOther {
+		t.Fatalf("update collection status=%d", upColRec.Code)
+	}
+	if got, _ := metaDB.GetCollection(ctx, c.ID); got.Name != "NewCol" {
+		t.Fatalf("expected renamed collection NewCol, got %+v", got)
+	}
+
+	// Empty site appears with delete button on /manage and can be deleted cleanly.
+	emptySite, err := metaDB.UpsertSite(ctx, meta.Site{
+		SiteKey: "ghost.example.com",
+		Host:    "ghost.example.com",
+		Title:   "Ghost Site",
+		BaseURL: "https://ghost.example.com",
+		Mode:    "adhoc",
+	})
+	if err != nil {
+		t.Fatalf("create empty site: %v", err)
+	}
+	manageReq := httptest.NewRequest(http.MethodGet, "/manage", nil)
+	manageRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(manageRec, manageReq)
+	if manageRec.Code != http.StatusOK || !strings.Contains(manageRec.Body.String(), "删除空站") || !strings.Contains(manageRec.Body.String(), "/manage/sites/"+emptySite.ID+"/delete") {
+		t.Fatalf("expected empty site delete button on /manage")
+	}
+	delSiteReq := httptest.NewRequest(http.MethodPost, "/manage/sites/"+emptySite.ID+"/delete", nil)
+	delSiteRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(delSiteRec, delSiteReq)
+	if delSiteRec.Code != http.StatusSeeOther {
+		t.Fatalf("delete empty site status=%d", delSiteRec.Code)
+	}
+	if _, err := metaDB.GetSite(ctx, emptySite.ID); err == nil {
+		t.Fatalf("expected empty site to be deleted")
+	}
+
+	// Delete article removes DB row, FTS entry, and hot vault directory.
+	site, _ := metaDB.UpsertSite(ctx, meta.Site{
+		SiteKey: "del.example.com",
+		Host:    "del.example.com",
+		Title:   "Del Site",
+		BaseURL: "https://del.example.com",
+		Mode:    "adhoc",
+	})
+	relDir := vault.ArticleRelDir("adhoc", site.SiteKey, "2026-01-01T00:00:00Z", "del12345", "ToDelete")
+	artID := meta.NewID()
+	if _, err := vault.WriteArticleAtomic(vaultDir, "sdel", relDir, vault.ArticleMeta{ID: artID, SiteKey: site.SiteKey, SiteHost: site.Host, SiteMode: "adhoc", Title: "ToDelete", URLHash: "del12345"}, "body", "<p>body</p>"); err != nil {
+		t.Fatalf("write article: %v", err)
+	}
+	if _, err := metaDB.UpsertArticle(ctx, meta.Article{
+		ID:            artID,
+		SiteID:        site.ID,
+		OriginalURL:   "https://del.example.com/1",
+		CanonicalURL:  "https://del.example.com/1",
+		URLHash:       "del12345",
+		Title:         "ToDelete",
+		ArchiveStatus: "archived",
+		VaultRelPath:  relDir,
+	}); err != nil {
+		t.Fatalf("upsert article: %v", err)
+	}
+	_ = searchDB.Upsert(ctx, search.Document{ArticleID: artID, SiteHost: site.Host, Title: "ToDelete", BodyText: "deletable unique keyword"})
+
+	delArtReq := httptest.NewRequest(http.MethodDelete, "/api/v1/articles/"+artID, nil)
+	delArtRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(delArtRec, delArtReq)
+	if delArtRec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE /api/v1/articles status=%d", delArtRec.Code)
+	}
+	if _, err := metaDB.GetArticle(ctx, artID); err == nil {
+		t.Fatalf("expected deleted article removed from meta DB")
+	}
+	if _, err := os.Stat(filepath.Join(vaultDir, filepath.FromSlash(relDir))); !os.IsNotExist(err) {
+		t.Fatalf("expected hot vault dir removed, err=%v", err)
+	}
+	if hits, err := searchDB.Query(ctx, "deletable", 10); err != nil || len(hits) != 0 {
+		t.Fatalf("expected FTS entry removed, hits=%+v err=%v", hits, err)
+	}
+}

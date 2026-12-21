@@ -338,6 +338,55 @@
     });
   }
 
+  function setupSelectorTester() {
+    var btn = document.getElementById("test-selector-btn");
+    var urlInput = document.getElementById("selector-sample-url");
+    var selInput = document.getElementById("discover-content-selector");
+    var box = document.getElementById("selector-preview-box");
+    if (!btn || !urlInput || !selInput || !box) {
+      return;
+    }
+    btn.addEventListener("click", function () {
+      var sampleURL = (urlInput.value || "").trim();
+      var selector = (selInput.value || "").trim();
+      if (!sampleURL) {
+        box.style.display = "block";
+        box.textContent = "请先填写一篇样例文章 URL。";
+        return;
+      }
+      btn.disabled = true;
+      var orig = btn.textContent;
+      btn.textContent = "测试中…";
+      box.style.display = "block";
+      box.textContent = "正在拉取样例页面并解析…";
+      fetch("/api/v1/sites/test-selector", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: sampleURL, content_selector: selector })
+      })
+        .then(function (r) {
+          return r.json().then(function (data) { return { ok: r.ok, data: data }; });
+        })
+        .then(function (res) {
+          if (!res.ok) {
+            box.textContent = "测试失败：" + (res.data && res.data.error ? res.data.error : "未知错误");
+            return;
+          }
+          var d = res.data || {};
+          box.textContent = "匹配节点 " + (d.matched_count || 0) + " 个 · 提取约 " + (d.char_count || 0) + " 字\n" + (d.excerpt || "（无摘要）");
+          box.style.whiteSpace = "pre-wrap";
+        })
+        .catch(function () {
+          box.textContent = "测试请求失败，请检查网络。";
+        })
+        .finally(function () {
+          btn.disabled = false;
+          btn.textContent = orig;
+        });
+    });
+  }
+
   document.addEventListener("DOMContentLoaded", function () {
     setupThemeToggle();
     setupFlashDismiss();
@@ -348,5 +397,6 @@
     setupFormSubmitLoading();
     setupBackToTop();
     setupAjaxArticleActions();
+    setupSelectorTester();
   });
 })();
