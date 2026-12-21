@@ -61,23 +61,22 @@
       return;
     }
     var timer = setInterval(function () {
-      fetch("/api/v1/jobs?status=running", { credentials: "same-origin" })
+      fetch("/api/v1/jobs?limit=1", { credentials: "same-origin" })
         .then(function (r) { return r.ok ? r.json() : null; })
-        .then(function (running) {
-          return fetch("/api/v1/jobs?status=queued", { credentials: "same-origin" })
-            .then(function (r) { return r.ok ? r.json() : null; })
-            .then(function (queued) {
-              var rc = running && running.items ? running.items.length : 0;
-              var qc = queued && queued.items ? queued.items.length : 0;
-              var total = rc + qc;
-              badge.textContent = String(total);
-              if (total === 0) {
-                clearInterval(timer);
-                if (location.pathname === "/" || location.pathname === "/jobs") {
-                  location.reload();
-                }
-              }
-            });
+        .then(function (data) {
+          if (!data || !data.counts) {
+            return;
+          }
+          var total = (data.counts.queued || 0) + (data.counts.running || 0) + (data.counts.retrying || 0);
+          badge.textContent = String(total);
+          if (total === 0) {
+            clearInterval(timer);
+            var isPagedJobs = location.pathname === "/jobs" &&
+              (location.search.indexOf("before_id=") !== -1 || location.search.indexOf("after_id=") !== -1);
+            if (location.pathname === "/" || (location.pathname === "/jobs" && !isPagedJobs)) {
+              location.reload();
+            }
+          }
         })
         .catch(function () {});
     }, 2000);

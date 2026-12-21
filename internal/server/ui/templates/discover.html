@@ -12,7 +12,7 @@
 
 <div class="card">
   <p class="muted" style="margin:0 0 10px;">
-    支持独立博客主页（自动探测 Sitemap / 归档分页 / RSS）以及 <strong>GitHub 仓库主页</strong>（自动发现仓库内全部 Markdown 笔记）。
+    用于批量收割博客主页（自动探测 Sitemap / 归档分页 / RSS）、专栏目录页或 <strong>GitHub 仓库</strong>。确认入队后会归入左侧「博主分组」并按年份时间轴展示；若只是收藏一篇文章，首页自动识别或直接保存单页即可，会归入「零散单篇」。
   </p>
   <form method="post" action="/discover" style="display:flex; flex-direction:column; gap:8px;">
     <div style="display:flex; gap:8px;">
@@ -30,6 +30,14 @@
       GitHub 仓库启用递归扫描子目录 .md（调用 GitHub Trees API）
     </label>
   </form>
+  {{if .PrefillURL}}
+  <form method="post" action="/capture" style="display:flex; align-items:center; gap:8px; margin-top:10px; padding-top:10px; border-top:1px solid var(--border); font-size:13px;">
+    <span class="muted">不想批量抓取？</span>
+    <input type="hidden" name="url" value="{{.PrefillURL}}">
+    <input type="hidden" name="mode" value="single">
+    <button type="submit" class="btn btn-sm">仅保存当前页本身（单篇剪藏）</button>
+  </form>
+  {{end}}
   {{if .BuiltinRules}}
   <details style="margin-top:12px;">
     <summary class="muted" style="cursor:pointer; font-size:12px;">查看已内置站点提取规则（{{len .BuiltinRules}} 项）</summary>

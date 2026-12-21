@@ -216,16 +216,6 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 		sortBy = "published"
 	}
 
-	discoverHintURL := ""
-	if rawSuggest := strings.TrimSpace(q.Get("suggest_url")); rawSuggest != "" {
-		if canonSuggest, _, cErr := capture.CanonicalizeURL(rawSuggest); cErr == nil {
-			discoverHintURL = "/discover?url=" + urlQueryEscape(canonSuggest)
-			if q.Get("suggest_entry") == "1" {
-				discoverHintURL += "&entry_page_only=1"
-			}
-		}
-	}
-
 	if view == "" && siteID == "" && colID == "" && tag == "" && searchQ == "" {
 		view = "all"
 	}
@@ -345,8 +335,6 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 		sp.Del("cursor")
 		sp.Del("msg")
 		sp.Del("err")
-		sp.Del("suggest_url")
-		sp.Del("suggest_entry")
 		return "/?" + sp.Encode()
 	}
 
@@ -354,6 +342,7 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 		"Title":            heading + " · 芸阁",
 		"Sidebar":          sidebar,
 		"Heading":          heading,
+		"ActiveView":       view,
 		"SearchQ":          searchQ,
 		"Engine":           engine,
 		"Items":            items,
@@ -362,7 +351,6 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 		"SortBy":           sortBy,
 		"SortArchivedURL":  buildSortURL("archived"),
 		"SortPublishedURL": buildSortURL("published"),
-		"DiscoverHintURL":  discoverHintURL,
 		"Flash":            flash,
 		"FlashError":       flashErr,
 	})
@@ -523,11 +511,17 @@ func (h *Handler) DiscoverSubmit(w http.ResponseWriter, r *http.Request) {
 		RecursiveGitHubTree: recursiveTree,
 		EntryPageOnly:       entryOnly,
 	})
+	baseQuery := "url=" + urlQueryEscape(entryURL)
+	if entryOnly {
+		baseQuery += "&entry_page_only=1"
+	} else {
+		baseQuery += "&entry_page_only=0"
+	}
 	if err != nil {
-		http.Redirect(w, r, "/discover?err="+urlQueryEscape("发现失败："+err.Error()), http.StatusSeeOther)
+		http.Redirect(w, r, "/discover?"+baseQuery+"&err="+urlQueryEscape("发现失败："+err.Error()), http.StatusSeeOther)
 		return
 	}
-	http.Redirect(w, r, "/discover?batch_id="+urlQueryEscape(view.BatchID)+"&msg="+urlQueryEscape(fmt.Sprintf("共发现 %d 个候选链接，请勾选前缀并确认入队", view.Total)), http.StatusSeeOther)
+	http.Redirect(w, r, "/discover?batch_id="+urlQueryEscape(view.BatchID)+"&"+baseQuery+"&msg="+urlQueryEscape(fmt.Sprintf("共发现 %d 个候选链接，请勾选前缀并确认入队", view.Total)), http.StatusSeeOther)
 }
 
 // DiscoverCommitSubmit handles POST /discover/{batch_id}/commit.
@@ -627,16 +621,41 @@ func (h *Handler) ImportLinkdingSubmit(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/import?msg="+urlQueryEscape(fmt.Sprintf("已从 Linkding 拉取 %d 条书签，入队 %d 篇", len(items), queued)), http.StatusSeeOther)
 }
 
-// CaptureSubmit handles quick URL submission from the Web UI top bar.
+// CaptureSubmit handles unified smart URL submission from the Web UI top bar.
 func (h *Handler) CaptureSubmit(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
 		http.Redirect(w, r, "/?err=invalid+form", http.StatusSeeOther)
 		return
 	}
 	rawURL := strings.TrimSpace(r.FormValue("url"))
+	mode := strings.TrimSpace(r.FormValue("mode"))
 	canon, _, err := capture.CanonicalizeURL(rawURL)
 	if err != nil {
 		http.Redirect(w, r, "/?err="+urlQueryEscape("请输入有效的 http/https 链接"), http.StatusSeeOther)
+		return
+	}
+	suggest, entryOnly := suggestDiscoveryForURL(canon)
+	shouldDiscover := mode == "discover" || ((mode == "" || mode == "auto") && suggest)
+	if shouldDiscover && h.discovery != nil {
+		view, dErr := h.discovery.DiscoverWithOptions(r.Context(), canon, discovery.DiscoverOptions{
+			EntryPageOnly: entryOnly,
+		})
+		baseQuery := "url=" + urlQueryEscape(canon)
+		if entryOnly {
+			baseQuery += "&entry_page_only=1"
+		} else {
+			baseQuery += "&entry_page_only=0"
+		}
+		if dErr != nil {
+			http.Redirect(w, r, "/discover?"+baseQuery+"&err="+urlQueryEscape("自动发现失败："+dErr.Error()+"；可调整选项重试或点击下方「仅保存当前页本身」"), http.StatusSeeOther)
+			return
+		}
+		if view.Total == 0 {
+			http.Redirect(w, r, "/discover?"+baseQuery+"&err="+urlQueryEscape("未发现站内文章列表；可调整选项重试或点击下方「仅保存当前页本身」"), http.StatusSeeOther)
+			return
+		}
+		msg := fmt.Sprintf("已自动识别为站点/专栏/仓库，共发现 %d 条候选链接；请确认批量入队，或点下方仅保存当前页本身", view.Total)
+		http.Redirect(w, r, "/discover?batch_id="+urlQueryEscape(view.BatchID)+"&"+baseQuery+"&msg="+urlQueryEscape(msg), http.StatusSeeOther)
 		return
 	}
 	job, err := h.scheduler.Enqueue(r.Context(), "capture_static", canon, "", "", queue.PriorityManual)
@@ -648,16 +667,7 @@ func (h *Handler) CaptureSubmit(w http.ResponseWriter, r *http.Request) {
 	if h.runner != nil {
 		h.runner.NotifyJob()
 	}
-	redirectURL := "/?msg=" + urlQueryEscape(fmt.Sprintf("已加入单篇抓取队列（任务 #%d）", job.ID))
-	if suggest, entryOnly := suggestDiscoveryForURL(canon); suggest {
-		redirectURL += "&suggest_url=" + urlQueryEscape(canon)
-		if entryOnly {
-			redirectURL += "&suggest_entry=1"
-		} else {
-			redirectURL += "&suggest_entry=0"
-		}
-	}
-	http.Redirect(w, r, redirectURL, http.StatusSeeOther)
+	http.Redirect(w, r, "/?msg="+urlQueryEscape(fmt.Sprintf("已加入单篇抓取队列（任务 #%d）", job.ID)), http.StatusSeeOther)
 }
 
 var columnDirectoryNames = map[string]bool{
@@ -850,7 +860,7 @@ func (h *Handler) ArticleUpdate(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/articles/"+id+"?msg="+urlQueryEscape("已保存并同步 meta.json"), http.StatusSeeOther)
 }
 
-// JobsPage displays recent crawl jobs and retry buttons.
+// JobsPage displays keyset-paginated crawl jobs with status filters and retry buttons.
 func (h *Handler) JobsPage(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	sidebar, err := h.buildSidebar(ctx, "jobs", "", "", "")
@@ -858,16 +868,97 @@ func (h *Handler) JobsPage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	jobs, err := h.scheduler.ListJobs(ctx, "", 100)
+	q := r.URL.Query()
+	status := strings.TrimSpace(q.Get("status"))
+	limit := 50
+	if lim, err := strconv.Atoi(q.Get("limit")); err == nil && lim > 0 {
+		if lim > 200 {
+			lim = 200
+		}
+		limit = lim
+	}
+	var beforeID, afterID int64
+	if v, err := strconv.ParseInt(q.Get("before_id"), 10, 64); err == nil && v > 0 {
+		beforeID = v
+	}
+	if v, err := strconv.ParseInt(q.Get("after_id"), 10, 64); err == nil && v > 0 {
+		afterID = v
+	}
+
+	page, err := h.scheduler.ListJobsPage(ctx, queue.JobFilter{
+		Status:   status,
+		BeforeID: beforeID,
+		AfterID:  afterID,
+		Limit:    limit,
+	})
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
+
+	filteredTotal := page.Counts.All
+	switch status {
+	case "queued":
+		filteredTotal = page.Counts.Queued
+	case "running":
+		filteredTotal = page.Counts.Running
+	case "retrying":
+		filteredTotal = page.Counts.Retrying
+	case "done":
+		filteredTotal = page.Counts.Done
+	case "dead_letter":
+		filteredTotal = page.Counts.DeadLetter
+	case "canceled":
+		filteredTotal = page.Counts.Canceled
+	}
+
+	buildJobsURL := func(st string, bID, aID int64) string {
+		params := url.Values{}
+		if st != "" {
+			params.Set("status", st)
+		}
+		if limit != 50 {
+			params.Set("limit", strconv.Itoa(limit))
+		}
+		if bID > 0 {
+			params.Set("before_id", strconv.FormatInt(bID, 10))
+		}
+		if aID > 0 {
+			params.Set("after_id", strconv.FormatInt(aID, 10))
+		}
+		if enc := params.Encode(); enc != "" {
+			return "/jobs?" + enc
+		}
+		return "/jobs"
+	}
+
+	var firstID, lastID int64
+	if len(page.Items) > 0 {
+		firstID = page.Items[0].ID
+		lastID = page.Items[len(page.Items)-1].ID
+	}
+
 	h.exec(w, "jobs.html", map[string]any{
-		"Title":   "抓取队列 · 芸阁",
-		"Sidebar": sidebar,
-		"Jobs":    jobs,
-		"Flash":   strings.TrimSpace(r.URL.Query().Get("msg")),
+		"Title":         "抓取队列 · 芸阁",
+		"Sidebar":       sidebar,
+		"Jobs":          page.Items,
+		"Counts":        page.Counts,
+		"ActiveStatus":  status,
+		"FilteredTotal": filteredTotal,
+		"HasPrev":       page.HasPrev,
+		"HasMore":       page.HasMore,
+		"FirstPageURL":  buildJobsURL(status, 0, 0),
+		"PrevPageURL":   buildJobsURL(status, 0, page.PrevAfterID),
+		"NextPageURL":   buildJobsURL(status, page.NextBeforeID, 0),
+		"StatusURLAll":  buildJobsURL("", 0, 0),
+		"StatusURLQ":    buildJobsURL("queued", 0, 0),
+		"StatusURLRun":  buildJobsURL("running", 0, 0),
+		"StatusURLRet":  buildJobsURL("retrying", 0, 0),
+		"StatusURLDone": buildJobsURL("done", 0, 0),
+		"StatusURLDead": buildJobsURL("dead_letter", 0, 0),
+		"FirstID":       firstID,
+		"LastID":        lastID,
+		"Flash":         strings.TrimSpace(q.Get("msg")),
 	})
 }
 

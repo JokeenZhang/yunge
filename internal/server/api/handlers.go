@@ -979,15 +979,28 @@ func (h *Handler) RemoveArticleFromCollection(w http.ResponseWriter, r *http.Req
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// ListJobs handles GET /api/v1/jobs.
+// ListJobs handles GET /api/v1/jobs with keyset pagination and status counts.
 func (h *Handler) ListJobs(w http.ResponseWriter, r *http.Request) {
-	status := strings.TrimSpace(r.URL.Query().Get("status"))
-	jobs, err := h.scheduler.ListJobs(r.Context(), status, 100)
+	q := r.URL.Query()
+	f := queue.JobFilter{
+		Status: strings.TrimSpace(q.Get("status")),
+		Limit:  50,
+	}
+	if lim, err := strconv.Atoi(q.Get("limit")); err == nil && lim > 0 {
+		f.Limit = lim
+	}
+	if beforeID, err := strconv.ParseInt(q.Get("before_id"), 10, 64); err == nil && beforeID > 0 {
+		f.BeforeID = beforeID
+	}
+	if afterID, err := strconv.ParseInt(q.Get("after_id"), 10, 64); err == nil && afterID > 0 {
+		f.AfterID = afterID
+	}
+	page, err := h.scheduler.ListJobsPage(r.Context(), f)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to list jobs")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": jobs})
+	writeJSON(w, http.StatusOK, page)
 }
 
 // RetryJob handles POST /api/v1/jobs/{id}/retry.

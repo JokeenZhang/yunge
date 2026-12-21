@@ -449,12 +449,101 @@ func (s *Scheduler) GetJob(ctx context.Context, id int64) (meta.CrawlJob, error)
 	return j, err
 }
 
-// ListJobs returns recent crawl jobs ordered by newest first.
-func (s *Scheduler) ListJobs(ctx context.Context, statusFilter string, limit int) ([]meta.CrawlJob, error) {
-	if limit <= 0 || limit > 200 {
-		limit = 50
+// JobStatusCounts summarizes crawl_jobs counts across all lifecycle states.
+type JobStatusCounts struct {
+	All        int `json:"all"`
+	Queued     int `json:"queued"`
+	Running    int `json:"running"`
+	Retrying   int `json:"retrying"`
+	Done       int `json:"done"`
+	DeadLetter int `json:"dead_letter"`
+	Canceled   int `json:"canceled"`
+}
+
+// JobFilter configures keyset pagination and status filtering for crawl_jobs.
+type JobFilter struct {
+	Status   string
+	BeforeID int64
+	AfterID  int64
+	Limit    int
+}
+
+// JobListPage is a keyset-paginated slice of crawl jobs with global status counts.
+type JobListPage struct {
+	Items        []meta.CrawlJob `json:"items"`
+	NextBeforeID int64           `json:"next_before_id,omitempty"`
+	PrevAfterID  int64           `json:"prev_after_id,omitempty"`
+	HasMore      bool            `json:"has_more"`
+	HasPrev      bool            `json:"has_prev"`
+	Counts       JobStatusCounts `json:"counts"`
+}
+
+var validJobStatuses = map[string]bool{
+	"queued":      true,
+	"running":     true,
+	"retrying":    true,
+	"done":        true,
+	"dead_letter": true,
+	"canceled":    true,
+}
+
+// GetJobStatusCounts aggregates crawl_jobs row counts grouped by status.
+func (s *Scheduler) GetJobStatusCounts(ctx context.Context) (JobStatusCounts, error) {
+	rows, err := s.metaDB.ReadPool().QueryContext(ctx, `SELECT status, COUNT(*) FROM crawl_jobs GROUP BY status`)
+	if err != nil {
+		return JobStatusCounts{}, err
 	}
-	q := `
+	defer rows.Close()
+
+	var c JobStatusCounts
+	for rows.Next() {
+		var status string
+		var n int
+		if err := rows.Scan(&status, &n); err != nil {
+			return JobStatusCounts{}, err
+		}
+		c.All += n
+		switch status {
+		case "queued":
+			c.Queued = n
+		case "running":
+			c.Running = n
+		case "retrying":
+			c.Retrying = n
+		case "done":
+			c.Done = n
+		case "dead_letter":
+			c.DeadLetter = n
+		case "canceled":
+			c.Canceled = n
+		}
+	}
+	return c, rows.Err()
+}
+
+// ListJobsPage returns crawl jobs ordered newest-first (id DESC) using primary-key keyset pagination.
+func (s *Scheduler) ListJobsPage(ctx context.Context, f JobFilter) (JobListPage, error) {
+	if f.Limit <= 0 {
+		f.Limit = 50
+	}
+	if f.Limit > 200 {
+		f.Limit = 200
+	}
+	counts, err := s.GetJobStatusCounts(ctx)
+	if err != nil {
+		return JobListPage{}, err
+	}
+	page := JobListPage{
+		Items:  []meta.CrawlJob{},
+		Counts: counts,
+	}
+
+	status := strings.TrimSpace(f.Status)
+	if status != "" && !validJobStatuses[status] {
+		return page, nil
+	}
+
+	const selectCols = `
 SELECT j.id, j.job_type,
        CASE
          WHEN j.article_id IS NOT NULL AND j.article_id != '' THEN j.article_id
@@ -467,17 +556,37 @@ SELECT j.id, j.job_type,
        j.run_after, COALESCE(j.locked_by, ''), COALESCE(j.lease_expires_at, ''),
        j.last_http_status, j.last_error, j.created_at, COALESCE(j.finished_at, '')
 FROM crawl_jobs j`
+
+	var where []string
 	var args []any
-	if statusFilter != "" {
-		q += ` WHERE j.status = ?`
-		args = append(args, statusFilter)
+	if status != "" {
+		where = append(where, "j.status = ?")
+		args = append(args, status)
 	}
-	q += ` ORDER BY j.id DESC LIMIT ?`
-	args = append(args, limit)
+
+	backward := f.AfterID > 0
+	if backward {
+		where = append(where, "j.id > ?")
+		args = append(args, f.AfterID)
+	} else if f.BeforeID > 0 {
+		where = append(where, "j.id < ?")
+		args = append(args, f.BeforeID)
+	}
+
+	q := selectCols
+	if len(where) > 0 {
+		q += " WHERE " + strings.Join(where, " AND ")
+	}
+	if backward {
+		q += " ORDER BY j.id ASC LIMIT ?"
+	} else {
+		q += " ORDER BY j.id DESC LIMIT ?"
+	}
+	args = append(args, f.Limit+1)
 
 	rows, err := s.metaDB.ReadPool().QueryContext(ctx, q, args...)
 	if err != nil {
-		return nil, err
+		return JobListPage{}, err
 	}
 	defer rows.Close()
 
@@ -491,14 +600,100 @@ FROM crawl_jobs j`
 			&j.Attempt, &j.MaxAttempts, &j.RunAfter, &j.LockedBy,
 			&j.LeaseExpiresAt, &statusCode, &j.LastError, &j.CreatedAt, &j.FinishedAt,
 		); err != nil {
-			return nil, err
+			return JobListPage{}, err
 		}
 		if statusCode.Valid {
 			j.LastHTTPStatus = int(statusCode.Int64)
 		}
 		out = append(out, j)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return JobListPage{}, err
+	}
+
+	hasExtra := len(out) > f.Limit
+	if hasExtra {
+		out = out[:f.Limit]
+	}
+
+	existsQuery := func(op string, id int64) (bool, error) {
+		var exists int
+		var eq string
+		var eArgs []any
+		if status != "" {
+			eq = fmt.Sprintf("SELECT EXISTS(SELECT 1 FROM crawl_jobs WHERE status = ? AND id %s ?)", op)
+			eArgs = []any{status, id}
+		} else {
+			eq = fmt.Sprintf("SELECT EXISTS(SELECT 1 FROM crawl_jobs WHERE id %s ?)", op)
+			eArgs = []any{id}
+		}
+		if err := s.metaDB.ReadPool().QueryRowContext(ctx, eq, eArgs...).Scan(&exists); err != nil {
+			return false, err
+		}
+		return exists != 0, nil
+	}
+
+	if backward {
+		// Reverse ASC batch back to newest-first (id DESC).
+		for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+			out[i], out[j] = out[j], out[i]
+		}
+		page.HasPrev = hasExtra
+		if len(out) > 0 {
+			more, err := existsQuery("<", out[len(out)-1].ID)
+			if err != nil {
+				return JobListPage{}, err
+			}
+			page.HasMore = more
+		}
+	} else {
+		page.HasMore = hasExtra
+		if f.BeforeID > 0 {
+			if len(out) > 0 {
+				prev, err := existsQuery(">", out[0].ID)
+				if err != nil {
+					return JobListPage{}, err
+				}
+				page.HasPrev = prev
+			} else {
+				var exists int
+				var eq string
+				var eArgs []any
+				if status != "" {
+					eq = "SELECT EXISTS(SELECT 1 FROM crawl_jobs WHERE status = ?)"
+					eArgs = []any{status}
+				} else {
+					eq = "SELECT EXISTS(SELECT 1 FROM crawl_jobs)"
+				}
+				if err := s.metaDB.ReadPool().QueryRowContext(ctx, eq, eArgs...).Scan(&exists); err != nil {
+					return JobListPage{}, err
+				}
+				page.HasPrev = exists != 0
+			}
+		}
+	}
+
+	if out != nil {
+		page.Items = out
+	}
+	if len(page.Items) > 0 {
+		if page.HasMore {
+			page.NextBeforeID = page.Items[len(page.Items)-1].ID
+		}
+		if page.HasPrev {
+			page.PrevAfterID = page.Items[0].ID
+		}
+	}
+	return page, nil
+}
+
+// ListJobs returns recent crawl jobs ordered by newest first.
+func (s *Scheduler) ListJobs(ctx context.Context, statusFilter string, limit int) ([]meta.CrawlJob, error) {
+	page, err := s.ListJobsPage(ctx, JobFilter{Status: statusFilter, Limit: limit})
+	if err != nil {
+		return nil, err
+	}
+	return page.Items, nil
 }
 
 func nullStr(s string) any {

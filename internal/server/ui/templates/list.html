@@ -1,9 +1,13 @@
 {{define "content"}}
 <div class="topbar">
-  <form class="toolbar-form" method="post" action="/capture">
-    <input type="url" name="url" placeholder="粘贴单篇文章 URL 快速剪藏…" required>
-    <button type="submit" class="btn btn-primary">单篇剪藏</button>
-    <a class="btn" href="/discover">整站/专栏发现</a>
+  <form class="toolbar-form" method="post" action="/capture" style="max-width:680px;">
+    <input type="url" name="url" placeholder="粘贴文章、博客主页、专栏页或 GitHub 仓库链接…" required>
+    <select name="mode" style="width:auto; flex:0 0 auto;">
+      <option value="auto" selected>自动识别</option>
+      <option value="single">仅当前页</option>
+      <option value="discover">批量发现</option>
+    </select>
+    <button type="submit" class="btn btn-primary">剪藏</button>
   </form>
   <form class="toolbar-form" method="get" action="/" style="max-width:340px;">
     <input type="text" name="q" value="{{.SearchQ}}" placeholder="搜索标题、标签或正文…">
@@ -12,15 +16,7 @@
 </div>
 
 {{if .Flash}}
-<div class="flash">
-  {{.Flash}}
-  {{if .DiscoverHintURL}}
-  <div style="margin-top:6px; font-size:13px;">
-    检测到该链接看起来是站点主页、仓库或专栏目录页；若想批量抓取其中文章：
-    <a class="btn btn-sm" href="{{.DiscoverHintURL}}" style="margin-left:8px;">去整站历史发现批量抓取 →</a>
-  </div>
-  {{end}}
-</div>
+<div class="flash">{{.Flash}}</div>
 {{end}}
 {{if .FlashError}}
 <div class="flash flash-err">{{.FlashError}}</div>
@@ -38,6 +34,12 @@
     {{end}}
   </div>
 </div>
+
+{{if eq .ActiveView "adhoc"}}
+<p class="muted" style="margin:0 0 12px; font-size:13px;">
+  这里存放单独剪藏的零散文章；通过批量发现导入的博客或仓库会归入左侧「博主分组」并按年份归档。
+</p>
+{{end}}
 
 <div class="card" style="padding:0;">
   {{if .Items}}

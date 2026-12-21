@@ -1,12 +1,26 @@
 {{define "content"}}
 <div class="topbar">
   <h2 style="margin:0; font-size:18px;">抓取队列</h2>
-  <a class="btn btn-sm" href="/jobs">刷新</a>
+  <a class="btn btn-sm" href="{{.FirstPageURL}}">刷新</a>
 </div>
 
 {{if .Flash}}
 <div class="flash">{{.Flash}}</div>
 {{end}}
+
+<div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin-bottom:12px;">
+  <div style="display:flex; flex-wrap:wrap; gap:6px;">
+    <a class="btn btn-sm {{if eq .ActiveStatus ""}}btn-primary{{end}}" href="{{.StatusURLAll}}">全部 ({{.Counts.All}})</a>
+    <a class="btn btn-sm {{if eq .ActiveStatus "queued"}}btn-primary{{end}}" href="{{.StatusURLQ}}">排队中 ({{.Counts.Queued}})</a>
+    <a class="btn btn-sm {{if eq .ActiveStatus "running"}}btn-primary{{end}}" href="{{.StatusURLRun}}">执行中 ({{.Counts.Running}})</a>
+    <a class="btn btn-sm {{if eq .ActiveStatus "retrying"}}btn-primary{{end}}" href="{{.StatusURLRet}}">重试中 ({{.Counts.Retrying}})</a>
+    <a class="btn btn-sm {{if eq .ActiveStatus "done"}}btn-primary{{end}}" href="{{.StatusURLDone}}">已完成 ({{.Counts.Done}})</a>
+    <a class="btn btn-sm {{if eq .ActiveStatus "dead_letter"}}btn-primary{{end}}" href="{{.StatusURLDead}}">死信 ({{.Counts.DeadLetter}})</a>
+  </div>
+  <span class="muted" style="font-size:12px;">
+    共 {{.FilteredTotal}} 条，当前显示 {{len .Jobs}} 条{{if gt (len .Jobs) 0}}（#{{.FirstID}} ~ #{{.LastID}}）{{end}}
+  </span>
+</div>
 
 <div class="card" style="padding:0; overflow-x:auto;">
   <table class="data-table">
@@ -48,10 +62,22 @@
       </tr>
       {{else}}
       <tr>
-        <td colspan="7" class="empty-state">队列暂无任务</td>
+        <td colspan="7" class="empty-state">队列暂无匹配任务</td>
       </tr>
       {{end}}
     </tbody>
   </table>
 </div>
+
+{{if or .HasPrev .HasMore}}
+<div style="display:flex; justify-content:center; align-items:center; gap:8px; margin-top:16px;">
+  {{if .HasPrev}}
+  <a class="btn btn-sm" href="{{.FirstPageURL}}">返回最新</a>
+  <a class="btn btn-sm" href="{{.PrevPageURL}}">← 上一页</a>
+  {{end}}
+  {{if .HasMore}}
+  <a class="btn btn-sm" href="{{.NextPageURL}}">下一页 →</a>
+  {{end}}
+</div>
+{{end}}
 {{end}}

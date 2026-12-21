@@ -190,4 +190,12 @@ CREATE INDEX IF NOT EXISTS idx_articles_archived_cursor
 	ON articles(COALESCE(archived_at, created_at) DESC, id DESC);
 `,
 	},
+	{
+		version: 3,
+		sql: `
+-- Composite index for status-filtered crawl_jobs keyset pagination
+CREATE INDEX IF NOT EXISTS idx_jobs_status_id
+	ON crawl_jobs(status, id DESC);
+`,
+	},
 }

@@ -294,3 +294,91 @@ func TestCompletePersistsArticleAndSiteID(t *testing.T) {
 		t.Fatalf("expected persisted article_id=%q site_id=%q, got %+v", art.ID, site.ID, jobs[0])
 	}
 }
+
+func TestListJobsPagePaginationAndCounts(t *testing.T) {
+	dir := t.TempDir()
+	metaDB, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+
+	ctx := context.Background()
+	sched := NewScheduler(metaDB)
+
+	// Seed 7 jobs: IDs 1..3 done, 4..5 dead_letter, 6..7 queued.
+	for i := 1; i <= 7; i++ {
+		j, err := sched.Enqueue(ctx, "capture_static", "https://jobs.example.com/"+string(rune('a'+i)), "", "", PriorityManual)
+		if err != nil {
+			t.Fatalf("enqueue %d: %v", i, err)
+		}
+		var targetStatus string
+		switch {
+		case i <= 3:
+			targetStatus = "done"
+		case i <= 5:
+			targetStatus = "dead_letter"
+		default:
+			targetStatus = "queued"
+		}
+		if targetStatus != "queued" {
+			if _, err := metaDB.WritePool().ExecContext(ctx, `UPDATE crawl_jobs SET status = ? WHERE id = ?`, targetStatus, j.ID); err != nil {
+				t.Fatalf("set status %d: %v", i, err)
+			}
+		}
+	}
+
+	// Forward pagination (limit=3): [7,6,5] -> [4,3,2] -> [1].
+	p1, err := sched.ListJobsPage(ctx, JobFilter{Limit: 3})
+	if err != nil {
+		t.Fatalf("page 1: %v", err)
+	}
+	if p1.Counts.All != 7 || p1.Counts.Done != 3 || p1.Counts.DeadLetter != 2 || p1.Counts.Queued != 2 {
+		t.Fatalf("unexpected counts: %+v", p1.Counts)
+	}
+	if len(p1.Items) != 3 || p1.Items[0].ID != 7 || p1.Items[2].ID != 5 || !p1.HasMore || p1.HasPrev || p1.NextBeforeID != 5 {
+		t.Fatalf("unexpected page 1: %+v", p1)
+	}
+
+	p2, err := sched.ListJobsPage(ctx, JobFilter{Limit: 3, BeforeID: p1.NextBeforeID})
+	if err != nil {
+		t.Fatalf("page 2: %v", err)
+	}
+	if len(p2.Items) != 3 || p2.Items[0].ID != 4 || p2.Items[2].ID != 2 || !p2.HasMore || !p2.HasPrev || p2.NextBeforeID != 2 || p2.PrevAfterID != 4 {
+		t.Fatalf("unexpected page 2: %+v", p2)
+	}
+
+	p3, err := sched.ListJobsPage(ctx, JobFilter{Limit: 3, BeforeID: p2.NextBeforeID})
+	if err != nil {
+		t.Fatalf("page 3: %v", err)
+	}
+	if len(p3.Items) != 1 || p3.Items[0].ID != 1 || p3.HasMore || !p3.HasPrev || p3.PrevAfterID != 1 {
+		t.Fatalf("unexpected page 3: %+v", p3)
+	}
+
+	// Backward pagination (after_id): [1] -> [4,3,2] -> [7,6,5].
+	b2, err := sched.ListJobsPage(ctx, JobFilter{Limit: 3, AfterID: p3.PrevAfterID})
+	if err != nil {
+		t.Fatalf("back page 2: %v", err)
+	}
+	if len(b2.Items) != 3 || b2.Items[0].ID != 4 || b2.Items[2].ID != 2 || !b2.HasMore || !b2.HasPrev || b2.PrevAfterID != 4 {
+		t.Fatalf("unexpected back page 2: %+v", b2)
+	}
+
+	b1, err := sched.ListJobsPage(ctx, JobFilter{Limit: 3, AfterID: b2.PrevAfterID})
+	if err != nil {
+		t.Fatalf("back page 1: %v", err)
+	}
+	if len(b1.Items) != 3 || b1.Items[0].ID != 7 || b1.Items[2].ID != 5 || !b1.HasMore || b1.HasPrev {
+		t.Fatalf("unexpected back page 1: %+v", b1)
+	}
+
+	// Status filter: dead_letter returns IDs [5,4].
+	dl, err := sched.ListJobsPage(ctx, JobFilter{Status: "dead_letter", Limit: 10})
+	if err != nil {
+		t.Fatalf("dead_letter page: %v", err)
+	}
+	if len(dl.Items) != 2 || dl.Items[0].ID != 5 || dl.Items[1].ID != 4 || dl.HasMore || dl.HasPrev {
+		t.Fatalf("unexpected dead_letter page: %+v", dl)
+	}
+}

@@ -361,41 +361,51 @@ func TestHomeSortingJobLinksAndDiscoveryGuidance(t *testing.T) {
 		t.Fatalf("expected Undated Earlier Post before Daily Index Page under sort=published")
 	}
 
-	// POST /capture with column directory URL redirects with suggest_url & suggest_entry=1.
-	capColReq := httptest.NewRequest(http.MethodPost, "/capture", bytes.NewBufferString("url=https%3A%2F%2Fblog.solazy.me%2FDaily%2F"))
+	// POST /capture with column directory URL in auto mode routes to /discover without enqueueing a single-page job.
+	capColReq := httptest.NewRequest(http.MethodPost, "/capture", bytes.NewBufferString("url=http%3A%2F%2F127.0.0.1%3A9%2FDaily%2F&mode=auto"))
 	capColReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	capColRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(capColRec, capColReq)
 	if capColRec.Code != http.StatusSeeOther {
-		t.Fatalf("POST /capture column status=%d", capColRec.Code)
+		t.Fatalf("POST /capture auto column status=%d", capColRec.Code)
 	}
 	colLoc := capColRec.Header().Get("Location")
-	if !strings.Contains(colLoc, "suggest_url=") || !strings.Contains(colLoc, "suggest_entry=1") {
-		t.Fatalf("expected discovery hint query params on column redirect, got %q", colLoc)
+	if !strings.HasPrefix(colLoc, "/discover?") || !strings.Contains(colLoc, "url=") || !strings.Contains(colLoc, "entry_page_only=1") {
+		t.Fatalf("expected auto discovery redirect for column URL, got %q", colLoc)
+	}
+	sched := queue.NewScheduler(metaDB)
+	if existing, _ := sched.ListJobs(ctx, "", 10); len(existing) != 0 {
+		t.Fatalf("expected zero single-page jobs enqueued in auto discovery mode, got %d", len(existing))
 	}
 
-	// Following the redirect renders a safe /discover link.
-	hintReq := httptest.NewRequest(http.MethodGet, colLoc, nil)
-	hintRec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(hintRec, hintReq)
-	if hintRec.Code != http.StatusOK {
-		t.Fatalf("GET hint page status=%d", hintRec.Code)
-	}
-	if !strings.Contains(hintRec.Body.String(), "/discover?url=https%3A%2F%2Fblog.solazy.me%2FDaily%2F&amp;entry_page_only=1") {
-		t.Fatalf("expected clickable discover hint link on /, body snippet missing")
+	// POST /capture with column URL in explicit single mode enqueues single-page job directly.
+	capSingleReq := httptest.NewRequest(http.MethodPost, "/capture", bytes.NewBufferString("url=https%3A%2F%2Fblog.solazy.me%2FDaily%2F&mode=single"))
+	capSingleReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	capSingleRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(capSingleRec, capSingleReq)
+	if capSingleRec.Code != http.StatusSeeOther || !strings.HasPrefix(capSingleRec.Header().Get("Location"), "/?msg=") {
+		t.Fatalf("expected single mode redirect to /?msg=, got status=%d loc=%q", capSingleRec.Code, capSingleRec.Header().Get("Location"))
 	}
 
-	// POST /capture with normal article URL emits NO discovery hint.
-	capPostReq := httptest.NewRequest(http.MethodPost, "/capture", bytes.NewBufferString("url=https%3A%2F%2Fblog.solazy.me%2F20261219%2F"))
+	// POST /capture with normal article URL in auto mode enqueues directly.
+	capPostReq := httptest.NewRequest(http.MethodPost, "/capture", bytes.NewBufferString("url=https%3A%2F%2Fblog.solazy.me%2F20261219%2F&mode=auto"))
 	capPostReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	capPostRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(capPostRec, capPostReq)
 	postLoc := capPostRec.Header().Get("Location")
-	if strings.Contains(postLoc, "suggest_url=") {
-		t.Fatalf("did not expect discovery hint for normal post URL, got %q", postLoc)
+	if !strings.HasPrefix(postLoc, "/?msg=") {
+		t.Fatalf("expected direct capture redirect for normal post URL, got %q", postLoc)
 	}
 
-	// GET /discover pre-fills URL and entry_page_only checkbox.
+	// GET /?view=adhoc explains adhoc vs blogger groups.
+	adhocReq := httptest.NewRequest(http.MethodGet, "/?view=adhoc", nil)
+	adhocRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(adhocRec, adhocReq)
+	if adhocRec.Code != http.StatusOK || !strings.Contains(adhocRec.Body.String(), "博主分组") {
+		t.Fatalf("expected adhoc explanatory note on /?view=adhoc")
+	}
+
+	// GET /discover pre-fills URL, checks entry_page_only, and renders single-page fallback button.
 	discReq := httptest.NewRequest(http.MethodGet, "/discover?url=https%3A%2F%2Fblog.solazy.me%2FDaily%2F&entry_page_only=1", nil)
 	discRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(discRec, discReq)
@@ -409,12 +419,11 @@ func TestHomeSortingJobLinksAndDiscoveryGuidance(t *testing.T) {
 	if !strings.Contains(discBody, `name="entry_page_only" value="1" checked`) {
 		t.Fatalf("expected entry_page_only checkbox to be pre-checked")
 	}
+	if !strings.Contains(discBody, `name="mode" value="single"`) || !strings.Contains(discBody, "仅保存当前页本身") {
+		t.Fatalf("expected single-page fallback form on /discover")
+	}
 
 	// Completed capture job without stored article_id is linked via ListJobs backfill and rendered on /jobs.
-	sched := queue.NewScheduler(metaDB)
-	if _, err := sched.Enqueue(ctx, "capture_static", dailyArt.CanonicalURL, "", "", queue.PriorityManual); err != nil {
-		t.Fatalf("enqueue job: %v", err)
-	}
 	claimed, err := sched.Claim(ctx, "w-test")
 	if err != nil || claimed == nil {
 		t.Fatalf("claim job: %v", err)
@@ -431,5 +440,67 @@ func TestHomeSortingJobLinksAndDiscoveryGuidance(t *testing.T) {
 	expectedLink := `href="/articles/` + dailyArt.ID + `">查看文章</a>`
 	if !strings.Contains(jobsRec.Body.String(), expectedLink) {
 		t.Fatalf("expected /jobs to contain %q", expectedLink)
+	}
+}
+
+func TestJobsPaginationAndStatusFilterHTTP(t *testing.T) {
+	srv, metaDB, _, _ := newTestServer(t, "")
+	ctx := context.Background()
+	sched := queue.NewScheduler(metaDB)
+
+	// Seed 55 jobs: 5 dead_letter, 50 done.
+	for i := 1; i <= 55; i++ {
+		j, err := sched.Enqueue(ctx, "capture_static", "https://page.example.com/post-"+string(rune('a'+(i%26)))+"-"+strings.Repeat("x", i%5)+"-"+string(rune('0'+(i/10)))+string(rune('0'+(i%10))), "", "", queue.PriorityManual)
+		if err != nil {
+			t.Fatalf("enqueue %d: %v", i, err)
+		}
+		st := "done"
+		if i <= 5 {
+			st = "dead_letter"
+		}
+		if _, err := metaDB.WritePool().ExecContext(ctx, `UPDATE crawl_jobs SET status = ? WHERE id = ?`, st, j.ID); err != nil {
+			t.Fatalf("update status %d: %v", i, err)
+		}
+	}
+
+	// Page 1 returns 50 rows with next link.
+	p1Req := httptest.NewRequest(http.MethodGet, "/jobs", nil)
+	p1Rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(p1Rec, p1Req)
+	p1Body := p1Rec.Body.String()
+	if p1Rec.Code != http.StatusOK || !strings.Contains(p1Body, "全部 (55)") || !strings.Contains(p1Body, "死信 (5)") {
+		t.Fatalf("GET /jobs missing expected counts")
+	}
+	if !strings.Contains(p1Body, "/jobs?before_id=") || !strings.Contains(p1Body, "下一页 →") {
+		t.Fatalf("GET /jobs missing next page link")
+	}
+
+	// API keyset pagination returns 20 items, next_before_id, has_more, and counts.
+	apiReq := httptest.NewRequest(http.MethodGet, "/api/v1/jobs?limit=20", nil)
+	apiRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(apiRec, apiReq)
+	var apiOut queue.JobListPage
+	if err := json.Unmarshal(apiRec.Body.Bytes(), &apiOut); err != nil {
+		t.Fatalf("decode /api/v1/jobs: %v", err)
+	}
+	if len(apiOut.Items) != 20 || !apiOut.HasMore || apiOut.NextBeforeID <= 0 || apiOut.Counts.All != 55 || apiOut.Counts.DeadLetter != 5 {
+		t.Fatalf("unexpected /api/v1/jobs page: len=%d hasMore=%v next=%d counts=%+v", len(apiOut.Items), apiOut.HasMore, apiOut.NextBeforeID, apiOut.Counts)
+	}
+
+	// Page 2 using before_id shows remaining 5 rows and prev link.
+	p2Req := httptest.NewRequest(http.MethodGet, "/jobs?before_id=6", nil)
+	p2Rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(p2Rec, p2Req)
+	p2Body := p2Rec.Body.String()
+	if p2Rec.Code != http.StatusOK || !strings.Contains(p2Body, "← 上一页") || !strings.Contains(p2Body, "after_id=") {
+		t.Fatalf("GET /jobs?before_id=6 missing prev page link")
+	}
+
+	// Status filter shows only 5 dead_letter rows.
+	dlReq := httptest.NewRequest(http.MethodGet, "/jobs?status=dead_letter", nil)
+	dlRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(dlRec, dlReq)
+	if dlRec.Code != http.StatusOK || !strings.Contains(dlRec.Body.String(), "共 5 条，当前显示 5 条") {
+		t.Fatalf("GET /jobs?status=dead_letter unexpected summary")
 	}
 }
