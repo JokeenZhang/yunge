@@ -16,12 +16,12 @@
   </p>
   <form method="post" action="/discover" style="display:flex; flex-direction:column; gap:8px;">
     <div style="display:flex; gap:8px;">
-      <input type="url" name="url" placeholder="https://example.com 或 https://github.com/owner/repo/tree/master" required>
+      <input type="url" name="url" value="{{.PrefillURL}}" placeholder="https://example.com 或 https://github.com/owner/repo/tree/master" required>
       <button type="submit" class="btn btn-primary">开始探测</button>
     </div>
     <!-- Opt-in entry-page-only scan for column/archive pages (unchecked by default) -->
     <label style="display:flex; align-items:center; gap:6px; font-size:13px; color:var(--muted);">
-      <input type="checkbox" name="entry_page_only" value="1">
+      <input type="checkbox" name="entry_page_only" value="1" {{if .PrefillEntryOnly}}checked{{end}}>
       仅发现当前入口页内链接（适合专栏/目录页，如 /Daily/、/archives/）
     </label>
     <!-- Opt-in recursive GitHub Trees API scan (unchecked by default) -->

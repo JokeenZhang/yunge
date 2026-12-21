@@ -205,6 +205,12 @@ func (r *Runner) executeJob(ctx context.Context, workerID string, job meta.Crawl
 				r.NotifyJob()
 			}
 		}
+		if res.Article.ID != "" {
+			job.ArticleID = res.Article.ID
+		}
+		if res.Article.SiteID != "" {
+			job.SiteID = res.Article.SiteID
+		}
 		if err := r.scheduler.Complete(ctx, job, res.HTTPStatus); err != nil {
 			r.logger.Error("failed completing job", "job_id", job.ID, "err", err)
 		}
@@ -224,6 +230,12 @@ func (r *Runner) executeJob(ctx context.Context, workerID string, job meta.Crawl
 				r.logger.Error("failed recording browser job failure", "job_id", job.ID, "err", failErr)
 			}
 			return
+		}
+		if res.Article.ID != "" {
+			job.ArticleID = res.Article.ID
+		}
+		if res.Article.SiteID != "" {
+			job.SiteID = res.Article.SiteID
 		}
 		if err := r.scheduler.Complete(ctx, job, res.HTTPStatus); err != nil {
 			r.logger.Error("failed completing browser job", "job_id", job.ID, "err", err)

@@ -136,6 +136,7 @@ type ArticleFilter struct {
 	CursorTime    string
 	CursorID      string
 	Limit         int
+	SortBy        string
 }
 
 // ArticleListPage is a cursor-paginated batch of articles.

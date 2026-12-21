@@ -601,6 +601,9 @@ func (h *Handler) ListArticles(w http.ResponseWriter, r *http.Request) {
 	if lim, err := strconv.Atoi(q.Get("limit")); err == nil && lim > 0 {
 		f.Limit = lim
 	}
+	if v := strings.TrimSpace(q.Get("sort")); v == "archived" || v == "published" {
+		f.SortBy = v
+	}
 	if cursor := strings.TrimSpace(q.Get("cursor")); cursor != "" {
 		ct, cid, err := meta.DecodeCursor(cursor)
 		if err != nil {

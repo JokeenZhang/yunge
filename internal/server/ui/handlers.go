@@ -210,6 +210,21 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 	cursor := strings.TrimSpace(q.Get("cursor"))
 	flash := strings.TrimSpace(q.Get("msg"))
 	flashErr := strings.TrimSpace(q.Get("err"))
+	sortParam := strings.TrimSpace(q.Get("sort"))
+	sortBy := "archived"
+	if sortParam == "published" || (siteID != "" && sortParam == "") {
+		sortBy = "published"
+	}
+
+	discoverHintURL := ""
+	if rawSuggest := strings.TrimSpace(q.Get("suggest_url")); rawSuggest != "" {
+		if canonSuggest, _, cErr := capture.CanonicalizeURL(rawSuggest); cErr == nil {
+			discoverHintURL = "/discover?url=" + urlQueryEscape(canonSuggest)
+			if q.Get("suggest_entry") == "1" {
+				discoverHintURL += "&entry_page_only=1"
+			}
+		}
+	}
 
 	if view == "" && siteID == "" && colID == "" && tag == "" && searchQ == "" {
 		view = "all"
@@ -266,7 +281,7 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	} else {
-		f := meta.ArticleFilter{Limit: 25}
+		f := meta.ArticleFilter{Limit: 25, SortBy: sortBy}
 		if cursor != "" {
 			if ct, cid, decErr := meta.DecodeCursor(cursor); decErr == nil {
 				f.CursorTime = ct
@@ -324,17 +339,32 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 		nextURL = "/?" + np.Encode()
 	}
 
+	buildSortURL := func(target string) string {
+		sp := r.URL.Query()
+		sp.Set("sort", target)
+		sp.Del("cursor")
+		sp.Del("msg")
+		sp.Del("err")
+		sp.Del("suggest_url")
+		sp.Del("suggest_entry")
+		return "/?" + sp.Encode()
+	}
+
 	h.exec(w, "list.html", map[string]any{
-		"Title":      heading + " · 芸阁",
-		"Sidebar":    sidebar,
-		"Heading":    heading,
-		"SearchQ":    searchQ,
-		"Engine":     engine,
-		"Items":      items,
-		"HasMore":    hasMore,
-		"NextURL":    nextURL,
-		"Flash":      flash,
-		"FlashError": flashErr,
+		"Title":            heading + " · 芸阁",
+		"Sidebar":          sidebar,
+		"Heading":          heading,
+		"SearchQ":          searchQ,
+		"Engine":           engine,
+		"Items":            items,
+		"HasMore":          hasMore,
+		"NextURL":          nextURL,
+		"SortBy":           sortBy,
+		"SortArchivedURL":  buildSortURL("archived"),
+		"SortPublishedURL": buildSortURL("published"),
+		"DiscoverHintURL":  discoverHintURL,
+		"Flash":            flash,
+		"FlashError":       flashErr,
 	})
 }
 
@@ -358,6 +388,7 @@ func (h *Handler) SiteHomePage(w http.ResponseWriter, r *http.Request) {
 		SiteID:    site.ID,
 		QueryLike: q,
 		Limit:     100,
+		SortBy:    "published",
 	}
 	if filter == "starred" {
 		b := true
@@ -456,15 +487,25 @@ func (h *Handler) DiscoverPage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	prefillURL := ""
+	if rawURL := strings.TrimSpace(r.URL.Query().Get("url")); rawURL != "" {
+		if canonURL, _, cErr := capture.CanonicalizeURL(rawURL); cErr == nil {
+			prefillURL = canonURL
+		}
+	}
+	prefillEntryOnly := r.URL.Query().Get("entry_page_only") == "1"
+
 	h.exec(w, "discover.html", map[string]any{
-		"Title":           "整站历史发现 · 芸阁",
-		"Sidebar":         sidebar,
-		"Batch":           batch,
-		"Groups":          groups,
-		"DefaultSelector": defaultSelector,
-		"BuiltinRules":    capture.BuiltinSiteRules(),
-		"Flash":           strings.TrimSpace(r.URL.Query().Get("msg")),
-		"FlashError":      strings.TrimSpace(r.URL.Query().Get("err")),
+		"Title":            "整站历史发现 · 芸阁",
+		"Sidebar":          sidebar,
+		"Batch":            batch,
+		"Groups":           groups,
+		"DefaultSelector":  defaultSelector,
+		"BuiltinRules":     capture.BuiltinSiteRules(),
+		"PrefillURL":       prefillURL,
+		"PrefillEntryOnly": prefillEntryOnly,
+		"Flash":            strings.TrimSpace(r.URL.Query().Get("msg")),
+		"FlashError":       strings.TrimSpace(r.URL.Query().Get("err")),
 	})
 }
 
@@ -607,7 +648,60 @@ func (h *Handler) CaptureSubmit(w http.ResponseWriter, r *http.Request) {
 	if h.runner != nil {
 		h.runner.NotifyJob()
 	}
-	http.Redirect(w, r, "/?msg="+urlQueryEscape(fmt.Sprintf("已加入抓取队列（任务 #%d）", job.ID)), http.StatusSeeOther)
+	redirectURL := "/?msg=" + urlQueryEscape(fmt.Sprintf("已加入单篇抓取队列（任务 #%d）", job.ID))
+	if suggest, entryOnly := suggestDiscoveryForURL(canon); suggest {
+		redirectURL += "&suggest_url=" + urlQueryEscape(canon)
+		if entryOnly {
+			redirectURL += "&suggest_entry=1"
+		} else {
+			redirectURL += "&suggest_entry=0"
+		}
+	}
+	http.Redirect(w, r, redirectURL, http.StatusSeeOther)
+}
+
+var columnDirectoryNames = map[string]bool{
+	"daily":      true,
+	"archives":   true,
+	"archive":    true,
+	"blog":       true,
+	"posts":      true,
+	"articles":   true,
+	"notes":      true,
+	"writing":    true,
+	"docs":       true,
+	"categories": true,
+	"category":   true,
+	"tags":       true,
+	"tag":        true,
+	"column":     true,
+	"columns":    true,
+	"series":     true,
+	"index":      true,
+}
+
+func suggestDiscoveryForURL(canon string) (suggest bool, entryPageOnly bool) {
+	u, err := url.Parse(canon)
+	if err != nil {
+		return false, false
+	}
+	trimmed := strings.Trim(u.Path, "/")
+	if trimmed == "" {
+		return true, false
+	}
+	host := strings.ToLower(u.Hostname())
+	segs := strings.Split(trimmed, "/")
+	if host == "github.com" || host == "www.github.com" {
+		// Repository root (/owner/repo) or tree view (/owner/repo/tree/...) should guide to batch discovery.
+		if len(segs) == 2 || (len(segs) >= 3 && strings.EqualFold(segs[2], "tree")) {
+			return true, false
+		}
+		return false, false
+	}
+	if len(segs) == 1 && columnDirectoryNames[strings.ToLower(segs[0])] {
+		return true, true
+	}
+	return false, false
 }
 
 // ArticlePage renders the dual-mode article reader and personal annotation sidebar.

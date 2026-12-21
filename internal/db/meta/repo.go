@@ -616,10 +616,14 @@ func (d *DB) UpdateArticle(ctx context.Context, id string, patch ArticlePatch) (
 	return d.GetArticle(ctx, id)
 }
 
-// ListArticles executes a keyset-paginated article query ordered by COALESCE(published_at, created_at) DESC, id DESC.
+// ListArticles executes a keyset-paginated article query ordered by published_at (default) or archived_at DESC, id DESC.
 func (d *DB) ListArticles(ctx context.Context, f ArticleFilter) (ArticleListPage, error) {
 	if f.Limit <= 0 || f.Limit > 100 {
 		f.Limit = 25
+	}
+	sortExpr := "COALESCE(a.published_at, a.created_at)"
+	if f.SortBy == "archived" {
+		sortExpr = "COALESCE(a.archived_at, a.created_at)"
 	}
 
 	var where []string
@@ -671,12 +675,12 @@ func (d *DB) ListArticles(ctx context.Context, f ArticleFilter) (ArticleListPage
 		args = append(args, pat, pat)
 	}
 	if f.CursorTime != "" && f.CursorID != "" {
-		where = append(where, "(COALESCE(a.published_at, a.created_at) < ? OR (COALESCE(a.published_at, a.created_at) = ? AND a.id < ?))")
+		where = append(where, fmt.Sprintf("(%s < ? OR (%s = ? AND a.id < ?))", sortExpr, sortExpr))
 		args = append(args, f.CursorTime, f.CursorTime, f.CursorID)
 	}
 
 	var sb strings.Builder
-	sb.WriteString(`
+	fmt.Fprintf(&sb, `
 SELECT
 	a.id, a.site_id, s.site_key, s.host, s.title,
 	a.original_url, a.canonical_url, a.url_hash, a.title, a.author, a.excerpt,
@@ -685,9 +689,9 @@ SELECT
 	COALESCE(a.origin_last_checked_at, ''), a.storage_tier, a.vault_rel_path,
 	a.content_sha256, a.total_size_bytes, a.fts_indexed,
 	COALESCE(a.archived_at, ''), a.created_at, a.updated_at,
-	COALESCE(a.published_at, a.created_at) AS sort_time
+	%s AS sort_time
 FROM articles a
-JOIN sites s ON s.id = a.site_id`)
+JOIN sites s ON s.id = a.site_id`, sortExpr)
 	if len(where) > 0 {
 		sb.WriteString(" WHERE ")
 		sb.WriteString(strings.Join(where, " AND "))
@@ -735,6 +739,9 @@ JOIN sites s ON s.id = a.site_id`)
 		// Recompute sort time of the actual last returned item.
 		last := items[len(items)-1]
 		lastST := last.PublishedAt
+		if f.SortBy == "archived" {
+			lastST = last.ArchivedAt
+		}
 		if lastST == "" {
 			lastST = last.CreatedAt
 		}

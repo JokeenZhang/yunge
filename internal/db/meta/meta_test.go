@@ -130,3 +130,74 @@ func TestKeysetPaginationAndLikeFallback(t *testing.T) {
 		t.Fatalf("expected 1 item for tag LIKE, got %d", len(tagRes.Items))
 	}
 }
+
+func TestSortByArchivedKeysetPagination(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+
+	site, err := db.UpsertSite(ctx, Site{
+		SiteKey: "blog.example.com",
+		Host:    "blog.example.com",
+		Title:   "Blog Example",
+		BaseURL: "https://blog.example.com",
+		Mode:    "adhoc",
+	})
+	if err != nil {
+		t.Fatalf("upsert site: %v", err)
+	}
+
+	// Undated article archived earlier.
+	if _, err := db.UpsertArticle(ctx, Article{
+		SiteID:        site.ID,
+		OriginalURL:   "https://blog.example.com/undated-1",
+		CanonicalURL:  "https://blog.example.com/undated-1",
+		URLHash:       "sort-h1",
+		Title:         "Undated Earlier",
+		ArchivedAt:    "2026-12-21T15:48:00Z",
+		ArchiveStatus: "archived",
+	}); err != nil {
+		t.Fatalf("upsert undated article: %v", err)
+	}
+	// Article with older published_at (2024) but newer archived_at (2026-12-21T16:02Z).
+	if _, err := db.UpsertArticle(ctx, Article{
+		SiteID:        site.ID,
+		OriginalURL:   "https://blog.example.com/daily",
+		CanonicalURL:  "https://blog.example.com/daily",
+		URLHash:       "sort-h2",
+		Title:         "Daily Old Published",
+		PublishedAt:   "2024-11-24T00:00:00Z",
+		ArchivedAt:    "2026-12-21T16:02:00Z",
+		ArchiveStatus: "archived",
+	}); err != nil {
+		t.Fatalf("upsert daily article: %v", err)
+	}
+
+	// Default (published) ranks undated-created-now or newer published_at above 2024-11-24.
+	pubPage, err := db.ListArticles(ctx, ArticleFilter{Limit: 10})
+	if err != nil {
+		t.Fatalf("list by published: %v", err)
+	}
+	if len(pubPage.Items) != 2 || pubPage.Items[0].Title != "Undated Earlier" {
+		t.Fatalf("expected Undated Earlier first under published sort, got %+v", pubPage.Items)
+	}
+
+	// Archived sort puts newly archived older-published article first and paginates cleanly.
+	p1, err := db.ListArticles(ctx, ArticleFilter{SortBy: "archived", Limit: 1})
+	if err != nil {
+		t.Fatalf("list archived page 1: %v", err)
+	}
+	if len(p1.Items) != 1 || p1.Items[0].Title != "Daily Old Published" || !p1.HasMore {
+		t.Fatalf("unexpected archived page 1: %+v", p1)
+	}
+	ct, cid, err := DecodeCursor(p1.NextCursor)
+	if err != nil {
+		t.Fatalf("decode archived cursor: %v", err)
+	}
+	p2, err := db.ListArticles(ctx, ArticleFilter{SortBy: "archived", Limit: 1, CursorTime: ct, CursorID: cid})
+	if err != nil {
+		t.Fatalf("list archived page 2: %v", err)
+	}
+	if len(p2.Items) != 1 || p2.Items[0].Title != "Undated Earlier" || p2.HasMore {
+		t.Fatalf("unexpected archived page 2: %+v", p2)
+	}
+}

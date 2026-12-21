@@ -182,4 +182,12 @@ CREATE TABLE IF NOT EXISTS host_rate_limits (
 );
 `,
 	},
+	{
+		version: 2,
+		sql: `
+-- Cursor index for default recently-archived list sorting
+CREATE INDEX IF NOT EXISTS idx_articles_archived_cursor
+	ON articles(COALESCE(archived_at, created_at) DESC, id DESC);
+`,
+	},
 }

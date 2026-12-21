@@ -203,9 +203,11 @@ func (s *Scheduler) Complete(ctx context.Context, job meta.CrawlJob, httpStatus 
 		ctx,
 		`UPDATE crawl_jobs
 		 SET status = 'done', locked_by = NULL, lease_expires_at = NULL,
+		     article_id = COALESCE(NULLIF(?, ''), article_id),
+		     site_id = COALESCE(NULLIF(?, ''), site_id),
 		     last_http_status = ?, last_error = '', finished_at = ?
 		 WHERE id = ? AND status = 'running' AND locked_by = ?`,
-		nullInt(httpStatus), nowStr, job.ID, job.LockedBy,
+		job.ArticleID, job.SiteID, nullInt(httpStatus), nowStr, job.ID, job.LockedBy,
 	)
 	if err != nil {
 		return err
@@ -453,17 +455,24 @@ func (s *Scheduler) ListJobs(ctx context.Context, statusFilter string, limit int
 		limit = 50
 	}
 	q := `
-SELECT id, job_type, COALESCE(article_id, ''), COALESCE(site_id, ''),
-       target_url, target_host, priority, status, attempt, max_attempts,
-       run_after, COALESCE(locked_by, ''), COALESCE(lease_expires_at, ''),
-       last_http_status, last_error, created_at, COALESCE(finished_at, '')
-FROM crawl_jobs`
+SELECT j.id, j.job_type,
+       CASE
+         WHEN j.article_id IS NOT NULL AND j.article_id != '' THEN j.article_id
+         WHEN j.status = 'done' AND j.job_type IN ('capture_static', 'capture_browser') THEN
+           COALESCE((SELECT a.id FROM articles a WHERE a.canonical_url = j.target_url LIMIT 1), '')
+         ELSE ''
+       END,
+       COALESCE(j.site_id, ''),
+       j.target_url, j.target_host, j.priority, j.status, j.attempt, j.max_attempts,
+       j.run_after, COALESCE(j.locked_by, ''), COALESCE(j.lease_expires_at, ''),
+       j.last_http_status, j.last_error, j.created_at, COALESCE(j.finished_at, '')
+FROM crawl_jobs j`
 	var args []any
 	if statusFilter != "" {
-		q += ` WHERE status = ?`
+		q += ` WHERE j.status = ?`
 		args = append(args, statusFilter)
 	}
-	q += ` ORDER BY id DESC LIMIT ?`
+	q += ` ORDER BY j.id DESC LIMIT ?`
 	args = append(args, limit)
 
 	rows, err := s.metaDB.ReadPool().QueryContext(ctx, q, args...)

@@ -289,3 +289,147 @@ func TestAuthHealthzAndAPI(t *testing.T) {
 		t.Fatalf("clip ingest failed: status=%d body=%s", clipRec.Code, clipRec.Body.String())
 	}
 }
+
+func TestHomeSortingJobLinksAndDiscoveryGuidance(t *testing.T) {
+	srv, metaDB, _, _ := newTestServer(t, "")
+	ctx := context.Background()
+
+	site, err := metaDB.UpsertSite(ctx, meta.Site{
+		SiteKey: "solazy.test",
+		Host:    "blog.solazy.me",
+		Title:   "Solazy",
+		BaseURL: "https://blog.solazy.me",
+		Mode:    "adhoc",
+	})
+	if err != nil {
+		t.Fatalf("upsert site: %v", err)
+	}
+	// Older undated article archived earlier.
+	earlierArt, err := metaDB.UpsertArticle(ctx, meta.Article{
+		SiteID:        site.ID,
+		OriginalURL:   "https://blog.solazy.me/undated",
+		CanonicalURL:  "https://blog.solazy.me/undated",
+		URLHash:       "ui-sort-1",
+		Title:         "Undated Earlier Post",
+		ArchivedAt:    "2026-12-21T15:00:00Z",
+		ArchiveStatus: "archived",
+	})
+	if err != nil {
+		t.Fatalf("upsert earlier: %v", err)
+	}
+	// Newer archive with older published_at.
+	dailyArt, err := metaDB.UpsertArticle(ctx, meta.Article{
+		SiteID:        site.ID,
+		OriginalURL:   "https://blog.solazy.me/Daily/",
+		CanonicalURL:  "https://blog.solazy.me/Daily/",
+		URLHash:       "ui-sort-2",
+		Title:         "Daily Index Page",
+		PublishedAt:   "2024-11-24T00:00:00Z",
+		ArchivedAt:    "2026-12-21T16:00:00Z",
+		ArchiveStatus: "archived",
+	})
+	if err != nil {
+		t.Fatalf("upsert daily: %v", err)
+	}
+
+	// Default GET / sorts by archived_at DESC (Daily first).
+	homeReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	homeRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(homeRec, homeReq)
+	if homeRec.Code != http.StatusOK {
+		t.Fatalf("GET / status=%d", homeRec.Code)
+	}
+	homeBody := homeRec.Body.String()
+	dailyIdx := strings.Index(homeBody, dailyArt.Title)
+	earlierIdx := strings.Index(homeBody, earlierArt.Title)
+	if dailyIdx == -1 || earlierIdx == -1 || dailyIdx > earlierIdx {
+		t.Fatalf("expected Daily Index Page before Undated Earlier Post on default GET / (dailyIdx=%d earlierIdx=%d)", dailyIdx, earlierIdx)
+	}
+	if !strings.Contains(homeBody, "最近归档") || !strings.Contains(homeBody, "发布时间") {
+		t.Fatalf("expected sort toggle buttons on GET /")
+	}
+
+	// GET /?sort=published switches order back to published_at (undated fallback created_at > 2024-11-24).
+	pubReq := httptest.NewRequest(http.MethodGet, "/?sort=published", nil)
+	pubRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(pubRec, pubReq)
+	if pubRec.Code != http.StatusOK {
+		t.Fatalf("GET /?sort=published status=%d", pubRec.Code)
+	}
+	pubBody := pubRec.Body.String()
+	if strings.Index(pubBody, earlierArt.Title) > strings.Index(pubBody, dailyArt.Title) {
+		t.Fatalf("expected Undated Earlier Post before Daily Index Page under sort=published")
+	}
+
+	// POST /capture with column directory URL redirects with suggest_url & suggest_entry=1.
+	capColReq := httptest.NewRequest(http.MethodPost, "/capture", bytes.NewBufferString("url=https%3A%2F%2Fblog.solazy.me%2FDaily%2F"))
+	capColReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	capColRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(capColRec, capColReq)
+	if capColRec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /capture column status=%d", capColRec.Code)
+	}
+	colLoc := capColRec.Header().Get("Location")
+	if !strings.Contains(colLoc, "suggest_url=") || !strings.Contains(colLoc, "suggest_entry=1") {
+		t.Fatalf("expected discovery hint query params on column redirect, got %q", colLoc)
+	}
+
+	// Following the redirect renders a safe /discover link.
+	hintReq := httptest.NewRequest(http.MethodGet, colLoc, nil)
+	hintRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(hintRec, hintReq)
+	if hintRec.Code != http.StatusOK {
+		t.Fatalf("GET hint page status=%d", hintRec.Code)
+	}
+	if !strings.Contains(hintRec.Body.String(), "/discover?url=https%3A%2F%2Fblog.solazy.me%2FDaily%2F&amp;entry_page_only=1") {
+		t.Fatalf("expected clickable discover hint link on /, body snippet missing")
+	}
+
+	// POST /capture with normal article URL emits NO discovery hint.
+	capPostReq := httptest.NewRequest(http.MethodPost, "/capture", bytes.NewBufferString("url=https%3A%2F%2Fblog.solazy.me%2F20261219%2F"))
+	capPostReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	capPostRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(capPostRec, capPostReq)
+	postLoc := capPostRec.Header().Get("Location")
+	if strings.Contains(postLoc, "suggest_url=") {
+		t.Fatalf("did not expect discovery hint for normal post URL, got %q", postLoc)
+	}
+
+	// GET /discover pre-fills URL and entry_page_only checkbox.
+	discReq := httptest.NewRequest(http.MethodGet, "/discover?url=https%3A%2F%2Fblog.solazy.me%2FDaily%2F&entry_page_only=1", nil)
+	discRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(discRec, discReq)
+	if discRec.Code != http.StatusOK {
+		t.Fatalf("GET /discover prefill status=%d", discRec.Code)
+	}
+	discBody := discRec.Body.String()
+	if !strings.Contains(discBody, `value="https://blog.solazy.me/Daily/"`) {
+		t.Fatalf("expected prefilled URL in /discover form")
+	}
+	if !strings.Contains(discBody, `name="entry_page_only" value="1" checked`) {
+		t.Fatalf("expected entry_page_only checkbox to be pre-checked")
+	}
+
+	// Completed capture job without stored article_id is linked via ListJobs backfill and rendered on /jobs.
+	sched := queue.NewScheduler(metaDB)
+	if _, err := sched.Enqueue(ctx, "capture_static", dailyArt.CanonicalURL, "", "", queue.PriorityManual); err != nil {
+		t.Fatalf("enqueue job: %v", err)
+	}
+	claimed, err := sched.Claim(ctx, "w-test")
+	if err != nil || claimed == nil {
+		t.Fatalf("claim job: %v", err)
+	}
+	if err := sched.Complete(ctx, *claimed, 200); err != nil {
+		t.Fatalf("complete job: %v", err)
+	}
+	jobsReq := httptest.NewRequest(http.MethodGet, "/jobs", nil)
+	jobsRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(jobsRec, jobsReq)
+	if jobsRec.Code != http.StatusOK {
+		t.Fatalf("GET /jobs status=%d", jobsRec.Code)
+	}
+	expectedLink := `href="/articles/` + dailyArt.ID + `">查看文章</a>`
+	if !strings.Contains(jobsRec.Body.String(), expectedLink) {
+		t.Fatalf("expected /jobs to contain %q", expectedLink)
+	}
+}

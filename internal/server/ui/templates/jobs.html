@@ -37,7 +37,9 @@
         <td>{{.Attempt}}/{{.MaxAttempts}}</td>
         <td class="muted" style="max-width:240px; word-break:break-word;">{{.LastError}}</td>
         <td>
-          {{if or (eq .Status "dead_letter") (eq .Status "canceled") (eq .Status "retrying")}}
+          {{if and (eq .Status "done") .ArticleID}}
+          <a class="btn btn-sm" href="/articles/{{.ArticleID}}">查看文章</a>
+          {{else if or (eq .Status "dead_letter") (eq .Status "canceled") (eq .Status "retrying")}}
           <form method="post" action="/jobs/{{.ID}}/retry">
             <button type="submit" class="btn btn-sm">重试</button>
           </form>

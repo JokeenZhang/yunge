@@ -1,8 +1,9 @@
 {{define "content"}}
 <div class="topbar">
   <form class="toolbar-form" method="post" action="/capture">
-    <input type="url" name="url" placeholder="输入博客文章 URL 快速剪藏…" required>
-    <button type="submit" class="btn btn-primary">剪藏</button>
+    <input type="url" name="url" placeholder="粘贴单篇文章 URL 快速剪藏…" required>
+    <button type="submit" class="btn btn-primary">单篇剪藏</button>
+    <a class="btn" href="/discover">整站/专栏发现</a>
   </form>
   <form class="toolbar-form" method="get" action="/" style="max-width:340px;">
     <input type="text" name="q" value="{{.SearchQ}}" placeholder="搜索标题、标签或正文…">
@@ -11,7 +12,15 @@
 </div>
 
 {{if .Flash}}
-<div class="flash">{{.Flash}}</div>
+<div class="flash">
+  {{.Flash}}
+  {{if .DiscoverHintURL}}
+  <div style="margin-top:6px; font-size:13px;">
+    检测到该链接看起来是站点主页、仓库或专栏目录页；若想批量抓取其中文章：
+    <a class="btn btn-sm" href="{{.DiscoverHintURL}}" style="margin-left:8px;">去整站历史发现批量抓取 →</a>
+  </div>
+  {{end}}
+</div>
 {{end}}
 {{if .FlashError}}
 <div class="flash flash-err">{{.FlashError}}</div>
@@ -19,9 +28,15 @@
 
 <div class="topbar" style="margin-bottom:10px;">
   <h2 style="margin:0; font-size:18px;">{{.Heading}}</h2>
-  {{if .Engine}}
-  <span class="badge">{{.Engine}}</span>
-  {{end}}
+  <div style="display:flex; align-items:center; gap:6px;">
+    {{if .Engine}}
+    <span class="badge">{{.Engine}}</span>
+    {{end}}
+    {{if not .SearchQ}}
+    <a class="btn btn-sm {{if ne .SortBy "published"}}btn-primary{{end}}" href="{{.SortArchivedURL}}">最近归档</a>
+    <a class="btn btn-sm {{if eq .SortBy "published"}}btn-primary{{end}}" href="{{.SortPublishedURL}}">发布时间</a>
+    {{end}}
+  </div>
 </div>
 
 <div class="card" style="padding:0;">
@@ -39,10 +54,13 @@
       {{end}}
       <div class="meta-row">
         <span>{{.Article.SiteHost}}</span>
-        {{if .Article.PublishedAt}}
-        <span>{{shortDate .Article.PublishedAt}}</span>
+        {{if .Article.ArchivedAt}}
+        <span>归档 {{shortDate .Article.ArchivedAt}}</span>
         {{else}}
-        <span>{{shortDate .Article.CreatedAt}}</span>
+        <span>归档 {{shortDate .Article.CreatedAt}}</span>
+        {{end}}
+        {{if .Article.PublishedAt}}
+        <span>发布 {{shortDate .Article.PublishedAt}}</span>
         {{end}}
         <span>{{.Article.WordCount}} 字</span>
         <span class="badge">{{readLabel .Article.ReadStatus}}</span>

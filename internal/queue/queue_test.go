@@ -239,3 +239,58 @@ func TestAsyncFTSIndexer(t *testing.T) {
 		t.Fatalf("unreadable article must remain fts_indexed=false")
 	}
 }
+
+func TestCompletePersistsArticleAndSiteID(t *testing.T) {
+	dir := t.TempDir()
+	metaDB, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+
+	ctx := context.Background()
+	site, err := metaDB.UpsertSite(ctx, meta.Site{
+		SiteKey: "link.example.com",
+		Host:    "link.example.com",
+		Title:   "Link Test",
+		BaseURL: "https://link.example.com",
+		Mode:    "adhoc",
+	})
+	if err != nil {
+		t.Fatalf("upsert site: %v", err)
+	}
+	art, err := metaDB.UpsertArticle(ctx, meta.Article{
+		ID:            meta.NewID(),
+		SiteID:        site.ID,
+		OriginalURL:   "https://link.example.com/post",
+		CanonicalURL:  "https://link.example.com/post",
+		URLHash:       "linkhash1",
+		Title:         "Linked Post",
+		ArchiveStatus: "archived",
+	})
+	if err != nil {
+		t.Fatalf("upsert article: %v", err)
+	}
+
+	sched := NewScheduler(metaDB)
+	if _, err := sched.Enqueue(ctx, "capture_static", art.CanonicalURL, "", "", PriorityManual); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	claimed, err := sched.Claim(ctx, "w1")
+	if err != nil || claimed == nil {
+		t.Fatalf("claim failed: %v", err)
+	}
+	claimed.ArticleID = art.ID
+	claimed.SiteID = site.ID
+	if err := sched.Complete(ctx, *claimed, 200); err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+
+	jobs, err := sched.ListJobs(ctx, "", 10)
+	if err != nil || len(jobs) != 1 {
+		t.Fatalf("list jobs: len=%d err=%v", len(jobs), err)
+	}
+	if jobs[0].ArticleID != art.ID || jobs[0].SiteID != site.ID {
+		t.Fatalf("expected persisted article_id=%q site_id=%q, got %+v", art.ID, site.ID, jobs[0])
+	}
+}
