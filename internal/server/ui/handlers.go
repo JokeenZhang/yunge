@@ -213,11 +213,17 @@ func NewHandler(
 		return nil, err
 	}
 	hasher := sha256.New()
-	for _, asset := range []string{"app.css", "app.js"} {
-		if raw, rErr := fs.ReadFile(sub, asset); rErr == nil {
-			hasher.Write([]byte(asset))
+	if err := fs.WalkDir(sub, ".", func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil || d.IsDir() {
+			return walkErr
+		}
+		if raw, rErr := fs.ReadFile(sub, path); rErr == nil {
+			hasher.Write([]byte(path))
 			hasher.Write(raw)
 		}
+		return nil
+	}); err != nil {
+		logger.Warn("compute static etag failed", "err", err)
 	}
 	staticETag := `W/"` + hex.EncodeToString(hasher.Sum(nil)[:8]) + `"`
 
@@ -244,6 +250,30 @@ func (h *Handler) SetGlobalSearch(gs *globalsearch.Service) {
 	if gs != nil {
 		h.globalSearch = gs
 	}
+}
+
+// Manifest serves the PWA web app manifest at /manifest.json with conditional ETag caching.
+func (h *Handler) Manifest(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	raw, err := fs.ReadFile(h.staticSub, "manifest.json")
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "application/manifest+json; charset=utf-8")
+	w.Header().Set("Cache-Control", "public, max-age=3600, must-revalidate")
+	if h.staticETag != "" {
+		w.Header().Set("ETag", h.staticETag)
+		if match := strings.TrimSpace(r.Header.Get("If-None-Match")); match != "" {
+			for _, candidate := range strings.Split(match, ",") {
+				if strings.TrimSpace(candidate) == h.staticETag || strings.TrimSpace(candidate) == "*" {
+					w.WriteHeader(http.StatusNotModified)
+					return
+				}
+			}
+		}
+	}
+	_, _ = w.Write(raw)
 }
 
 // Static serves embedded CSS/JS assets with nosniff and conditional ETag caching.

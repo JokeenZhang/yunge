@@ -1841,3 +1841,65 @@ func TestGzipStaticCachingAndLegacySearch(t *testing.T) {
 		t.Fatalf("unexpected /sites/%s?q=perfsearch response: code=%d", site.ID, uiSiteRec.Code)
 	}
 }
+
+func TestPWAManifestIconsAndLinks(t *testing.T) {
+	srv, _, _, _ := newTestServer(t, "pwa-token")
+
+	// /manifest.json is public (required for browsers to discover PWA before login).
+	mRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(mRec, httptest.NewRequest(http.MethodGet, "/manifest.json", nil))
+	if mRec.Code != http.StatusOK {
+		t.Fatalf("GET /manifest.json status=%d body=%s", mRec.Code, mRec.Body.String())
+	}
+	if !strings.Contains(mRec.Header().Get("Content-Type"), "application/manifest+json") {
+		t.Fatalf("unexpected manifest content-type: %q", mRec.Header().Get("Content-Type"))
+	}
+	var manifest map[string]any
+	if err := json.Unmarshal(mRec.Body.Bytes(), &manifest); err != nil {
+		t.Fatalf("invalid manifest json: %v", err)
+	}
+	if manifest["display"] != "standalone" {
+		t.Fatalf("expected display=standalone, got %v", manifest["display"])
+	}
+	mETag := mRec.Header().Get("ETag")
+	if mETag == "" {
+		t.Fatalf("expected ETag on /manifest.json")
+	}
+	condReq := httptest.NewRequest(http.MethodGet, "/manifest.json", nil)
+	condReq.Header.Set("If-None-Match", mETag)
+	condRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(condRec, condReq)
+	if condRec.Code != http.StatusNotModified {
+		t.Fatalf("expected 304 on /manifest.json with matching ETag, got %d", condRec.Code)
+	}
+
+	// Embedded SVG and PNG icons serve with expected content types.
+	for _, tc := range []struct {
+		path string
+		want string
+	}{
+		{"/static/icon.svg", "image/svg+xml"},
+		{"/static/icon-192.png", "image/png"},
+		{"/static/icon-512.png", "image/png"},
+	} {
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("Content-Type"), tc.want) {
+			t.Fatalf("%s unexpected code=%d ct=%q", tc.path, rec.Code, rec.Header().Get("Content-Type"))
+		}
+	}
+
+	// Both authenticated layout (/) and /login expose the manifest link.
+	loginRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(loginRec, httptest.NewRequest(http.MethodGet, "/login", nil))
+	if loginRec.Code != http.StatusOK || !strings.Contains(loginRec.Body.String(), `rel="manifest" href="/manifest.json"`) {
+		t.Fatalf("/login missing manifest link: code=%d", loginRec.Code)
+	}
+	homeReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	homeReq.AddCookie(&http.Cookie{Name: sessionCookieName, Value: srv.sessionCookieValue()})
+	homeRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(homeRec, homeReq)
+	if homeRec.Code != http.StatusOK || !strings.Contains(homeRec.Body.String(), `rel="manifest" href="/manifest.json"`) {
+		t.Fatalf("/ missing manifest link: code=%d", homeRec.Code)
+	}
+}

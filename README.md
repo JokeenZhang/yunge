@@ -88,10 +88,10 @@ Streamable HTTP 客户端配置示例：
 
 ```bash
 cp deploy/.env.example deploy/.env
-# 编辑 deploy/.env，设置 YUNGE_API_TOKEN、YUNGE_DB_PATH、YUNGE_VAULT_PATH
-mkdir -p /volume1/docker/yunge/db /volume1/docker/yunge/vault
-# 容器以非 root UID/GID 1000:1000 运行，首次空库部署前确保目录可写
-chown -R 1000:1000 /volume1/docker/yunge
+# 编辑 deploy/.env，填入 YUNGE_API_TOKEN，并分别指定固态盘 DB 与机械盘 vault 路径
+mkdir -p /volume1/ssd-docker/yunge/db /volume2/archives/yunge/vault
+# 容器以非 root UID/GID 1000:1000 运行，首次空库部署前确保两个目录均可写
+chown -R 1000:1000 /volume1/ssd-docker/yunge/db /volume2/archives/yunge/vault
 
 # 在 NAS 上构建并启动（全新空库自动初始化）
 docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d --build
@@ -99,6 +99,8 @@ docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d --build
 # 按需启用 L2 浏览器渲染容器（同时在 .env 中设置 YUNGE_RENDERER_URL=http://yunge-renderer:3000）
 docker compose -f deploy/docker-compose.yml --env-file deploy/.env --profile browser up -d --build
 ```
+
+> **独立窗口使用（PWA）**：在 Chrome、Edge 或 Safari 打开芸阁后，选择「安装应用 / 添加到程序坞」，即可作为独立桌面窗口启动（无需打包 Electron/Wails 桌面壳）。
 
 ## 开发与测试
 

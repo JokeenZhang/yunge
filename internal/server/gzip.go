@@ -98,6 +98,7 @@ func isCompressibleContentType(ct string) bool {
 	}
 	return strings.HasPrefix(ct, "text/") ||
 		ct == "application/json" ||
+		ct == "application/manifest+json" ||
 		ct == "application/javascript" ||
 		ct == "text/javascript" ||
 		ct == "image/svg+xml"

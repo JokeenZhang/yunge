@@ -22,6 +22,7 @@ services:
     environment:
       - YUNGE_DB_DIR=/data/db
       - YUNGE_DATA_DIR=/data/vault
+      - YUNGE_LOG_FILE=${YUNGE_LOG_FILE:-}
       - YUNGE_API_TOKEN=${YUNGE_API_TOKEN:?YUNGE_API_TOKEN is required}
       - YUNGE_MCP_READONLY=${YUNGE_MCP_READONLY:-0}
       # Set to http://yunge-renderer:3000 when running with --profile browser.
@@ -33,8 +34,9 @@ services:
       - GOMEMLIMIT=384MiB
       - GOGC=50
     volumes:
-      # Mount db on local SSD (avoid SMB/NFS for SQLite WAL).
+      # SSD: SQLite runtime databases + WAL (avoid SMB/NFS).
       - ${YUNGE_DB_PATH:-../data/db}:/data/db
+      # HDD: archived articles, _blobs/ images, _cold/ packs, and same-fs .staging/.
       - ${YUNGE_VAULT_PATH:-../data/vault}:/data/vault
     networks:
       - yunge-net

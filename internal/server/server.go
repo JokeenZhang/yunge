@@ -101,8 +101,9 @@ func New(
 
 	mux := http.NewServeMux()
 
-	// Public health probe and static UI assets.
+	// Public health probe, PWA manifest, and static UI assets.
 	mux.HandleFunc("GET /healthz", apiH.Healthz)
+	mux.HandleFunc("GET /manifest.json", uiH.Manifest)
 	mux.HandleFunc("GET /static/", uiH.Static)
 
 	// Cookie login/logout for Web UI when API token auth is enabled.
