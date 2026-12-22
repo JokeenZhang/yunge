@@ -322,4 +322,15 @@ CREATE INDEX IF NOT EXISTS idx_jobs_status_id ON crawl_jobs(status, id DESC);
 CREATE INDEX IF NOT EXISTS idx_jobs_host_status_id ON crawl_jobs(target_host, status, id);
 `,
 	},
+	{
+		version: 8,
+		sql: `
+-- Speed up exact case-insensitive author filtering and tag-to-article lookups.
+CREATE INDEX IF NOT EXISTS idx_articles_author_norm
+	ON articles(LOWER(TRIM(author)), triage_status, COALESCE(published_at, created_at) DESC, id DESC)
+	WHERE TRIM(author) != '';
+CREATE INDEX IF NOT EXISTS idx_article_tags_tag
+	ON article_tags(tag_id, article_id);
+`,
+	},
 }

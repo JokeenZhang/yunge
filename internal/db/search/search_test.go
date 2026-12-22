@@ -3,6 +3,7 @@ package search
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -78,5 +79,21 @@ func TestFTS5TrigramSearchAndSafety(t *testing.T) {
 	noneHits, noneTotal, err := db.QueryPage(ctx, "sqlite", "notes.example.org", 10, 0)
 	if err != nil || noneTotal != 0 || len(noneHits) != 0 {
 		t.Fatalf("expected 0 hits on other host, got hits=%+v total=%d err=%v", noneHits, noneTotal, err)
+	}
+
+	// Two-stage QueryIDs + FetchSnippets returns snippets only for requested rowids.
+	if emptyIDs, err := db.QueryIDs(ctx, "Go", "", 10); err != nil || len(emptyIDs) != 0 {
+		t.Fatalf("expected empty QueryIDs for <3 rune query, got %+v err=%v", emptyIDs, err)
+	}
+	idHits, err := db.QueryIDs(ctx, "sqlite", "", 10)
+	if err != nil || len(idHits) != 1 || idHits[0].ArticleID != "art-1" {
+		t.Fatalf("unexpected QueryIDs result: %+v err=%v", idHits, err)
+	}
+	if emptySnips, err := db.FetchSnippets(ctx, "sqlite", nil); err != nil || len(emptySnips) != 0 {
+		t.Fatalf("expected empty FetchSnippets for nil rowids, got %+v err=%v", emptySnips, err)
+	}
+	snips, err := db.FetchSnippets(ctx, "sqlite", []int64{idHits[0].RowID, idHits[0].RowID})
+	if err != nil || !strings.Contains(snips["art-1"], "<mark>") {
+		t.Fatalf("expected <mark> snippet from FetchSnippets, got %+v err=%v", snips, err)
 	}
 }

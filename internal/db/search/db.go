@@ -32,6 +32,12 @@ type Hit struct {
 	Rank      float64 `json:"rank"`
 }
 
+// IDHit represents a lightweight FTS5 match returned before snippet generation.
+type IDHit struct {
+	RowID     int64
+	ArticleID string
+}
+
 // DB wraps dual SQLite connection pools for search.sqlite (FTS5 trigram).
 type DB struct {
 	path  string
@@ -245,6 +251,121 @@ LIMIT ? OFFSET ?
 		return nil, 0, fmt.Errorf("iterate fts hits: %w", err)
 	}
 	return hits, total, nil
+}
+
+// QueryIDs returns BM25-ordered FTS5 rowids and article IDs without computing snippets.
+func (d *DB) QueryIDs(ctx context.Context, rawQuery, siteHost string, limit int) ([]IDHit, error) {
+	q := strings.TrimSpace(rawQuery)
+	if utf8.RuneCountInString(q) < 3 {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 1000 {
+		limit = 30
+	}
+	matchExpr := BuildMatchExpr(q)
+	if matchExpr == "" {
+		return nil, nil
+	}
+
+	host := strings.TrimSpace(siteHost)
+	where := "articles_fts MATCH ?"
+	args := []any{matchExpr}
+	if host != "" {
+		where += " AND site_host = ?"
+		args = append(args, host)
+	}
+	args = append(args, limit)
+
+	stmt := fmt.Sprintf(`
+SELECT rowid, article_id
+FROM articles_fts
+WHERE %s
+ORDER BY bm25(articles_fts, 0.0, 1.5, 5.0, 2.0, 3.0, 1.0) ASC
+LIMIT ?
+`, where)
+	rows, err := d.read.QueryContext(ctx, stmt, args...)
+	if err != nil {
+		return nil, fmt.Errorf("fts query ids %q: %w", matchExpr, err)
+	}
+	defer rows.Close()
+
+	var hits []IDHit
+	for rows.Next() {
+		var h IDHit
+		if err := rows.Scan(&h.RowID, &h.ArticleID); err != nil {
+			return nil, fmt.Errorf("scan fts id hit: %w", err)
+		}
+		hits = append(hits, h)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate fts id hits: %w", err)
+	}
+	return hits, nil
+}
+
+// FetchSnippets computes FTS5 snippets only for the supplied rowids (typically the active page).
+func (d *DB) FetchSnippets(ctx context.Context, rawQuery string, rowIDs []int64) (map[string]string, error) {
+	out := make(map[string]string)
+	if len(rowIDs) == 0 {
+		return out, nil
+	}
+	q := strings.TrimSpace(rawQuery)
+	if utf8.RuneCountInString(q) < 3 {
+		return out, nil
+	}
+	matchExpr := BuildMatchExpr(q)
+	if matchExpr == "" {
+		return out, nil
+	}
+
+	seen := make(map[int64]struct{}, len(rowIDs))
+	unique := make([]int64, 0, len(rowIDs))
+	for _, rid := range rowIDs {
+		if _, dup := seen[rid]; dup {
+			continue
+		}
+		seen[rid] = struct{}{}
+		unique = append(unique, rid)
+	}
+
+	const chunkSize = 500
+	for start := 0; start < len(unique); start += chunkSize {
+		end := start + chunkSize
+		if end > len(unique) {
+			end = len(unique)
+		}
+		chunk := unique[start:end]
+		placeholders := strings.Repeat("?,", len(chunk))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, matchExpr)
+		for _, rid := range chunk {
+			args = append(args, rid)
+		}
+		stmt := fmt.Sprintf(`
+SELECT article_id, snippet(articles_fts, 5, '<mark>', '</mark>', '…', 24)
+FROM articles_fts
+WHERE articles_fts MATCH ? AND rowid IN (%s)
+`, placeholders)
+		rows, err := d.read.QueryContext(ctx, stmt, args...)
+		if err != nil {
+			return nil, fmt.Errorf("fts fetch snippets %q: %w", matchExpr, err)
+		}
+		for rows.Next() {
+			var id, snip string
+			if err := rows.Scan(&id, &snip); err != nil {
+				_ = rows.Close()
+				return nil, fmt.Errorf("scan fts snippet: %w", err)
+			}
+			out[id] = snip
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("iterate fts snippets: %w", err)
+		}
+		_ = rows.Close()
+	}
+	return out, nil
 }
 
 // BuildMatchExpr quotes whitespace-separated tokens as literal FTS5 phrases so arbitrary

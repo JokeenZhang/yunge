@@ -824,7 +824,7 @@ func (d *DB) ListArticles(ctx context.Context, f ArticleFilter) (ArticleListPage
 		args = append(args, f.Tag)
 	}
 	if author := strings.TrimSpace(f.Author); author != "" {
-		where = append(where, "LOWER(TRIM(a.author)) = LOWER(?)")
+		where = append(where, "TRIM(a.author) != '' AND LOWER(TRIM(a.author)) = LOWER(?)")
 		args = append(args, author)
 	}
 	if f.Mode != "" {
@@ -1093,6 +1093,117 @@ LIMIT 1`, strings.Join(where, " AND "), sortExpr, order, order)
 		return nil, nil, err
 	}
 	return prev, next, nil
+}
+
+// ArticleTriageStub carries only an article ID and triage status for lightweight filtering.
+type ArticleTriageStub struct {
+	ID           string
+	TriageStatus string
+}
+
+// LookupArticleTriageStatuses returns triage_status keyed by article ID in batched chunks.
+func (d *DB) LookupArticleTriageStatuses(ctx context.Context, ids []string) (map[string]string, error) {
+	out := make(map[string]string, len(ids))
+	unique := dedupeNonEmpty(ids)
+	if len(unique) == 0 {
+		return out, nil
+	}
+
+	const chunkSize = 500
+	for start := 0; start < len(unique); start += chunkSize {
+		end := start + chunkSize
+		if end > len(unique) {
+			end = len(unique)
+		}
+		chunk := unique[start:end]
+		placeholders := strings.Repeat("?,", len(chunk))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		q := fmt.Sprintf(`SELECT id, triage_status FROM articles WHERE id IN (%s)`, placeholders)
+		rows, err := d.read.QueryContext(ctx, q, args...)
+		if err != nil {
+			return nil, fmt.Errorf("lookup article triage statuses: %w", err)
+		}
+		for rows.Next() {
+			var id, status string
+			if err := rows.Scan(&id, &status); err != nil {
+				_ = rows.Close()
+				return nil, fmt.Errorf("scan article triage status: %w", err)
+			}
+			out[id] = status
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("iterate article triage statuses: %w", err)
+		}
+		_ = rows.Close()
+	}
+	return out, nil
+}
+
+// ListSupplementarySearchCandidates returns lightweight stubs for articles that FTS5 may miss:
+// articles pending async FTS indexing (fts_indexed = 0), articles belonging to sites whose
+// title matches any query token, and articles whose excerpt matches any query token
+// (since site_title and excerpt are not indexed inside articles_fts).
+func (d *DB) ListSupplementarySearchCandidates(ctx context.Context, queryLike string, limit int) ([]ArticleTriageStub, error) {
+	tokens := strings.Fields(strings.TrimSpace(queryLike))
+	if len(tokens) == 0 {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 1000 {
+		limit = 500
+	}
+
+	// Build a single guarded predicate covering pending FTS rows, matching site titles
+	// (via subquery to avoid large IN parameter lists), and matching excerpts.
+	scopeBranches := []string{"a.fts_indexed = 0"}
+	var args []any
+
+	siteWhere := make([]string, 0, len(tokens))
+	for _, tok := range tokens {
+		siteWhere = append(siteWhere, `s2.title LIKE ? ESCAPE '\'`)
+		args = append(args, "%"+escapeLike(tok)+"%")
+	}
+	scopeBranches = append(scopeBranches, `a.site_id IN (SELECT s2.id FROM sites s2 WHERE `+strings.Join(siteWhere, " OR ")+`)`)
+
+	for _, tok := range tokens {
+		scopeBranches = append(scopeBranches, `a.excerpt LIKE ? ESCAPE '\'`)
+		args = append(args, "%"+escapeLike(tok)+"%")
+	}
+
+	where := []string{"(" + strings.Join(scopeBranches, " OR ") + ")"}
+	for _, tok := range tokens {
+		pat := "%" + escapeLike(tok) + "%"
+		where = append(where, `(a.title LIKE ? ESCAPE '\' OR a.author LIKE ? ESCAPE '\' OR a.excerpt LIKE ? ESCAPE '\' OR a.user_note LIKE ? ESCAPE '\' OR s.title LIKE ? ESCAPE '\' OR s.host LIKE ? ESCAPE '\' OR EXISTS (SELECT 1 FROM article_tags atg JOIN tags t ON t.id = atg.tag_id WHERE atg.article_id = a.id AND t.name LIKE ? ESCAPE '\'))`)
+		args = append(args, pat, pat, pat, pat, pat, pat, pat)
+	}
+	args = append(args, limit)
+
+	q := `SELECT a.id, a.triage_status
+		FROM articles a
+		JOIN sites s ON s.id = a.site_id
+		WHERE ` + strings.Join(where, " AND ") + `
+		ORDER BY COALESCE(a.published_at, a.created_at) DESC, a.id DESC
+		LIMIT ?`
+
+	rows, err := d.read.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list supplementary search candidates: %w", err)
+	}
+	defer rows.Close()
+
+	var out []ArticleTriageStub
+	for rows.Next() {
+		var st ArticleTriageStub
+		if err := rows.Scan(&st.ID, &st.TriageStatus); err != nil {
+			return nil, fmt.Errorf("scan supplementary search stub: %w", err)
+		}
+		out = append(out, st)
+	}
+	return out, rows.Err()
 }
 
 // GetArticlesByIDs loads articles preserving caller order.

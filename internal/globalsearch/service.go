@@ -252,79 +252,71 @@ func (s *Service) searchArticles(ctx context.Context, q string, includeLow bool,
 		return out, nil
 	}
 
-	// Run FTS5 trigram search for BM25 ranking + snippets, and union any metadata/user_note
-	// LIKE matches (e.g. site title or notes awaiting async FTS indexing) preserving FTS order first.
-	ftsHits, _, err := s.searchDB.QueryPage(ctx, q, "", 1000, 0)
+	// Stage 1: fetch BM25-ordered FTS5 IDs without computing snippets, then filter triage status
+	// using lightweight metadata stubs and union only unindexed/site-title supplementary candidates.
+	ftsHits, err := s.searchDB.QueryIDs(ctx, q, "", 1000)
 	if err != nil {
-		return out, fmt.Errorf("global search fts articles: %w", err)
+		return out, fmt.Errorf("global search fts ids: %w", err)
 	}
 	ftsIDs := make([]string, 0, len(ftsHits))
-	snippets := make(map[string]string, len(ftsHits))
+	rowIDByArticle := make(map[string]int64, len(ftsHits))
 	for _, h := range ftsHits {
+		if _, dup := rowIDByArticle[h.ArticleID]; dup {
+			continue
+		}
+		rowIDByArticle[h.ArticleID] = h.RowID
 		ftsIDs = append(ftsIDs, h.ArticleID)
-		snippets[h.ArticleID] = h.Snippet
 	}
-	ftsArticles, err := s.metaDB.GetArticlesByIDs(ctx, ftsIDs)
+	triageByID, err := s.metaDB.LookupArticleTriageStatuses(ctx, ftsIDs)
 	if err != nil {
-		return out, fmt.Errorf("global search hydrate fts hits: %w", err)
+		return out, fmt.Errorf("global search lookup triage statuses: %w", err)
+	}
+	suppStubs, err := s.metaDB.ListSupplementarySearchCandidates(ctx, q, 500)
+	if err != nil {
+		s.logger.Warn("global search: supplementary candidates query failed", "err", err)
 	}
 
-	var likeItems []meta.Article
-	for pg := 1; pg <= 5; pg++ {
-		likePage, err := s.metaDB.ListArticles(ctx, meta.ArticleFilter{
-			QueryLike:       q,
-			IncludeLowValue: true,
-			Page:            pg,
-			Limit:           100,
-		})
-		if err != nil {
-			s.logger.Warn("global search: supplementary like query failed", "page", pg, "err", err)
-			break
-		}
-		likeItems = append(likeItems, likePage.Items...)
-		if !likePage.HasMore {
-			break
-		}
-	}
-
-	seen := make(map[string]struct{}, len(ftsArticles)+len(likeItems))
-	merged := make([]meta.Article, 0, len(ftsArticles)+len(likeItems))
-	for _, a := range ftsArticles {
-		if _, dup := seen[a.ID]; dup {
+	seen := make(map[string]struct{}, len(ftsIDs)+len(suppStubs))
+	merged := make([]meta.ArticleTriageStub, 0, len(ftsIDs)+len(suppStubs))
+	ftsCount := 0
+	for _, id := range ftsIDs {
+		status, exists := triageByID[id]
+		if !exists {
 			continue
 		}
-		seen[a.ID] = struct{}{}
-		merged = append(merged, a)
+		seen[id] = struct{}{}
+		merged = append(merged, meta.ArticleTriageStub{ID: id, TriageStatus: status})
+		ftsCount++
 	}
-	likeAdded := 0
-	for _, a := range likeItems {
-		if _, dup := seen[a.ID]; dup {
+	suppAdded := 0
+	for _, stub := range suppStubs {
+		if _, dup := seen[stub.ID]; dup {
 			continue
 		}
-		seen[a.ID] = struct{}{}
-		merged = append(merged, a)
-		likeAdded++
+		seen[stub.ID] = struct{}{}
+		merged = append(merged, stub)
+		suppAdded++
 	}
 
 	switch {
-	case len(ftsArticles) > 0 && likeAdded > 0:
+	case ftsCount > 0 && suppAdded > 0:
 		out.engine = "hybrid"
-	case len(ftsArticles) > 0:
+	case ftsCount > 0:
 		out.engine = "fts5"
 	default:
 		out.engine = "like"
 	}
 
-	filtered := make([]meta.Article, 0, len(merged))
-	for _, a := range merged {
-		if !includeLow && a.TriageStatus == "low_value" {
+	filteredIDs := make([]string, 0, len(merged))
+	for _, stub := range merged {
+		if !includeLow && stub.TriageStatus == "low_value" {
 			out.hiddenLowValue++
 			continue
 		}
-		filtered = append(filtered, a)
+		filteredIDs = append(filteredIDs, stub.ID)
 	}
 
-	out.total = len(filtered)
+	out.total = len(filteredIDs)
 	if out.total > 0 {
 		out.totalPages = (out.total + limit - 1) / limit
 	}
@@ -336,6 +328,7 @@ func (s *Service) searchArticles(ctx context.Context, q string, includeLow bool,
 	out.hasPrev = out.page > 1
 	out.hasMore = out.totalPages > 0 && out.page < out.totalPages
 
+	// Stage 2: hydrate full article rows and compute FTS5 snippets only for the visible page.
 	if hydratePage && out.total > 0 {
 		start := (out.page - 1) * limit
 		if start > out.total {
@@ -345,7 +338,23 @@ func (s *Service) searchArticles(ctx context.Context, q string, includeLow bool,
 		if end > out.total {
 			end = out.total
 		}
-		out.hits = s.attachCovers(ctx, filtered[start:end], snippets)
+		pageIDs := filteredIDs[start:end]
+		pageArticles, err := s.metaDB.GetArticlesByIDs(ctx, pageIDs)
+		if err != nil {
+			return out, fmt.Errorf("global search hydrate page articles: %w", err)
+		}
+		pageRowIDs := make([]int64, 0, len(pageIDs))
+		for _, id := range pageIDs {
+			if rid, ok := rowIDByArticle[id]; ok {
+				pageRowIDs = append(pageRowIDs, rid)
+			}
+		}
+		snippets, err := s.searchDB.FetchSnippets(ctx, q, pageRowIDs)
+		if err != nil {
+			s.logger.Warn("global search: fetch page snippets failed", "err", err)
+			snippets = nil
+		}
+		out.hits = s.attachCovers(ctx, pageArticles, snippets)
 	}
 	return out, nil
 }

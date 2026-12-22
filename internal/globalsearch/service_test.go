@@ -3,6 +3,7 @@ package globalsearch
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/yunge-org/yunge/internal/db/meta"
@@ -152,6 +153,44 @@ func TestGlobalSearchAllEntitiesAndHybridFallback(t *testing.T) {
 	}
 	if len(res.Articles) != 2 || res.Articles[0].Article.ID != artFTS.ID || res.Articles[1].Article.ID != artNoteOnly.ID {
 		t.Fatalf("expected FTS hit first then unindexed note hit, got %+v", res.Articles)
+	}
+	if !strings.Contains(res.Articles[0].Snippet, "<mark>") {
+		t.Fatalf("expected two-stage FTS snippet for page hit, got %q", res.Articles[0].Snippet)
+	}
+
+	// Query matching only site title still finds indexed articles via supplementary site_id lookup.
+	siteTitleRes, err := svc.Query(ctx, Request{Query: "Weekly", Scope: "articles"})
+	if err != nil {
+		t.Fatalf("site title query: %v", err)
+	}
+	if siteTitleRes.Engine != "like" || siteTitleRes.Counts.Articles != 2 {
+		t.Fatalf("expected 2 visible articles matched via site title, got %+v", siteTitleRes)
+	}
+
+	// Query matching only excerpt on an fts_indexed=1 article is still returned.
+	excerptRes, err := svc.Query(ctx, Request{Query: "channels", Scope: "articles"})
+	if err != nil {
+		t.Fatalf("excerpt-only query: %v", err)
+	}
+	if excerptRes.Counts.Articles != 1 || excerptRes.Articles[0].Article.ID != artFTS.ID {
+		t.Fatalf("expected artFTS matched via excerpt-only term, got %+v", excerptRes)
+	}
+
+	// Orphan FTS entry not present in meta.sqlite is skipped cleanly.
+	if err := searchDB.Upsert(ctx, search.Document{
+		ArticleID: "orphan-deleted-id",
+		SiteHost:  site.Host,
+		Title:     "Ghost Gopher",
+		BodyText:  "Ghost gopher text.",
+	}); err != nil {
+		t.Fatalf("insert orphan fts doc: %v", err)
+	}
+	afterOrphan, err := svc.Query(ctx, Request{Query: "gopher", Scope: "articles", Limit: 1, Page: 2})
+	if err != nil {
+		t.Fatalf("query page 2 with orphan: %v", err)
+	}
+	if afterOrphan.Counts.Articles != 2 || len(afterOrphan.Articles) != 1 || afterOrphan.Articles[0].Article.ID != artNoteOnly.ID {
+		t.Fatalf("expected orphan skipped and page 2 to return artNoteOnly, got %+v", afterOrphan)
 	}
 	if res.Counts.Authors != 1 || res.Authors[0].Name != "Gopher Alice" {
 		t.Fatalf("unexpected authors: %+v", res.Authors)

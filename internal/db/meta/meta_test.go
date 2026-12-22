@@ -3,6 +3,7 @@ package meta
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -951,5 +952,67 @@ func TestAuthorFilterEntitySearchAndNoteFTSReset(t *testing.T) {
 	tags, err := db.SearchTags(ctx, "rust", 10)
 	if err != nil || len(tags) != 1 || tags[0].Name != "rust-internals" {
 		t.Fatalf("unexpected SearchTags: %+v err=%v", tags, err)
+	}
+
+	// Migration v8 indexes must exist and be used for normalized author queries.
+	var authorIdx, tagIdx int
+	if err := db.ReadPool().QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_articles_author_norm'`).Scan(&authorIdx); err != nil || authorIdx != 1 {
+		t.Fatalf("expected idx_articles_author_norm to exist, got %d err=%v", authorIdx, err)
+	}
+	if err := db.ReadPool().QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_article_tags_tag'`).Scan(&tagIdx); err != nil || tagIdx != 1 {
+		t.Fatalf("expected idx_article_tags_tag to exist, got %d err=%v", tagIdx, err)
+	}
+	planRows, err := db.ReadPool().QueryContext(ctx, `EXPLAIN QUERY PLAN SELECT id FROM articles WHERE TRIM(author) != '' AND LOWER(TRIM(author)) = LOWER(?) AND triage_status = 'normal'`, "Alice")
+	if err != nil {
+		t.Fatalf("explain author query: %v", err)
+	}
+	defer planRows.Close()
+	usedAuthorIdx := false
+	for planRows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := planRows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatalf("scan query plan: %v", err)
+		}
+		if strings.Contains(detail, "idx_articles_author_norm") {
+			usedAuthorIdx = true
+		}
+	}
+	if !usedAuthorIdx {
+		t.Fatalf("expected author query plan to use idx_articles_author_norm")
+	}
+
+	// LookupArticleTriageStatuses returns statuses keyed by ID.
+	statuses, err := db.LookupArticleTriageStatuses(ctx, []string{a1.ID, "missing-id"})
+	if err != nil || len(statuses) != 1 || statuses[a1.ID] != "normal" {
+		t.Fatalf("unexpected triage statuses: %+v err=%v", statuses, err)
+	}
+
+	// ListSupplementarySearchCandidates finds unindexed note matches and site-title matches,
+	// while skipping already-indexed rows whose site title does not match.
+	pendingStubs, err := db.ListSupplementarySearchCandidates(ctx, "zeta", 20)
+	if err != nil || len(pendingStubs) != 1 || pendingStubs[0].ID != a1.ID {
+		t.Fatalf("expected pending note stub %s, got %+v err=%v", a1.ID, pendingStubs, err)
+	}
+	siteTitleStubs, err := db.ListSupplementarySearchCandidates(ctx, "Beta", 20)
+	if err != nil || len(siteTitleStubs) != 3 {
+		t.Fatalf("expected 3 site-title stubs (including low_value), got %+v err=%v", siteTitleStubs, err)
+	}
+	skipIndexedStubs, err := db.ListSupplementarySearchCandidates(ctx, "Second", 20)
+	if err != nil || len(skipIndexedStubs) != 0 {
+		t.Fatalf("expected 0 stubs for already-indexed title without site/excerpt match, got %+v err=%v", skipIndexedStubs, err)
+	}
+	// Multi-token site_title + title still hits indexed rows.
+	multiStubs, err := db.ListSupplementarySearchCandidates(ctx, "Beta Second", 20)
+	if err != nil || len(multiStubs) != 1 || multiStubs[0].ID == "" {
+		t.Fatalf("unexpected multi-token site+title stubs: %+v err=%v", multiStubs, err)
+	}
+	// Excerpt-only match on an already-indexed row is preserved.
+	if _, err := db.WritePool().ExecContext(ctx, `UPDATE articles SET fts_indexed = 1 WHERE id = ?`, a1.ID); err != nil {
+		t.Fatalf("reset fts_indexed: %v", err)
+	}
+	excerptStubs, err := db.ListSupplementarySearchCandidates(ctx, "Unique excerpt", 20)
+	if err != nil || len(excerptStubs) != 1 || excerptStubs[0].ID != a1.ID {
+		t.Fatalf("expected excerpt-only stub %s, got %+v err=%v", a1.ID, excerptStubs, err)
 	}
 }
