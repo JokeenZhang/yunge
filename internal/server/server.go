@@ -22,6 +22,7 @@ import (
 	"github.com/yunge-org/yunge/internal/discovery"
 	"github.com/yunge-org/yunge/internal/globalsearch"
 	"github.com/yunge-org/yunge/internal/logging"
+	"github.com/yunge-org/yunge/internal/mcp"
 	"github.com/yunge-org/yunge/internal/queue"
 	"github.com/yunge-org/yunge/internal/server/api"
 	"github.com/yunge-org/yunge/internal/server/ui"
@@ -41,6 +42,7 @@ type Server struct {
 	apiToken     string
 	metaDB       *meta.DB
 	globalSearch *globalsearch.Service
+	mcpSrv       *mcp.Server
 	vaultDir     string
 	logger       *slog.Logger
 	uiH          *ui.Handler
@@ -75,10 +77,23 @@ func New(
 	}
 	uiH.SetGlobalSearch(gs)
 
+	mcpSrv := mcp.New(mcp.Deps{
+		MetaDB:       metaDB,
+		SearchDB:     searchDB,
+		GlobalSearch: gs,
+		Scheduler:    scheduler,
+		Runner:       runner,
+		Pipeline:     pipeline,
+		Discovery:    disc,
+		VaultDir:     vaultDir,
+		Logger:       logger,
+	})
+
 	s := &Server{
 		apiToken:     apiToken,
 		metaDB:       metaDB,
 		globalSearch: gs,
+		mcpSrv:       mcpSrv,
 		vaultDir:     vaultDir,
 		logger:       logger,
 		uiH:          uiH,
@@ -112,6 +127,8 @@ func New(
 	mux.Handle("GET /api/v1/search", s.requireAPIAuth(http.HandlerFunc(apiH.Search)))
 	mux.Handle("GET /api/v1/global-search", s.requireAPIAuth(http.HandlerFunc(apiH.GlobalSearch)))
 	mux.Handle("GET /api/v1/authors", s.requireAPIAuth(http.HandlerFunc(apiH.ListAuthors)))
+	// Streamable HTTP MCP endpoint reusing existing API authentication.
+	mux.Handle("/mcp", s.requireAPIAuth(mcpSrv.HTTPHandler()))
 
 	mux.Handle("GET /api/v1/triage/rules", s.requireAPIAuth(http.HandlerFunc(apiH.ListTriageRules)))
 	mux.Handle("POST /api/v1/triage/rules", s.requireAPIAuth(http.HandlerFunc(apiH.CreateTriageRule)))
@@ -220,6 +237,13 @@ func New(
 // Handler returns the root http.Handler.
 func (s *Server) Handler() http.Handler {
 	return s.handler
+}
+
+// SetMCPReadOnly configures whether write tools on the /mcp endpoint are disabled.
+func (s *Server) SetMCPReadOnly(ro bool) {
+	if s.mcpSrv != nil {
+		s.mcpSrv.SetReadOnly(ro)
+	}
 }
 
 func (s *Server) serveBlob(w http.ResponseWriter, r *http.Request) {

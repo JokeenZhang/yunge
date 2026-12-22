@@ -1616,3 +1616,49 @@ func TestGlobalSearchAPIAndUI(t *testing.T) {
 		t.Fatalf("article page missing clickable author link: status=%d", artUIRec.Code)
 	}
 }
+
+func TestMCPEndpointAuthAndReadOnly(t *testing.T) {
+	srv, _, _, _ := newTestServer(t, "mcp-secret")
+
+	// Unauthenticated POST /mcp returns 401.
+	unauthRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(unauthRec, httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`)))
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauth /mcp, got %d", unauthRec.Code)
+	}
+
+	// Authorized initialize returns 200 with serverInfo.
+	initReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}`))
+	initReq.Header.Set("Authorization", "Bearer mcp-secret")
+	initRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(initRec, initReq)
+	if initRec.Code != http.StatusOK || !strings.Contains(initRec.Body.String(), `"serverInfo"`) {
+		t.Fatalf("expected 200 initialize on /mcp, got %d %s", initRec.Code, initRec.Body.String())
+	}
+
+	// Notification returns 202.
+	notifReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","method":"notifications/initialized"}`))
+	notifReq.Header.Set("Authorization", "Bearer mcp-secret")
+	notifRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(notifRec, notifReq)
+	if notifRec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 on notification /mcp, got %d", notifRec.Code)
+	}
+
+	// Read-only mode hides write tools.
+	srv.SetMCPReadOnly(true)
+	listReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`))
+	listReq.Header.Set("Authorization", "Bearer mcp-secret")
+	listRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(listRec, listReq)
+	if listRec.Code != http.StatusOK || strings.Contains(listRec.Body.String(), "yunge_update_article") {
+		t.Fatalf("expected read-only tools/list without write tools, got %d %s", listRec.Code, listRec.Body.String())
+	}
+	callReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"yunge_update_article","arguments":{"id":"fake","user_note":"blocked"}}}`))
+	callReq.Header.Set("Authorization", "Bearer mcp-secret")
+	callRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(callRec, callReq)
+	if callRec.Code != http.StatusOK || !strings.Contains(callRec.Body.String(), `"isError":true`) {
+		t.Fatalf("expected read-only tools/call rejected with isError=true, got %d %s", callRec.Code, callRec.Body.String())
+	}
+}

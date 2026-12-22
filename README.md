@@ -36,6 +36,50 @@ YUNGE_API_TOKEN=change-me ./yunge serve
 
 # 探测本机 /healthz（Docker healthcheck）
 ./yunge healthcheck
+
+# 以 stdio 模式运行 MCP Server（日志仅走 stderr，stdout 为纯净 JSON-RPC）
+./yunge mcp
+./yunge mcp -read-only
+```
+
+## MCP 接入
+
+芸阁内置纯 Go（零第三方 SDK 依赖）Model Context Protocol 服务器，同时支持 **Streamable HTTP**（`POST /mcp`，与 `yunge serve` 同端口并复用 `YUNGE_API_TOKEN` 鉴权）与本地 **stdio**（`yunge mcp`）。
+
+- **只读开关**：设置环境变量 `YUNGE_MCP_READONLY=1`、YAML 字段 `mcp_read_only: true` 或 CLI 参数 `-read-only`，即可在 `tools/list` 中隐藏并在 `tools/call` 中拒绝写工具（`yunge_capture_url`、`yunge_update_article`、`yunge_restore_revision`、`yunge_discover_site`）。
+- **只读工具**：`yunge_search`、`yunge_get_article`、`yunge_list_articles`、`yunge_list_sites`、`yunge_list_authors`、`yunge_list_collections`、`yunge_list_tags`、`yunge_get_revisions`、`yunge_diff_revisions`。
+- **只读资源**：`yunge://sites`（JSON）与 `yunge://articles/{id}`（Markdown）。
+- **独立 stdio 说明**：`yunge mcp` 在写操作（如 `yunge_update_article`、`yunge_restore_revision`、`yunge_capture_url` `mode="immediate"`）后会同步刷新 `search.sqlite` FTS5 索引；`yunge_capture_url` 默认 `mode="enqueue"` 会将任务持久化到 `crawl_jobs`，由运行中的 `yunge serve` 消费。
+
+Streamable HTTP 客户端配置示例：
+
+```json
+{
+  "mcpServers": {
+    "yunge": {
+      "url": "http://127.0.0.1:8080/mcp",
+      "headers": {
+        "Authorization": "Bearer change-me"
+      }
+    }
+  }
+}
+```
+
+本地 stdio 客户端配置示例：
+
+```json
+{
+  "mcpServers": {
+    "yunge-stdio": {
+      "command": "/path/to/yunge",
+      "args": ["mcp", "-config", "/path/to/config.yaml"],
+      "env": {
+        "YUNGE_MCP_READONLY": "1"
+      }
+    }
+  }
+}
 ```
 
 ## 部署

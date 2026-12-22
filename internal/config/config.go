@@ -27,6 +27,7 @@ type Config struct {
 	CWebPPath    string `yaml:"cwebp_path"`
 	Gif2WebPPath string `yaml:"gif2webp_path"`
 	UserAgent    string `yaml:"user_agent"`
+	MCPReadOnly  bool   `yaml:"mcp_read_only"`
 }
 
 // Default returns safe production-oriented defaults matching the Yunge spec.
@@ -83,6 +84,20 @@ func Load(configPath string) (Config, error) {
 		cfg.Workers = n
 	}
 
+	if v, ok := os.LookupEnv("YUNGE_MCP_READONLY"); ok {
+		trimmed := strings.ToLower(strings.TrimSpace(v))
+		if trimmed != "" {
+			switch trimmed {
+			case "0", "false", "no":
+				cfg.MCPReadOnly = false
+			case "1", "true", "yes":
+				cfg.MCPReadOnly = true
+			default:
+				return cfg, fmt.Errorf("invalid YUNGE_MCP_READONLY %q: expected 1/true/yes or 0/false/no", v)
+			}
+		}
+	}
+
 	if cfg.Workers < 1 {
 		cfg.Workers = 2
 	}
@@ -136,6 +151,7 @@ func (c Config) Redacted() map[string]any {
 		"log_file":      c.LogFile,
 		"cwebp_path":    c.CWebPPath,
 		"gif2webp_path": c.Gif2WebPPath,
+		"mcp_read_only": c.MCPReadOnly,
 	}
 }
 

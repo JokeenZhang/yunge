@@ -20,7 +20,9 @@ import (
 	"github.com/yunge-org/yunge/internal/db/meta"
 	"github.com/yunge-org/yunge/internal/db/search"
 	"github.com/yunge-org/yunge/internal/discovery"
+	"github.com/yunge-org/yunge/internal/globalsearch"
 	"github.com/yunge-org/yunge/internal/logging"
+	"github.com/yunge-org/yunge/internal/mcp"
 	"github.com/yunge-org/yunge/internal/media"
 	"github.com/yunge-org/yunge/internal/queue"
 	"github.com/yunge-org/yunge/internal/server"
@@ -51,6 +53,8 @@ func main() {
 		err = runPackCold(args)
 	case "import-bookmarks":
 		err = runImportBookmarks(args)
+	case "mcp":
+		err = runMCP(args)
 	case "healthcheck":
 		err = runHealthcheck(args)
 	case "-h", "--help", "help":
@@ -78,6 +82,7 @@ func printUsage() {
 	fmt.Println("  gc                 Garbage-collect unreferenced CAS blobs under vault/_blobs/")
 	fmt.Println("  pack-cold          Pack older hot articles into seekable Zstd .vpack cold storage")
 	fmt.Println("  import-bookmarks   Enqueue URLs from a Netscape bookmarks.html file")
+	fmt.Println("  mcp                Run MCP server over stdio (JSON-RPC 2.0 on stdin/stdout)")
 	fmt.Println("  healthcheck        Probe local /healthz endpoint (for Docker healthcheck)")
 }
 
@@ -165,6 +170,7 @@ func runServe(args []string) error {
 		runner.Wait()
 		return err
 	}
+	srv.SetMCPReadOnly(cfg.MCPReadOnly)
 
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
@@ -522,4 +528,64 @@ func runHealthcheck(args []string) error {
 		return fmt.Errorf("healthcheck returned HTTP %d", resp.StatusCode)
 	}
 	return nil
+}
+
+func runMCP(args []string) error {
+	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	cfgFile := fs.String("config", "", "optional YAML config file path")
+	readOnly := fs.Bool("read-only", false, "disable MCP write tools")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	// logging.Setup writes exclusively to stderr (plus optional log file), keeping stdout pure JSON-RPC.
+	cfg, logger, closer, err := loadRuntime(*cfgFile)
+	if err != nil {
+		return err
+	}
+	if closer != nil {
+		defer func() { _ = closer.Close() }()
+	}
+	if err := vault.Init(cfg.DataDir); err != nil {
+		return fmt.Errorf("init vault: %w", err)
+	}
+	metaDB, err := meta.Open(cfg.MetaDBPath())
+	if err != nil {
+		return fmt.Errorf("open meta db: %w", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+
+	searchDB, err := search.Open(cfg.SearchDBPath())
+	if err != nil {
+		return fmt.Errorf("open search db: %w", err)
+	}
+	defer func() { _ = searchDB.Close() }()
+
+	transcoder := media.NewTranscoder(cfg.CWebPPath, cfg.Gif2WebPPath, logger)
+	mediaStore := media.NewStore(cfg.DataDir, metaDB, transcoder, logger)
+	pipeline := capture.NewPipeline(cfg.DataDir, metaDB, mediaStore, cfg.RendererURL, cfg.UserAgent, logger)
+	sched := queue.NewScheduler(metaDB)
+	disc := discovery.NewEngine(metaDB, mediaStore, sched, cfg.DataDir, cfg.UserAgent, logger)
+	disc.SetGitHubToken(cfg.GitHubToken)
+	runner := queue.NewRunner(sched, pipeline, metaDB, searchDB, cfg.DataDir, 1, logger)
+	pipeline.SetOnArchived(runner.NotifyFTS)
+
+	mcpSrv := mcp.New(mcp.Deps{
+		MetaDB:       metaDB,
+		SearchDB:     searchDB,
+		GlobalSearch: globalsearch.New(metaDB, searchDB, logger),
+		Scheduler:    sched,
+		Runner:       runner,
+		Pipeline:     pipeline,
+		Discovery:    disc,
+		VaultDir:     cfg.DataDir,
+		ReadOnly:     cfg.MCPReadOnly || *readOnly,
+		SyncFTS:      true,
+		Logger:       logger,
+	})
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	logger.Info("yunge mcp stdio started", "read_only", mcpSrv.ReadOnly())
+	return mcpSrv.ServeStdio(ctx, os.Stdin, os.Stdout)
 }
