@@ -792,34 +792,58 @@ func (h *Handler) Search(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	hits, err := h.searchDB.Query(r.Context(), q, 1000)
+	hits, err := h.searchDB.QueryIDs(r.Context(), q, "", 1000)
 	if err != nil {
 		h.logger.Error("fts search failed", "err", err)
 		writeError(w, http.StatusInternalServerError, "search failed")
 		return
 	}
 	ids := make([]string, 0, len(hits))
-	snippets := make(map[string]string, len(hits))
+	rowIDByArticle := make(map[string]int64, len(hits))
 	for _, hit := range hits {
+		if _, dup := rowIDByArticle[hit.ArticleID]; dup {
+			continue
+		}
+		rowIDByArticle[hit.ArticleID] = hit.RowID
 		ids = append(ids, hit.ArticleID)
-		snippets[hit.ArticleID] = hit.Snippet
 	}
-	articles, err := h.metaDB.GetArticlesByIDs(r.Context(), ids)
+	triageByID, err := h.metaDB.LookupArticleTriageStatuses(r.Context(), ids)
+	if err != nil {
+		h.logger.Error("lookup search triage statuses failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "search failed")
+		return
+	}
+	hidden := 0
+	topIDs := make([]string, 0, 30)
+	topRowIDs := make([]int64, 0, 30)
+	for _, id := range ids {
+		status, exists := triageByID[id]
+		if !exists {
+			continue
+		}
+		if !includeLow && status == "low_value" {
+			hidden++
+			continue
+		}
+		if len(topIDs) >= 30 {
+			continue
+		}
+		topIDs = append(topIDs, id)
+		topRowIDs = append(topRowIDs, rowIDByArticle[id])
+	}
+	articles, err := h.metaDB.GetArticlesByIDs(r.Context(), topIDs)
 	if err != nil {
 		h.logger.Error("hydrate search hits failed", "err", err)
 		writeError(w, http.StatusInternalServerError, "search failed")
 		return
 	}
-	hidden := 0
+	snippets, err := h.searchDB.FetchSnippets(r.Context(), q, topRowIDs)
+	if err != nil {
+		h.logger.Warn("fetch search snippets failed", "err", err)
+		snippets = nil
+	}
 	items := make([]map[string]any, 0, len(articles))
 	for _, a := range articles {
-		if !includeLow && a.TriageStatus == "low_value" {
-			hidden++
-			continue
-		}
-		if len(items) >= 30 {
-			continue
-		}
 		items = append(items, map[string]any{
 			"article": a,
 			"snippet": snippets[a.ID],

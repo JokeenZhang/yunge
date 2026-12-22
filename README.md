@@ -82,14 +82,22 @@ Streamable HTTP 客户端配置示例：
 }
 ```
 
-## 部署
+## 部署（NAS Docker Compose）
 
-参考 [deploy/Dockerfile](deploy/Dockerfile)、[deploy/docker-compose.yml](deploy/docker-compose.yml)（Playwright 渲染容器位于 `profiles: ["browser"]`）以及 [extension/README.md](extension/README.md)。
+参考 [deploy/Dockerfile](deploy/Dockerfile)、[deploy/docker-compose.yml](deploy/docker-compose.yml)（Playwright 渲染容器位于 `profiles: ["browser"]`）、[deploy/.env.example](deploy/.env.example) 以及 [extension/README.md](extension/README.md)。根目录 [.dockerignore](.dockerignore) 已排除 `data/`、`docs/` 等目录，构建镜像时不会打包本地归档数据。
 
 ```bash
-docker compose -f deploy/docker-compose.yml up -d
-# 按需启用 L2 浏览器渲染容器
-docker compose -f deploy/docker-compose.yml --profile browser up -d
+cp deploy/.env.example deploy/.env
+# 编辑 deploy/.env，设置 YUNGE_API_TOKEN、YUNGE_DB_PATH、YUNGE_VAULT_PATH
+mkdir -p /volume1/docker/yunge/db /volume1/docker/yunge/vault
+# 容器以非 root UID/GID 1000:1000 运行，首次空库部署前确保目录可写
+chown -R 1000:1000 /volume1/docker/yunge
+
+# 在 NAS 上构建并启动（全新空库自动初始化）
+docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d --build
+
+# 按需启用 L2 浏览器渲染容器（同时在 .env 中设置 YUNGE_RENDERER_URL=http://yunge-renderer:3000）
+docker compose -f deploy/docker-compose.yml --env-file deploy/.env --profile browser up -d --build
 ```
 
 ## 开发与测试

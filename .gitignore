@@ -23,3 +23,8 @@ coverage.html
 .DS_Store
 .idea/
 .vscode/
+
+# Environment secrets
+.env
+**/.env
+!**/.env.example

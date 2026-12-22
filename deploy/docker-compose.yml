@@ -1,7 +1,10 @@
 services:
   yunge:
-    # Replace with your own GHCR repository or build locally with deploy/Dockerfile.
-    image: ghcr.io/yunge-org/yunge:latest
+    # Build locally on NAS (linux/amd64 or arm64); avoids requiring a remote registry.
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: yunge:local
     container_name: yunge
     restart: unless-stopped
     user: "1000:1000"
@@ -15,21 +18,24 @@ services:
     mem_limit: 512m
     pids_limit: 128
     ports:
-      - "8080:8080"
+      - "${YUNGE_HOST_PORT:-8080}:8080"
     environment:
       - YUNGE_DB_DIR=/data/db
       - YUNGE_DATA_DIR=/data/vault
-      - YUNGE_API_TOKEN=${YUNGE_API_TOKEN}
-      - YUNGE_WORKERS=2
-      # Leave empty when the optional browser profile is not started.
-      - YUNGE_RENDERER_URL=http://yunge-renderer:3000
+      - YUNGE_API_TOKEN=${YUNGE_API_TOKEN:?YUNGE_API_TOKEN is required}
+      - YUNGE_MCP_READONLY=${YUNGE_MCP_READONLY:-0}
+      # Set to http://yunge-renderer:3000 when running with --profile browser.
+      - YUNGE_RENDERER_URL=${YUNGE_RENDERER_URL:-}
+      - YUNGE_GITHUB_TOKEN=${YUNGE_GITHUB_TOKEN:-}
+      - YUNGE_WORKERS=${YUNGE_WORKERS:-2}
+      - TZ=${TZ:-Asia/Shanghai}
       # Go GC soft cap keeps idle RSS low and bounds capture peaks well under 512 MB.
       - GOMEMLIMIT=384MiB
       - GOGC=50
     volumes:
       # Mount db on local SSD (avoid SMB/NFS for SQLite WAL).
-      - /volume1/ssd-docker/yunge/db:/data/db
-      - /volume2/archives/yunge:/data/vault
+      - ${YUNGE_DB_PATH:-../data/db}:/data/db
+      - ${YUNGE_VAULT_PATH:-../data/vault}:/data/vault
     networks:
       - yunge-net
     healthcheck:
@@ -39,9 +45,12 @@ services:
       retries: 3
 
   yunge-renderer:
-    image: ghcr.io/yunge-org/yunge-renderer:latest
+    build:
+      context: ../renderer
+      dockerfile: Dockerfile
+    image: yunge-renderer:local
     container_name: yunge-renderer
-    # Disabled by default; start with: docker compose --profile browser up -d
+    # Disabled by default; start with: docker compose --profile browser up -d --build
     profiles:
       - browser
     restart: unless-stopped

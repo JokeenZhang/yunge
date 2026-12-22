@@ -2,7 +2,9 @@ package ui
 
 import (
 	"context"
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"html/template"
@@ -46,6 +48,8 @@ type Handler struct {
 	logger       *slog.Logger
 	templates    map[string]*template.Template
 	staticFS     http.Handler
+	staticSub    fs.FS
+	staticETag   string
 }
 
 // NavGroup groups tracked sites under a collapsible blogger group in the sidebar.
@@ -208,6 +212,14 @@ func NewHandler(
 	if err != nil {
 		return nil, err
 	}
+	hasher := sha256.New()
+	for _, asset := range []string{"app.css", "app.js"} {
+		if raw, rErr := fs.ReadFile(sub, asset); rErr == nil {
+			hasher.Write([]byte(asset))
+			hasher.Write(raw)
+		}
+	}
+	staticETag := `W/"` + hex.EncodeToString(hasher.Sum(nil)[:8]) + `"`
 
 	return &Handler{
 		metaDB:       metaDB,
@@ -222,6 +234,8 @@ func NewHandler(
 		logger:       logger,
 		templates:    tmpls,
 		staticFS:     http.FileServer(http.FS(sub)),
+		staticSub:    sub,
+		staticETag:   staticETag,
 	}, nil
 }
 
@@ -232,9 +246,26 @@ func (h *Handler) SetGlobalSearch(gs *globalsearch.Service) {
 	}
 }
 
-// Static serves embedded CSS/JS assets with nosniff.
+// Static serves embedded CSS/JS assets with nosniff and conditional ETag caching.
 func (h *Handler) Static(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	rel := strings.TrimPrefix(r.URL.Path, "/static/")
+	if rel != "" && !strings.Contains(rel, "..") && h.staticSub != nil {
+		if info, err := fs.Stat(h.staticSub, rel); err == nil && !info.IsDir() {
+			w.Header().Set("Cache-Control", "public, max-age=3600, must-revalidate")
+			if h.staticETag != "" {
+				w.Header().Set("ETag", h.staticETag)
+				if match := strings.TrimSpace(r.Header.Get("If-None-Match")); match != "" {
+					for _, candidate := range strings.Split(match, ",") {
+						if strings.TrimSpace(candidate) == h.staticETag || strings.TrimSpace(candidate) == "*" {
+							w.WriteHeader(http.StatusNotModified)
+							return
+						}
+					}
+				}
+			}
+		}
+	}
 	http.StripPrefix("/static/", h.staticFS).ServeHTTP(w, r)
 }
 
@@ -332,51 +363,76 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 			hasPrev = page.HasPrev
 			hasMore = page.HasMore
 		} else {
-			hits, _, err := h.searchDB.QueryPage(ctx, searchQ, "", 1000, 0)
+			hits, err := h.searchDB.QueryIDs(ctx, searchQ, "", 1000)
 			if err != nil {
 				http.Error(w, "search error", http.StatusInternalServerError)
 				return
 			}
 			ids := make([]string, 0, len(hits))
-			snips := make(map[string]string, len(hits))
+			rowIDByArticle := make(map[string]int64, len(hits))
 			for _, hit := range hits {
+				if _, dup := rowIDByArticle[hit.ArticleID]; dup {
+					continue
+				}
+				rowIDByArticle[hit.ArticleID] = hit.RowID
 				ids = append(ids, hit.ArticleID)
-				snips[hit.ArticleID] = hit.Snippet
 			}
-			// Preserve BM25 relevance order while filtering out low_value unless requested.
-			hydrated, err := h.metaDB.GetArticlesByIDs(ctx, ids)
+			triageByID, err := h.metaDB.LookupArticleTriageStatuses(ctx, ids)
 			if err != nil {
 				http.Error(w, "search error", http.StatusInternalServerError)
 				return
 			}
-			filtered := make([]meta.Article, 0, len(hydrated))
-			for _, a := range hydrated {
-				if !includeLowValue && a.TriageStatus == "low_value" {
+			filteredIDs := make([]string, 0, len(ids))
+			for _, id := range ids {
+				status, exists := triageByID[id]
+				if !exists {
+					continue
+				}
+				if !includeLowValue && status == "low_value" {
 					hiddenLowValue++
 					continue
 				}
-				filtered = append(filtered, a)
+				filteredIDs = append(filteredIDs, id)
 			}
-			total = len(filtered)
+			total = len(filteredIDs)
 			if total > 0 {
 				totalPages = (total + limit - 1) / limit
 			}
-			if totalPages > 0 && pageNum > totalPages {
+			if totalPages == 0 {
+				pageNum = 1
+			} else if pageNum > totalPages {
 				pageNum = totalPages
 			}
-			start := (pageNum - 1) * limit
-			if start > total {
-				start = total
-			}
-			end := start + limit
-			if end > total {
-				end = total
-			}
-			for _, a := range filtered[start:end] {
-				items = append(items, SearchItem{
-					Article: a,
-					Snippet: template.HTML(sanitizeSnippetHTML(snips[a.ID])),
-				})
+			if total > 0 {
+				start := (pageNum - 1) * limit
+				if start > total {
+					start = total
+				}
+				end := start + limit
+				if end > total {
+					end = total
+				}
+				pageIDs := filteredIDs[start:end]
+				hydrated, err := h.metaDB.GetArticlesByIDs(ctx, pageIDs)
+				if err != nil {
+					http.Error(w, "search error", http.StatusInternalServerError)
+					return
+				}
+				pageRowIDs := make([]int64, 0, len(pageIDs))
+				for _, id := range pageIDs {
+					pageRowIDs = append(pageRowIDs, rowIDByArticle[id])
+				}
+				snips, err := h.searchDB.FetchSnippets(ctx, searchQ, pageRowIDs)
+				if err != nil {
+					h.logger.Warn("ui search: fetch page snippets failed", "err", err)
+					snips = nil
+				}
+				for _, a := range hydrated {
+					items = append(items, SearchItem{
+						Article: a,
+						Snippet: template.HTML(sanitizeSnippetHTML(snips[a.ID])),
+					})
+				}
 			}
 			hasPrev = pageNum > 1
 			hasMore = totalPages > 0 && pageNum < totalPages
@@ -593,9 +649,9 @@ func (h *Handler) SiteHomePage(w http.ResponseWriter, r *http.Request) {
 
 	var page meta.ArticleListPage
 	if q != "" && utf8.RuneCountInString(q) >= 3 {
-		// Fetch FTS hits scoped by host, then let meta.ListArticles enforce exact site_id,
-		// year, filter, and published_at DESC ordering (prevents cross-repo leaks on github.com).
-		hits, _, sErr := h.searchDB.QueryPage(ctx, q, site.Host, 1000, 0)
+		// Fetch FTS hit IDs scoped by host without snippets, then let meta.ListArticles enforce
+		// exact site_id, year, filter, and published_at DESC ordering (prevents cross-repo leaks on github.com).
+		hits, sErr := h.searchDB.QueryIDs(ctx, q, site.Host, 1000)
 		if sErr != nil {
 			http.Error(w, "search error", http.StatusInternalServerError)
 			return

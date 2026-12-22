@@ -1,0 +1,13 @@
+.git
+.env
+**/.env
+data
+openspec
+docs
+AGENTS.md
+yunge_v2.md
+yunge
+*.log
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm

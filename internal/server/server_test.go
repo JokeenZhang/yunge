@@ -2,8 +2,10 @@ package server
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -1660,5 +1662,182 @@ func TestMCPEndpointAuthAndReadOnly(t *testing.T) {
 	srv.Handler().ServeHTTP(callRec, callReq)
 	if callRec.Code != http.StatusOK || !strings.Contains(callRec.Body.String(), `"isError":true`) {
 		t.Fatalf("expected read-only tools/call rejected with isError=true, got %d %s", callRec.Code, callRec.Body.String())
+	}
+}
+
+func TestGzipStaticCachingAndLegacySearch(t *testing.T) {
+	srv, metaDB, searchDB, vaultDir := newTestServer(t, "perf-token")
+	ctx := context.Background()
+
+	site, err := metaDB.UpsertSite(ctx, meta.Site{
+		SiteKey: "perf.example.com",
+		Host:    "perf.example.com",
+		Title:   "Perf Blog",
+		BaseURL: "https://perf.example.com",
+		Mode:    "tracked",
+	})
+	if err != nil {
+		t.Fatalf("upsert site: %v", err)
+	}
+	art, err := metaDB.UpsertArticle(ctx, meta.Article{
+		SiteID:        site.ID,
+		OriginalURL:   "https://perf.example.com/1",
+		CanonicalURL:  "https://perf.example.com/1",
+		URLHash:       "perf-h1",
+		Title:         "Perf Two Stage Search",
+		ArchiveStatus: "archived",
+		TriageStatus:  "normal",
+		FTSIndexed:    true,
+	})
+	if err != nil {
+		t.Fatalf("upsert art: %v", err)
+	}
+	if err := searchDB.Upsert(ctx, search.Document{
+		ArticleID: art.ID,
+		SiteHost:  site.Host,
+		Title:     art.Title,
+		BodyText:  "Two stage perfsearch snippet generation.",
+	}); err != nil {
+		t.Fatalf("fts upsert: %v", err)
+	}
+	lowArt, err := metaDB.UpsertArticle(ctx, meta.Article{
+		SiteID:        site.ID,
+		OriginalURL:   "https://perf.example.com/2",
+		CanonicalURL:  "https://perf.example.com/2",
+		URLHash:       "perf-h2",
+		Title:         "Perfsearch Low Value",
+		ArchiveStatus: "archived",
+		TriageStatus:  "low_value",
+		FTSIndexed:    true,
+	})
+	if err != nil {
+		t.Fatalf("upsert low art: %v", err)
+	}
+	if err := searchDB.Upsert(ctx, search.Document{
+		ArticleID: lowArt.ID,
+		SiteHost:  site.Host,
+		Title:     lowArt.Title,
+		BodyText:  "Hidden perfsearch promo.",
+	}); err != nil {
+		t.Fatalf("fts upsert low: %v", err)
+	}
+
+	// Legacy /api/v1/search preserves schema, snippet, engine, and hidden_low_value via two-stage FTS.
+	sReq := httptest.NewRequest(http.MethodGet, "/api/v1/search?q=perfsearch", nil)
+	sReq.Header.Set("Authorization", "Bearer perf-token")
+	sRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(sRec, sReq)
+	if sRec.Code != http.StatusOK {
+		t.Fatalf("/api/v1/search status=%d body=%s", sRec.Code, sRec.Body.String())
+	}
+	var legacy struct {
+		Engine         string `json:"engine"`
+		HiddenLowValue int    `json:"hidden_low_value"`
+		Items          []struct {
+			Snippet string `json:"snippet"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(sRec.Body.Bytes(), &legacy); err != nil {
+		t.Fatalf("decode legacy search: %v", err)
+	}
+	if legacy.Engine != "fts5" || legacy.HiddenLowValue != 1 || len(legacy.Items) != 1 || !strings.Contains(legacy.Items[0].Snippet, "<mark>") {
+		t.Fatalf("unexpected legacy search response: %+v body=%s", legacy, sRec.Body.String())
+	}
+
+	// gzip compresses JSON and HTML responses when Accept-Encoding: gzip is present.
+	gzReq := httptest.NewRequest(http.MethodGet, "/api/v1/global-search?q=perfsearch", nil)
+	gzReq.Header.Set("Authorization", "Bearer perf-token")
+	gzReq.Header.Set("Accept-Encoding", "gzip")
+	gzRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(gzRec, gzReq)
+	if gzRec.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("expected gzip Content-Encoding on JSON, got %q", gzRec.Header().Get("Content-Encoding"))
+	}
+	gr, err := gzip.NewReader(bytes.NewReader(gzRec.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("open gzip reader: %v", err)
+	}
+	decoded, err := io.ReadAll(gr)
+	_ = gr.Close()
+	if err != nil || !strings.Contains(string(decoded), "Perf Two Stage Search") {
+		t.Fatalf("unexpected gzip JSON body: err=%v body=%s", err, decoded)
+	}
+
+	cookie := &http.Cookie{Name: sessionCookieName, Value: srv.sessionCookieValue()}
+	homeReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	homeReq.AddCookie(cookie)
+	homeReq.Header.Set("Accept-Encoding", "gzip")
+	homeRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(homeRec, homeReq)
+	if homeRec.Code != http.StatusOK || homeRec.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("expected gzipped 200 on /, got code=%d enc=%q", homeRec.Code, homeRec.Header().Get("Content-Encoding"))
+	}
+
+	// Binary blobs under /vault/_blobs/ bypass gzip.
+	sha := strings.Repeat("a", 64)
+	blobDir := filepath.Join(vaultDir, "_blobs", "aa", "aa")
+	if err := os.MkdirAll(blobDir, 0o755); err != nil {
+		t.Fatalf("mkdir blob dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(blobDir, sha+".png"), []byte("pngdata"), 0o644); err != nil {
+		t.Fatalf("write blob: %v", err)
+	}
+	blobReq := httptest.NewRequest(http.MethodGet, "/vault/_blobs/aa/aa/"+sha+".png", nil)
+	blobReq.AddCookie(cookie)
+	blobReq.Header.Set("Accept-Encoding", "gzip")
+	blobRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(blobRec, blobReq)
+	if blobRec.Header().Get("Content-Encoding") == "gzip" {
+		t.Fatalf("expected blob response to bypass gzip")
+	}
+
+	// Static CSS returns Cache-Control + ETag and honors If-None-Match -> 304.
+	cssRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(cssRec, httptest.NewRequest(http.MethodGet, "/static/app.css", nil))
+	etag := cssRec.Header().Get("ETag")
+	if cssRec.Code != http.StatusOK || etag == "" || !strings.Contains(cssRec.Header().Get("Cache-Control"), "max-age=") {
+		t.Fatalf("unexpected static headers: code=%d etag=%q cc=%q", cssRec.Code, etag, cssRec.Header().Get("Cache-Control"))
+	}
+	condReq := httptest.NewRequest(http.MethodGet, "/static/app.css", nil)
+	condReq.Header.Set("If-None-Match", etag)
+	condRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(condRec, condReq)
+	if condRec.Code != http.StatusNotModified {
+		t.Fatalf("expected 304 Not Modified for matching ETag, got %d", condRec.Code)
+	}
+
+	// Missing static file must return 404 without ETag even when If-None-Match matches.
+	missReq := httptest.NewRequest(http.MethodGet, "/static/missing.css", nil)
+	missReq.Header.Set("If-None-Match", etag)
+	missRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(missRec, missReq)
+	if missRec.Code != http.StatusNotFound || missRec.Header().Get("ETag") != "" {
+		t.Fatalf("expected 404 without ETag on missing static asset, got code=%d etag=%q", missRec.Code, missRec.Header().Get("ETag"))
+	}
+
+	// Range request on compressible static asset must return 206 without gzip.
+	rangeReq := httptest.NewRequest(http.MethodGet, "/static/app.css", nil)
+	rangeReq.Header.Set("Range", "bytes=0-31")
+	rangeReq.Header.Set("Accept-Encoding", "gzip")
+	rangeRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rangeRec, rangeReq)
+	if rangeRec.Code != http.StatusPartialContent || rangeRec.Header().Get("Content-Encoding") == "gzip" {
+		t.Fatalf("expected uncompressed 206 on Range request, got code=%d enc=%q", rangeRec.Code, rangeRec.Header().Get("Content-Encoding"))
+	}
+
+	// UI /?q= and /sites/{id}?q= work via two-stage FTS.
+	uiHomeSearch := httptest.NewRequest(http.MethodGet, "/?q=perfsearch", nil)
+	uiHomeSearch.AddCookie(cookie)
+	uiHomeRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(uiHomeRec, uiHomeSearch)
+	if uiHomeRec.Code != http.StatusOK || !strings.Contains(uiHomeRec.Body.String(), "Perf Two Stage Search") || !strings.Contains(uiHomeRec.Body.String(), "<mark>") {
+		t.Fatalf("unexpected /?q=perfsearch response: code=%d", uiHomeRec.Code)
+	}
+	uiSiteSearch := httptest.NewRequest(http.MethodGet, "/sites/"+site.ID+"?q=perfsearch", nil)
+	uiSiteSearch.AddCookie(cookie)
+	uiSiteRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(uiSiteRec, uiSiteSearch)
+	if uiSiteRec.Code != http.StatusOK || !strings.Contains(uiSiteRec.Body.String(), "Perf Two Stage Search") {
+		t.Fatalf("unexpected /sites/%s?q=perfsearch response: code=%d", site.ID, uiSiteRec.Code)
 	}
 }

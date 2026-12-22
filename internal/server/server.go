@@ -493,7 +493,18 @@ func (sw *statusWriter) WriteHeader(code int) {
 	sw.ResponseWriter.WriteHeader(code)
 }
 
+func (sw *statusWriter) Unwrap() http.ResponseWriter {
+	return sw.ResponseWriter
+}
+
+func (sw *statusWriter) Flush() {
+	if fl, ok := sw.ResponseWriter.(http.Flusher); ok {
+		fl.Flush()
+	}
+}
+
 func (s *Server) withMiddleware(next http.Handler) http.Handler {
+	compressed := gzipMiddleware(next)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		reqID := strings.TrimSpace(r.Header.Get("X-Request-Id"))
 		if !safeRequestIDRE.MatchString(reqID) {
@@ -518,7 +529,7 @@ func (s *Server) withMiddleware(next http.Handler) http.Handler {
 			}
 		}()
 
-		next.ServeHTTP(sw, r)
+		compressed.ServeHTTP(sw, r)
 
 		if r.URL.Path != "/healthz" {
 			s.logger.Info("http request",
