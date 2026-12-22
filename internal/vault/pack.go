@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -32,9 +33,10 @@ type ColdEntry struct {
 
 // ColdBundle is the JSON payload stored inside each compressed Zstd frame of a .vpack file.
 type ColdBundle struct {
-	Meta      ArticleMeta `json:"meta"`
-	ArticleMD string      `json:"article_md"`
-	CleanHTML string      `json:"clean_html"`
+	Meta      ArticleMeta        `json:"meta"`
+	ArticleMD string             `json:"article_md"`
+	CleanHTML string             `json:"clean_html"`
+	Revisions []RevisionSnapshot `json:"revisions,omitempty"`
 }
 
 // PackStats summarizes a yunge pack-cold run.
@@ -258,10 +260,17 @@ func PackCold(ctx context.Context, vaultDir string, metaDB *meta.DB, olderThanDa
 				stats.Skipped++
 				continue
 			}
+			revisions, revErr := ListRevisionSnapshots(vaultDir, c.relPath)
+			if revErr != nil {
+				slog.Warn("pack-cold skipped article due to revision read error", "article_id", c.id, "path", c.relPath, "err", revErr)
+				stats.Skipped++
+				continue
+			}
 			bundle := ColdBundle{
 				Meta:      am,
 				ArticleMD: string(mdBytes),
 				CleanHTML: string(cleanBytes),
+				Revisions: revisions,
 			}
 			plain, err := json.Marshal(bundle)
 			if err != nil {

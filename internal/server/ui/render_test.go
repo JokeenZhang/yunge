@@ -3,6 +3,8 @@ package ui
 import (
 	"strings"
 	"testing"
+
+	"github.com/yunge-org/yunge/internal/capture"
 )
 
 func TestRenderMarkdownSyntaxHighlightingAndAutoDetect(t *testing.T) {
@@ -235,5 +237,83 @@ func TestRenderMarkdownRichBlocksAndXSSSafety(t *testing.T) {
 	}
 	if strings.Contains(s, "<em>") {
 		t.Fatalf("underscores inside $$ math block must not become <em>:\n%s", s)
+	}
+}
+
+func TestRenderMarkdownWithOptionsInternalLinks(t *testing.T) {
+	exactCanon, _, _ := capture.CanonicalizeURL("https://blog.example.com/posts/exact")
+	slashCanon, _, _ := capture.CanonicalizeURL("https://other.example.org/posts/slash/")
+	selfCanon, _, _ := capture.CanonicalizeURL("https://blog.example.com/posts/self")
+
+	md := strings.Join([]string{
+		"- [精确引用](https://blog.example.com/posts/exact \"原始提示\")",
+		"- [跨站尾斜杠加锚点](https://other.example.org/posts/slash#section-2)",
+		"- [自引用](https://blog.example.com/posts/self)",
+		"- [未归档外链](https://unarchived.example.net/article)",
+	}, "\n")
+
+	res, err := RenderMarkdownWithOptions(md, RenderOptions{
+		ArticleID: "art-self",
+		BackQuery: "/?view=all",
+		ResolveLinks: func(hashes []string) map[string]ArticleLinkTarget {
+			db := map[string]ArticleLinkTarget{
+				capture.URLHash(exactCanon): {ID: "art-exact", Title: "精确文章标题"},
+				capture.URLHash(slashCanon): {ID: "art-slash", Title: "跨站文章标题"},
+				capture.URLHash(selfCanon):  {ID: "art-self", Title: "自己"},
+			}
+			out := make(map[string]ArticleLinkTarget)
+			for _, h := range hashes {
+				if t, ok := db[h]; ok {
+					out[h] = t
+				}
+			}
+			return out
+		},
+	})
+	if err != nil {
+		t.Fatalf("render with options: %v", err)
+	}
+	if res.InternalLinkCount != 2 {
+		t.Fatalf("expected 2 internal links, got %d; html:\n%s", res.InternalLinkCount, res.HTML)
+	}
+	s := string(res.HTML)
+	for _, want := range []string{
+		`href="/articles/art-exact?back=%2F%3Fview%3Dall"`,
+		`data-internal-link="1"`,
+		`data-internal-href="/articles/art-exact?back=%2F%3Fview%3Dall"`,
+		`data-original-href="https://blog.example.com/posts/exact"`,
+		`data-original-title="原始提示"`,
+		`title="站内归档：精确文章标题"`,
+		`class="internal-archive-link"`,
+		`href="/articles/art-slash?back=%2F%3Fview%3Dall#section-2"`,
+		`data-original-href="https://other.example.org/posts/slash#section-2"`,
+		`title="站内归档：跨站文章标题"`,
+		`href="https://blog.example.com/posts/self" target="_blank" rel="noopener noreferrer"`,
+		`href="https://unarchived.example.net/article" target="_blank" rel="noopener noreferrer"`,
+	} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("expected rendered HTML to contain %q, got:\n%s", want, s)
+		}
+	}
+	if strings.Contains(s, `data-internal-href="/articles/art-self`) {
+		t.Fatalf("self-link must not be rewritten:\n%s", s)
+	}
+
+	// Percent-encoded fragments must stay escaped when appended to rewritten local links.
+	encMD := "[编码锚点](https://blog.example.com/posts/exact#hello%20world)"
+	encRes, err := RenderMarkdownWithOptions(encMD, RenderOptions{
+		ArticleID: "art-self",
+		BackQuery: "/",
+		ResolveLinks: func(hashes []string) map[string]ArticleLinkTarget {
+			return map[string]ArticleLinkTarget{
+				capture.URLHash(exactCanon): {ID: "art-exact", Title: "精确"},
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("render encoded fragment: %v", err)
+	}
+	if !strings.Contains(string(encRes.HTML), `#hello%20world"`) {
+		t.Fatalf("expected percent-encoded fragment preserved, got:\n%s", encRes.HTML)
 	}
 }

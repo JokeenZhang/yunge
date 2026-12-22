@@ -206,4 +206,120 @@ CREATE INDEX IF NOT EXISTS idx_jobs_host_status_id
 	ON crawl_jobs(target_host, status, id);
 `,
 	},
+	{
+		version: 5,
+		sql: `
+-- Orthogonal content triage fields (normal vs low_value) and extensible rule table
+ALTER TABLE articles ADD COLUMN triage_status TEXT NOT NULL DEFAULT 'normal'
+	CHECK (triage_status IN ('normal', 'low_value'));
+ALTER TABLE articles ADD COLUMN triage_reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE articles ADD COLUMN triage_source TEXT NOT NULL DEFAULT ''
+	CHECK (triage_source IN ('', 'auto', 'manual'));
+CREATE INDEX IF NOT EXISTS idx_articles_triage
+	ON articles(triage_status, COALESCE(archived_at, created_at) DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS triage_rules (
+	id              TEXT PRIMARY KEY,
+	name            TEXT NOT NULL,
+	category        TEXT NOT NULL DEFAULT 'custom',
+	enabled         INTEGER NOT NULL DEFAULT 1,
+	builtin         INTEGER NOT NULL DEFAULT 0,
+	priority        INTEGER NOT NULL DEFAULT 50,
+	scope_host      TEXT NOT NULL DEFAULT '',
+	match_mode      TEXT NOT NULL DEFAULT 'any' CHECK (match_mode IN ('any', 'all')),
+	conditions_json TEXT NOT NULL DEFAULT '[]',
+	action          TEXT NOT NULL DEFAULT 'mark_low_value' CHECK (action IN ('mark_low_value')),
+	created_at      TEXT NOT NULL,
+	updated_at      TEXT NOT NULL
+);
+`,
+	},
+	{
+		version: 6,
+		sql: `
+-- Article revision history, historical blob protection, and opt-in content change monitoring
+ALTER TABLE articles ADD COLUMN revision_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE articles ADD COLUMN last_changed_at TEXT;
+ALTER TABLE articles ADD COLUMN watch_enabled INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE articles ADD COLUMN watch_etag TEXT NOT NULL DEFAULT '';
+ALTER TABLE articles ADD COLUMN watch_last_modified TEXT NOT NULL DEFAULT '';
+ALTER TABLE articles ADD COLUMN watch_last_checked_at TEXT;
+
+ALTER TABLE sites ADD COLUMN watch_enabled INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE sites ADD COLUMN watch_interval_hours INTEGER NOT NULL DEFAULT 24;
+
+CREATE TABLE IF NOT EXISTS article_revisions (
+	id             TEXT PRIMARY KEY,
+	article_id     TEXT NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+	rev_no         INTEGER NOT NULL,
+	title          TEXT NOT NULL DEFAULT '',
+	word_count     INTEGER NOT NULL DEFAULT 0,
+	word_delta     INTEGER NOT NULL DEFAULT 0,
+	added_lines    INTEGER NOT NULL DEFAULT 0,
+	removed_lines  INTEGER NOT NULL DEFAULT 0,
+	body_sha256    TEXT NOT NULL DEFAULT '',
+	capture_engine TEXT NOT NULL DEFAULT '',
+	snapshot_file  TEXT NOT NULL,
+	captured_at    TEXT NOT NULL,
+	created_at     TEXT NOT NULL,
+	UNIQUE(article_id, rev_no)
+);
+CREATE INDEX IF NOT EXISTS idx_article_revisions_art
+	ON article_revisions(article_id, rev_no DESC);
+
+CREATE TABLE IF NOT EXISTS article_revision_blobs (
+	revision_id  TEXT NOT NULL REFERENCES article_revisions(id) ON DELETE CASCADE,
+	article_id   TEXT NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+	blob_sha256  TEXT NOT NULL,
+	original_url TEXT NOT NULL DEFAULT '',
+	PRIMARY KEY (revision_id, blob_sha256)
+);
+	CREATE INDEX IF NOT EXISTS idx_article_revision_blobs_sha
+		ON article_revision_blobs(blob_sha256);
+`,
+	},
+	{
+		version: 7,
+		sql: `
+-- Expand crawl_jobs.job_type CHECK constraint with dedicated check_watch job type
+-- so manual recaptures (capture_static) and watch checks never hijack each other on dedup.
+CREATE TABLE crawl_jobs_new (
+	id               INTEGER PRIMARY KEY AUTOINCREMENT,
+	job_type         TEXT NOT NULL CHECK (job_type IN ('capture_static', 'capture_browser', 'discover_site', 'check_origin', 'check_watch')),
+	article_id       TEXT REFERENCES articles(id) ON DELETE CASCADE,
+	site_id          TEXT REFERENCES sites(id) ON DELETE CASCADE,
+	target_url       TEXT NOT NULL,
+	target_host      TEXT NOT NULL,
+	priority         INTEGER NOT NULL DEFAULT 50,
+	status           TEXT NOT NULL DEFAULT 'queued'
+	                 CHECK (status IN ('queued', 'running', 'retrying', 'done', 'dead_letter', 'canceled')),
+	attempt          INTEGER NOT NULL DEFAULT 0,
+	max_attempts     INTEGER NOT NULL DEFAULT 3,
+	run_after        TEXT NOT NULL,
+	locked_by        TEXT,
+	lease_expires_at TEXT,
+	last_http_status INTEGER,
+	last_error       TEXT NOT NULL DEFAULT '',
+	created_at       TEXT NOT NULL,
+	finished_at      TEXT
+);
+INSERT INTO crawl_jobs_new (
+	id, job_type, article_id, site_id, target_url, target_host,
+	priority, status, attempt, max_attempts, run_after, locked_by,
+	lease_expires_at, last_http_status, last_error, created_at, finished_at
+)
+SELECT
+	id,
+	CASE WHEN job_type = 'capture_static' AND priority = 90 AND article_id IS NOT NULL THEN 'check_watch' ELSE job_type END,
+	article_id, site_id, target_url, target_host,
+	priority, status, attempt, max_attempts, run_after, locked_by,
+	lease_expires_at, last_http_status, last_error, created_at, finished_at
+FROM crawl_jobs;
+DROP TABLE crawl_jobs;
+ALTER TABLE crawl_jobs_new RENAME TO crawl_jobs;
+CREATE INDEX IF NOT EXISTS idx_jobs_dispatch ON crawl_jobs(status, run_after, priority, id);
+CREATE INDEX IF NOT EXISTS idx_jobs_status_id ON crawl_jobs(status, id DESC);
+CREATE INDEX IF NOT EXISTS idx_jobs_host_status_id ON crawl_jobs(target_host, status, id);
+`,
+	},
 }

@@ -74,10 +74,13 @@ type Site struct {
 	ConfigJSON          string     `json:"config_json"`
 	Config              SiteConfig `json:"config"`
 	SyncEnabled         bool       `json:"sync_enabled"`
+	WatchEnabled        bool       `json:"watch_enabled"`
+	WatchIntervalHours  int        `json:"watch_interval_hours"`
 	LastDiscoveredAt    string     `json:"last_discovered_at,omitempty"`
 	SitemapETag         string     `json:"sitemap_etag,omitempty"`
 	SitemapLastModified string     `json:"sitemap_last_modified,omitempty"`
 	ArticleCount        int        `json:"article_count,omitempty"`
+	TotalArticleCount   int        `json:"total_article_count,omitempty"`
 	OriginDeadCount     int        `json:"origin_dead_count,omitempty"`
 	CreatedAt           string     `json:"created_at"`
 	UpdatedAt           string     `json:"updated_at"`
@@ -100,6 +103,9 @@ type Article struct {
 	WordCount           int      `json:"word_count"`
 	IsStarred           bool     `json:"is_starred"`
 	ReadStatus          string   `json:"read_status"`
+	TriageStatus        string   `json:"triage_status"`
+	TriageReason        string   `json:"triage_reason,omitempty"`
+	TriageSource        string   `json:"triage_source,omitempty"`
 	UserNote            string   `json:"user_note"`
 	ArchiveStatus       string   `json:"archive_status"`
 	CaptureEngine       string   `json:"capture_engine"`
@@ -111,6 +117,12 @@ type Article struct {
 	ContentSHA256       string   `json:"content_sha256"`
 	TotalSizeBytes      int64    `json:"total_size_bytes"`
 	FTSIndexed          bool     `json:"fts_indexed"`
+	RevisionCount       int      `json:"revision_count"`
+	LastChangedAt       string   `json:"last_changed_at,omitempty"`
+	WatchEnabled        bool     `json:"watch_enabled"`
+	WatchETag           string   `json:"-"`
+	WatchLastModified   string   `json:"-"`
+	WatchLastCheckedAt  string   `json:"watch_last_checked_at,omitempty"`
 	ArchivedAt          string   `json:"archived_at,omitempty"`
 	CreatedAt           string   `json:"created_at"`
 	UpdatedAt           string   `json:"updated_at"`
@@ -126,9 +138,11 @@ type ArticleFilter struct {
 	CollectionID  string
 	Tag           string
 	Mode          string
-	IsStarred     *bool
-	ReadStatus    string
-	OriginStatus  string
+	IsStarred       *bool
+	ReadStatus      string
+	TriageStatus    string
+	IncludeLowValue bool
+	OriginStatus    string
 	OriginDead    bool
 	ArchiveStatus string
 	NeedsManual   bool
@@ -197,6 +211,39 @@ type ArticleBlobRef struct {
 	OriginalURL string `json:"original_url"`
 }
 
+// ArticleLinkTarget identifies an archived article matched by canonical URL hash.
+type ArticleLinkTarget struct {
+	ID      string `json:"id"`
+	SiteID  string `json:"site_id"`
+	Title   string `json:"title"`
+	URLHash string `json:"url_hash"`
+}
+
+// ArticleRevision stores metadata for a historical article snapshot on disk.
+type ArticleRevision struct {
+	ID            string `json:"id"`
+	ArticleID     string `json:"article_id"`
+	RevNo         int    `json:"rev_no"`
+	Title         string `json:"title"`
+	WordCount     int    `json:"word_count"`
+	WordDelta     int    `json:"word_delta"`
+	AddedLines    int    `json:"added_lines"`
+	RemovedLines  int    `json:"removed_lines"`
+	BodySHA256    string `json:"body_sha256"`
+	CaptureEngine string `json:"capture_engine"`
+	SnapshotFile  string `json:"snapshot_file"`
+	CapturedAt    string `json:"captured_at"`
+	CreatedAt     string `json:"created_at"`
+}
+
+// ArticleRevisionBlobRef records a blob referenced by a historical article revision.
+type ArticleRevisionBlobRef struct {
+	RevisionID  string `json:"revision_id"`
+	ArticleID   string `json:"article_id"`
+	BlobSHA256  string `json:"blob_sha256"`
+	OriginalURL string `json:"original_url"`
+}
+
 // CrawlJob represents a persistent asynchronous task row.
 type CrawlJob struct {
 	ID             int64  `json:"id"`
@@ -226,5 +273,41 @@ type ViewCounts struct {
 	OriginDead  int `json:"origin_dead"`
 	Adhoc       int `json:"adhoc"`
 	NeedsManual int `json:"needs_manual"`
+	LowValue    int `json:"low_value"`
 	QueuedJobs  int `json:"queued_jobs"`
+}
+
+// TriageCondition defines a single field predicate inside a triage rule.
+type TriageCondition struct {
+	Field    string `json:"field"`
+	Operator string `json:"operator"`
+	Value    string `json:"value"`
+}
+
+// TriageRule defines a built-in or user-defined content triage rule.
+type TriageRule struct {
+	ID         string            `json:"id"`
+	Name       string            `json:"name"`
+	Category   string            `json:"category"`
+	Enabled    bool              `json:"enabled"`
+	Builtin    bool              `json:"builtin"`
+	Priority   int               `json:"priority"`
+	ScopeHost  string            `json:"scope_host,omitempty"`
+	MatchMode  string            `json:"match_mode"`
+	Conditions []TriageCondition `json:"conditions"`
+	Action     string            `json:"action"`
+	CreatedAt  string            `json:"created_at"`
+	UpdatedAt  string            `json:"updated_at"`
+}
+
+// TriageRulePatch holds optional updates to an existing triage rule.
+type TriageRulePatch struct {
+	Name       *string
+	Category   *string
+	Enabled    *bool
+	Priority   *int
+	ScopeHost  *string
+	MatchMode  *string
+	Conditions *[]TriageCondition
+	Action     *string
 }

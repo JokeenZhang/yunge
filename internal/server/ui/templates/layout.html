@@ -5,7 +5,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{.Title}}</title>
-  <script>(function(){try{if(localStorage.getItem("yunge_theme")==="dark"){document.documentElement.setAttribute("data-theme","dark");}}catch(e){}})();</script>
+  <script>(function(){try{if(localStorage.getItem("yunge_theme")==="dark"){document.documentElement.setAttribute("data-theme","dark");}var lv=localStorage.getItem("yunge_list_view");if(lv==="compact"||lv==="card"){document.documentElement.setAttribute("data-list-view",lv);}}catch(e){}})();</script>
   <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
@@ -57,6 +57,10 @@
         <a class="nav-item {{if eq .Sidebar.ActiveView "needs_manual"}}active{{end}}" href="/?view=needs_manual">
           <span>异常待处理</span>
           <span class="nav-count">{{.Sidebar.Counts.NeedsManual}}</span>
+        </a>
+        <a class="nav-item {{if eq .Sidebar.ActiveView "low_value"}}active{{end}}" href="/?view=low_value">
+          <span>不重要</span>
+          <span class="nav-count">{{.Sidebar.Counts.LowValue}}</span>
         </a>
       </div>
 

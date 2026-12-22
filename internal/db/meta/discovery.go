@@ -220,13 +220,7 @@ func (d *DB) ListStaleOriginArticles(ctx context.Context, checkedBefore string, 
 	}
 	rows, err := d.read.QueryContext(
 		ctx,
-		`SELECT a.id, a.site_id, s.site_key, s.host, s.title,
-		        a.original_url, a.canonical_url, a.url_hash, a.title, a.author, a.excerpt,
-		        COALESCE(a.published_at, ''), a.word_count, a.is_starred, a.read_status, a.user_note,
-		        a.archive_status, a.capture_engine, a.ingest_source, a.origin_status,
-		        COALESCE(a.origin_last_checked_at, ''), a.storage_tier, a.vault_rel_path,
-		        a.content_sha256, a.total_size_bytes, a.fts_indexed,
-		        COALESCE(a.archived_at, ''), a.created_at, a.updated_at
+		`SELECT` + articleSelectColumns + `
 		 FROM articles a
 		 JOIN sites s ON s.id = a.site_id
 		 WHERE a.origin_last_checked_at IS NULL OR a.origin_last_checked_at < ?

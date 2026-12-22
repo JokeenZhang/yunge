@@ -132,7 +132,7 @@
       {{range .Jobs}}
       <tr>
         <td>#{{.ID}}</td>
-        <td>{{.JobType}}</td>
+        <td>{{if eq .JobType "check_watch"}}变更检测{{else if eq .JobType "check_origin"}}存活巡检{{else if eq .JobType "discover_site"}}整站发现{{else if eq .JobType "capture_browser"}}浏览器抓取{{else if eq .JobType "capture_static"}}静态抓取{{else}}{{.JobType}}{{end}}</td>
         <td style="max-width:360px; word-break:break-all;">{{.TargetURL}}</td>
         <td>
           {{if eq .Status "done"}}<span class="badge badge-ok">已完成</span>

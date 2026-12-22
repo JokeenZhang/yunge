@@ -13,6 +13,9 @@
     </div>
   </div>
   <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+    {{if gt .Article.RevisionCount 0}}
+    <a class="btn btn-sm" href="/articles/{{.Article.ID}}/history?back={{.BackURL | urlquery}}" title="查看历史版本与差异对比">历史版本 ({{.Article.RevisionCount}})</a>
+    {{end}}
     <button
       type="button"
       class="btn btn-sm btn-icon {{if .Article.IsStarred}}active{{end}}"
@@ -35,7 +38,11 @@
       <summary class="btn btn-sm btn-icon" title="更多操作" aria-label="更多操作">⋯</summary>
       <div class="dropdown-menu">
         <a class="dropdown-item" href="{{.Article.OriginalURL}}" target="_blank" rel="noopener noreferrer">打开原站 ↗</a>
+        <a class="dropdown-item" href="/articles/{{.Article.ID}}/history?back={{.BackURL | urlquery}}">历史版本</a>
         <a class="dropdown-item" href="/api/v1/articles/{{.Article.ID}}/export?format=zip">导出离线 ZIP</a>
+        <form method="post" action="/articles/{{.Article.ID}}/watch-check">
+          <button type="submit" class="dropdown-item">立即检测正文变更</button>
+        </form>
         <form method="post" action="/articles/{{.Article.ID}}/check-origin">
           <button type="submit" class="dropdown-item">检测原站存活</button>
         </form>
@@ -74,6 +81,9 @@
         <span>{{.Article.WordCount}} 字</span>
         <span class="badge">{{archiveLabel .Article.ArchiveStatus}}</span>
         <span class="badge">{{originLabel .Article.OriginStatus}}</span>
+        {{if eq .Article.TriageStatus "low_value"}}
+        <span class="badge badge-muted js-triage-badge">不重要{{if .Article.TriageReason}} · {{triageLabel .Article.TriageReason}}{{end}}</span>
+        {{end}}
       </div>
       <div class="reader-body">
         {{.BodyHTML}}
@@ -133,6 +143,37 @@
         <button type="button" class="btn btn-sm" data-font-size="sm">小</button>
         <button type="button" class="btn btn-sm active" data-font-size="md">中</button>
         <button type="button" class="btn btn-sm" data-font-size="lg">大</button>
+      </div>
+      <div class="reader-opt-divider">
+        <label class="toggle-row">
+          <input type="checkbox" id="internal-links-toggle" checked>
+          <span>站内引用跳本地归档</span>
+        </label>
+        {{if gt .InternalLinkCount 0}}
+        <div class="muted" style="font-size:12px; margin-top:4px;">本篇已关联 {{.InternalLinkCount}} 处已归档文章</div>
+        {{else}}
+        <div class="muted" style="font-size:12px; margin-top:4px;">本篇暂无指向已归档文章的链接</div>
+        {{end}}
+      </div>
+      <div class="reader-opt-divider">
+        <label class="toggle-row">
+          <input type="checkbox" data-ajax-watch="{{.Article.ID}}" {{if .Article.WatchEnabled}}checked{{end}}>
+          <span>监听正文变更</span>
+        </label>
+        <div class="muted js-watch-hint" data-site-watch="{{if .SiteWatchEnabled}}1{{else}}0{{end}}" data-last-checked="{{if .Article.WatchLastCheckedAt}}{{shortDateTime .Article.WatchLastCheckedAt}}{{end}}" style="font-size:12px; margin-top:4px;">
+          {{if .Article.WatchEnabled}}已开启单篇监听{{else if .SiteWatchEnabled}}已继承所属站点监听{{else}}未开启自动巡检{{end}}{{if .Article.WatchLastCheckedAt}} · 上次检测 {{shortDateTime .Article.WatchLastCheckedAt}}{{end}}
+        </div>
+      </div>
+      <div class="reader-opt-divider">
+        <button
+          type="button"
+          class="btn btn-sm {{if eq .Article.TriageStatus "low_value"}}active{{end}}"
+          style="width:100%;"
+          data-ajax-triage="{{.Article.ID}}"
+          data-triage-next="{{if eq .Article.TriageStatus "low_value"}}normal{{else}}low_value{{end}}"
+          data-triage-text-normal="恢复到正常清单"
+          data-triage-text-low="移入不重要清单"
+        >{{if eq .Article.TriageStatus "low_value"}}恢复到正常清单{{else}}移入不重要清单{{end}}</button>
       </div>
     </div>
 

@@ -98,8 +98,18 @@ func New(
 	mux.Handle("DELETE /api/v1/articles/{id}", s.requireAPIAuth(http.HandlerFunc(apiH.DeleteArticle)))
 	mux.Handle("POST /api/v1/articles/{id}/recapture", s.requireAPIAuth(http.HandlerFunc(apiH.RecaptureArticle)))
 	mux.Handle("POST /api/v1/articles/{id}/check-origin", s.requireAPIAuth(http.HandlerFunc(apiH.CheckArticleOrigin)))
+	mux.Handle("POST /api/v1/articles/{id}/watch-check", s.requireAPIAuth(http.HandlerFunc(apiH.TriggerArticleWatchCheck)))
+	mux.Handle("GET /api/v1/articles/{id}/revisions", s.requireAPIAuth(http.HandlerFunc(apiH.ListArticleRevisions)))
+	mux.Handle("GET /api/v1/articles/{id}/revisions/diff", s.requireAPIAuth(http.HandlerFunc(apiH.DiffArticleRevisions)))
+	mux.Handle("POST /api/v1/articles/{id}/revisions/{rev_no}/restore", s.requireAPIAuth(http.HandlerFunc(apiH.RestoreArticleRevision)))
 	mux.Handle("GET /api/v1/articles/{id}/export", s.requireAPIAuth(http.HandlerFunc(apiH.ExportArticle)))
 	mux.Handle("GET /api/v1/search", s.requireAPIAuth(http.HandlerFunc(apiH.Search)))
+
+	mux.Handle("GET /api/v1/triage/rules", s.requireAPIAuth(http.HandlerFunc(apiH.ListTriageRules)))
+	mux.Handle("POST /api/v1/triage/rules", s.requireAPIAuth(http.HandlerFunc(apiH.CreateTriageRule)))
+	mux.Handle("PATCH /api/v1/triage/rules/{id}", s.requireAPIAuth(http.HandlerFunc(apiH.UpdateTriageRule)))
+	mux.Handle("DELETE /api/v1/triage/rules/{id}", s.requireAPIAuth(http.HandlerFunc(apiH.DeleteTriageRule)))
+	mux.Handle("POST /api/v1/triage/rescan", s.requireAPIAuth(http.HandlerFunc(apiH.RescanTriage)))
 
 	mux.Handle("POST /api/v1/sites/discover", s.requireAPIAuth(http.HandlerFunc(apiH.DiscoverSite)))
 	mux.Handle("POST /api/v1/sites/discover/{batch_id}/commit", s.requireAPIAuth(http.HandlerFunc(apiH.CommitDiscoveryBatch)))
@@ -162,6 +172,10 @@ func New(
 	mux.Handle("POST /articles/{id}/delete", s.requireUIAuth(http.HandlerFunc(uiH.ArticleDeleteSubmit)))
 	mux.Handle("POST /articles/{id}/recapture", s.requireUIAuth(http.HandlerFunc(uiH.RecaptureSubmit)))
 	mux.Handle("POST /articles/{id}/check-origin", s.requireUIAuth(http.HandlerFunc(uiH.CheckOriginSubmit)))
+	mux.Handle("POST /articles/{id}/watch-check", s.requireUIAuth(http.HandlerFunc(uiH.WatchCheckSubmit)))
+	mux.Handle("GET /articles/{id}/history", s.requireUIAuth(http.HandlerFunc(uiH.ArticleHistoryPage)))
+	mux.Handle("GET /articles/{id}/revisions/{rev_no}/download", s.requireUIAuth(http.HandlerFunc(uiH.DownloadRevisionMarkdown)))
+	mux.Handle("POST /articles/{id}/revisions/{rev_no}/restore", s.requireUIAuth(http.HandlerFunc(uiH.RestoreRevisionSubmit)))
 	mux.Handle("GET /sites/{id}", s.requireUIAuth(http.HandlerFunc(uiH.SiteHomePage)))
 	mux.Handle("POST /sites/{id}/sync", s.requireUIAuth(http.HandlerFunc(uiH.SiteSyncSubmit)))
 	mux.Handle("GET /discover", s.requireUIAuth(http.HandlerFunc(uiH.DiscoverPage)))
@@ -185,6 +199,10 @@ func New(
 	mux.Handle("POST /manage/collections/{id}/delete", s.requireUIAuth(http.HandlerFunc(uiH.DeleteCollectionSubmit)))
 	mux.Handle("POST /manage/sites/{id}", s.requireUIAuth(http.HandlerFunc(uiH.UpdateSiteSubmit)))
 	mux.Handle("POST /manage/sites/{id}/delete", s.requireUIAuth(http.HandlerFunc(uiH.DeleteSiteSubmit)))
+	mux.Handle("POST /manage/triage/rules", s.requireUIAuth(http.HandlerFunc(uiH.CreateTriageRuleSubmit)))
+	mux.Handle("POST /manage/triage/rules/{id}/toggle", s.requireUIAuth(http.HandlerFunc(uiH.ToggleTriageRuleSubmit)))
+	mux.Handle("POST /manage/triage/rules/{id}/delete", s.requireUIAuth(http.HandlerFunc(uiH.DeleteTriageRuleSubmit)))
+	mux.Handle("POST /manage/triage/rescan", s.requireUIAuth(http.HandlerFunc(uiH.RescanTriageSubmit)))
 
 	s.handler = s.withMiddleware(mux)
 	return s, nil
@@ -321,10 +339,27 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 func (s *Server) requireAPIAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if s.apiToken == "" {
+			allowExt := r.URL.Path == "/api/v1/ingest/clip" && isExtensionOrigin(r)
+			if !isSameOrigin(r) && !allowExt {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":"forbidden cross-origin request"}`))
+				return
+			}
 			next.ServeHTTP(w, r)
 			return
 		}
-		if s.isAuthorized(r) {
+		if s.isBearerAuthorized(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if s.isSessionCookieAuthorized(r) {
+			if !isSameOrigin(r) {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":"forbidden cross-origin request"}`))
+				return
+			}
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -348,6 +383,11 @@ func (s *Server) requireUIAuth(next http.Handler) http.Handler {
 	})
 }
 
+func isExtensionOrigin(r *http.Request) bool {
+	origin := strings.ToLower(strings.TrimSpace(r.Header.Get("Origin")))
+	return strings.HasPrefix(origin, "chrome-extension://") || strings.HasPrefix(origin, "moz-extension://")
+}
+
 func isSameOrigin(r *http.Request) bool {
 	switch r.Method {
 	case http.MethodGet, http.MethodHead, http.MethodOptions:
@@ -367,17 +407,21 @@ func isSameOrigin(r *http.Request) bool {
 	return true
 }
 
-func (s *Server) isAuthorized(r *http.Request) bool {
+func (s *Server) isBearerAuthorized(r *http.Request) bool {
 	auth := r.Header.Get("Authorization")
 	if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
-		if s.matchToken(strings.TrimSpace(auth[7:])) {
-			return true
-		}
-	}
-	if c, err := r.Cookie(sessionCookieName); err == nil && s.matchSessionCookie(c.Value) {
-		return true
+		return s.matchToken(strings.TrimSpace(auth[7:]))
 	}
 	return false
+}
+
+func (s *Server) isSessionCookieAuthorized(r *http.Request) bool {
+	c, err := r.Cookie(sessionCookieName)
+	return err == nil && s.matchSessionCookie(c.Value)
+}
+
+func (s *Server) isAuthorized(r *http.Request) bool {
+	return s.isBearerAuthorized(r) || s.isSessionCookieAuthorized(r)
 }
 
 func (s *Server) sessionCookieValue() string {

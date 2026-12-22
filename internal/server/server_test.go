@@ -837,3 +837,640 @@ func TestHardeningBoundariesAndSiteScopedSearch(t *testing.T) {
 		t.Fatalf("combined q+year filtering failed on /sites/{id}?q=Compose&year=2025")
 	}
 }
+
+func TestMultiViewCoversAndFullLibraryInternalLinks(t *testing.T) {
+	srv, metaDB, _, vaultDir := newTestServer(t, "")
+	ctx := context.Background()
+
+	siteA, err := metaDB.UpsertSite(ctx, meta.Site{
+		SiteKey: "sitea.example.com",
+		Host:    "sitea.example.com",
+		Title:   "Site A",
+		BaseURL: "https://sitea.example.com",
+		Mode:    "tracked",
+	})
+	if err != nil {
+		t.Fatalf("upsert siteA: %v", err)
+	}
+	siteB, err := metaDB.UpsertSite(ctx, meta.Site{
+		SiteKey: "siteb.example.com",
+		Host:    "siteb.example.com",
+		Title:   "Site B",
+		BaseURL: "https://siteb.example.com",
+		Mode:    "tracked",
+	})
+	if err != nil {
+		t.Fatalf("upsert siteB: %v", err)
+	}
+
+	urlB, _, err := capture.CanonicalizeURL("https://siteb.example.com/posts/target-post/")
+	if err != nil {
+		t.Fatalf("canonicalize urlB: %v", err)
+	}
+	hashB := capture.URLHash(urlB)
+
+	artB, err := metaDB.UpsertArticle(ctx, meta.Article{
+		SiteID:        siteB.ID,
+		OriginalURL:   urlB,
+		CanonicalURL:  urlB,
+		URLHash:       hashB,
+		Title:         "Target Cross-Site Post",
+		PublishedAt:   "2025-10-01T00:00:00Z",
+		ArchiveStatus: "archived",
+	})
+	if err != nil {
+		t.Fatalf("upsert artB: %v", err)
+	}
+
+	urlA, _, _ := capture.CanonicalizeURL("https://sitea.example.com/posts/source-post")
+	hashA := capture.URLHash(urlA)
+	relDirA := vault.ArticleRelDir("tracked", siteA.SiteKey, "2025-10-02T00:00:00Z", hashA, "Source Post")
+	rawMD := "---\ntitle: Source Post\n---\n\nSee [cross site ref](https://siteb.example.com/posts/target-post#details) and [outside](https://outside.example.org/page).\n"
+	rawClean := "<article><p><a href=\"https://siteb.example.com/posts/target-post#details\">cross site ref</a></p></article>"
+	amA := vault.ArticleMeta{
+		ID:            meta.NewID(),
+		SiteKey:       siteA.SiteKey,
+		SiteHost:      siteA.Host,
+		SiteMode:      "tracked",
+		OriginalURL:   urlA,
+		CanonicalURL:  urlA,
+		URLHash:       hashA,
+		Title:         "Source Post",
+		ArchiveStatus: "archived",
+	}
+	if _, err := vault.WriteArticleAtomic(vaultDir, "mv-a", relDirA, amA, rawMD, rawClean); err != nil {
+		t.Fatalf("write artA: %v", err)
+	}
+	artA, err := metaDB.UpsertArticle(ctx, meta.Article{
+		ID:            amA.ID,
+		SiteID:        siteA.ID,
+		OriginalURL:   urlA,
+		CanonicalURL:  urlA,
+		URLHash:       hashA,
+		Title:         "Source Post",
+		Excerpt:       "Source summary text",
+		PublishedAt:   "2025-10-02T00:00:00Z",
+		ArchiveStatus: "archived",
+		VaultRelPath:  relDirA,
+	})
+	if err != nil {
+		t.Fatalf("upsert artA: %v", err)
+	}
+
+	coverSHA := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	if err := metaDB.UpsertBlob(ctx, meta.Blob{
+		SHA256:    coverSHA,
+		MimeType:  "image/png",
+		Ext:       "png",
+		SizeBytes: 1024,
+		OrigBytes: 1024,
+		Width:     640,
+		Height:    360,
+	}, ""); err != nil {
+		t.Fatalf("upsert cover blob: %v", err)
+	}
+	if err := metaDB.ReplaceArticleBlobs(ctx, artA.ID, []meta.ArticleBlobRef{
+		{ArticleID: artA.ID, BlobSHA256: coverSHA, OriginalURL: "https://sitea.example.com/cover.png"},
+	}); err != nil {
+		t.Fatalf("attach cover blob: %v", err)
+	}
+	wantCover := "/vault/_blobs/01/23/" + coverSHA + ".png"
+
+	// Home page renders view switcher, article-collection, and cover thumbnail.
+	homeReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	homeRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(homeRec, homeReq)
+	homeBody := homeRec.Body.String()
+	for _, want := range []string{`data-list-view-btn="list"`, `data-list-view-btn="compact"`, `data-list-view-btn="card"`, `article-collection`, wantCover} {
+		if !strings.Contains(homeBody, want) {
+			t.Fatalf("GET / missing %q", want)
+		}
+	}
+
+	// Blogger home page renders view switcher, cover thumbnail, and excerpt container.
+	siteReq := httptest.NewRequest(http.MethodGet, "/sites/"+siteA.ID, nil)
+	siteRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(siteRec, siteReq)
+	siteBody := siteRec.Body.String()
+	for _, want := range []string{`data-list-view-btn="card"`, `site-home-excerpt`, wantCover, "Source summary text"} {
+		if !strings.Contains(siteBody, want) {
+			t.Fatalf("GET /sites/{id} missing %q", want)
+		}
+	}
+
+	// Article reader rewrites cross-site archived link (with trailing-slash normalization + #fragment)
+	// and renders the live toggle with match count.
+	artReq := httptest.NewRequest(http.MethodGet, "/articles/"+artA.ID+"?back=%2F%3Fview%3Dall", nil)
+	artRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(artRec, artReq)
+	artBody := artRec.Body.String()
+	for _, want := range []string{
+		`id="internal-links-toggle"`,
+		`本篇已关联 1 处已归档文章`,
+		`data-internal-link="1"`,
+		`/articles/` + artB.ID + `?back=%2F%3Fview%3Dall#details`,
+		`data-original-href="https://siteb.example.com/posts/target-post#details"`,
+		`href="https://outside.example.org/page" target="_blank" rel="noopener noreferrer"`,
+	} {
+		if !strings.Contains(artBody, want) {
+			t.Fatalf("GET /articles/{id} missing %q", want)
+		}
+	}
+
+	// Storage-First invariant: clean.html and article.md stay unmodified.
+	cleanReq := httptest.NewRequest(http.MethodGet, "/vault/clean/"+artA.ID+"/a/b/clean.html", nil)
+	cleanRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(cleanRec, cleanReq)
+	if !strings.Contains(cleanRec.Body.String(), `https://siteb.example.com/posts/target-post#details`) || strings.Contains(cleanRec.Body.String(), `/articles/`+artB.ID) {
+		t.Fatalf("clean.html must stay unmodified, got: %s", cleanRec.Body.String())
+	}
+	diskMD, err := os.ReadFile(filepath.Join(vaultDir, filepath.FromSlash(relDirA), "article.md"))
+	if err != nil {
+		t.Fatalf("read article.md: %v", err)
+	}
+	if !strings.Contains(string(diskMD), `https://siteb.example.com/posts/target-post#details`) {
+		t.Fatalf("article.md on disk must stay unmodified, got: %s", string(diskMD))
+	}
+}
+
+func TestContentTriageAPIAndUI(t *testing.T) {
+	srv, metaDB, searchDB, vaultDir := newTestServer(t, "")
+	ctx := context.Background()
+
+	site, err := metaDB.UpsertSite(ctx, meta.Site{
+		SiteKey: "triage-ui.example.com",
+		Host:    "triage-ui.example.com",
+		Title:   "Triage UI Blog",
+		BaseURL: "https://triage-ui.example.com",
+		Mode:    "tracked",
+	})
+	if err != nil {
+		t.Fatalf("upsert site: %v", err)
+	}
+
+	seedArt := func(slug, title, body string) meta.Article {
+		u := "https://triage-ui.example.com/" + slug
+		h := capture.URLHash(u)
+		rel := vault.ArticleRelDir("tracked", site.SiteKey, "2026-12-01T00:00:00Z", h, title)
+		am := vault.ArticleMeta{
+			ID:            meta.NewID(),
+			SiteKey:       site.SiteKey,
+			SiteHost:      site.Host,
+			SiteMode:      "tracked",
+			OriginalURL:   u,
+			CanonicalURL:  u,
+			URLHash:       h,
+			Title:         title,
+			ArchiveStatus: "archived",
+		}
+		if _, err := vault.WriteArticleAtomic(vaultDir, slug, rel, am, "---\ntitle: "+title+"\n---\n\n"+body+"\n", "<article><p>"+body+"</p></article>"); err != nil {
+			t.Fatalf("write %s: %v", slug, err)
+		}
+		art, err := metaDB.UpsertArticle(ctx, meta.Article{
+			ID:            am.ID,
+			SiteID:        site.ID,
+			OriginalURL:   u,
+			CanonicalURL:  u,
+			URLHash:       h,
+			Title:         title,
+			ArchiveStatus: "archived",
+			VaultRelPath:  rel,
+		})
+		if err != nil {
+			t.Fatalf("upsert %s: %v", slug, err)
+		}
+		_ = searchDB.Upsert(ctx, search.Document{ArticleID: art.ID, SiteHost: site.Host, Title: title, BodyText: body})
+		return art
+	}
+
+	keepArt := seedArt("posts/go-design", "Go 接口设计原则", "sharedkeyword 正常技术文章内容。")
+	promoArt := seedArt("posts/promo-1", "【推广】云主机体验", "sharedkeyword 本文为品牌合作推广内容。")
+
+	// Dry-run rescan detects promoArt without modifying DB.
+	dryReq := httptest.NewRequest(http.MethodPost, "/api/v1/triage/rescan", bytes.NewBufferString(`{"dry_run":true}`))
+	dryReq.Header.Set("Content-Type", "application/json")
+	dryRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(dryRec, dryReq)
+	if dryRec.Code != http.StatusOK || !strings.Contains(dryRec.Body.String(), `"newly_low_value":1`) {
+		t.Fatalf("unexpected dry-run rescan: code=%d body=%s", dryRec.Code, dryRec.Body.String())
+	}
+	if check, _ := metaDB.GetArticle(ctx, promoArt.ID); check.TriageStatus != "normal" {
+		t.Fatalf("dry-run must not mutate DB, got %s", check.TriageStatus)
+	}
+
+	// Apply rescan moves promoArt to low_value.
+	applyReq := httptest.NewRequest(http.MethodPost, "/api/v1/triage/rescan", bytes.NewBufferString(`{"dry_run":false}`))
+	applyReq.Header.Set("Content-Type", "application/json")
+	applyRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(applyRec, applyReq)
+	if applyRec.Code != http.StatusOK || !strings.Contains(applyRec.Body.String(), `"newly_low_value":1`) {
+		t.Fatalf("unexpected apply rescan: code=%d body=%s", applyRec.Code, applyRec.Body.String())
+	}
+
+	// Home hides promoArt; /?view=low_value shows promoArt only.
+	homeRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(homeRec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if !strings.Contains(homeRec.Body.String(), keepArt.Title) || strings.Contains(homeRec.Body.String(), promoArt.Title) {
+		t.Fatalf("default home view must hide low_value article")
+	}
+	lowRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(lowRec, httptest.NewRequest(http.MethodGet, "/?view=low_value", nil))
+	if !strings.Contains(lowRec.Body.String(), promoArt.Title) || strings.Contains(lowRec.Body.String(), keepArt.Title) || !strings.Contains(lowRec.Body.String(), "商单推广") {
+		t.Fatalf("low_value view unexpected body")
+	}
+
+	// Search hides promoArt by default and surfaces hidden count banner.
+	sRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(sRec, httptest.NewRequest(http.MethodGet, "/?q=sharedkeyword", nil))
+	sBody := sRec.Body.String()
+	if !strings.Contains(sBody, keepArt.Title) || strings.Contains(sBody, promoArt.Title) || !strings.Contains(sBody, "包含并查看") {
+		t.Fatalf("search view must hide low_value and show hidden banner")
+	}
+	sAllRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(sAllRec, httptest.NewRequest(http.MethodGet, "/?q=sharedkeyword&include_low_value=1", nil))
+	if !strings.Contains(sAllRec.Body.String(), promoArt.Title) {
+		t.Fatalf("search with include_low_value=1 must include promoArt")
+	}
+
+	// REST search reports hidden_low_value.
+	apiSRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(apiSRec, httptest.NewRequest(http.MethodGet, "/api/v1/search?q=sharedkeyword", nil))
+	if apiSRec.Code != http.StatusOK || !strings.Contains(apiSRec.Body.String(), `"hidden_low_value":1`) {
+		t.Fatalf("unexpected api search: code=%d body=%s", apiSRec.Code, apiSRec.Body.String())
+	}
+
+	// Custom rule CRUD validates regex and persists vault/triage_rules.json.
+	badRuleReq := httptest.NewRequest(http.MethodPost, "/api/v1/triage/rules", bytes.NewBufferString(`{"name":"bad","conditions":[{"field":"title","operator":"regex","value":"["}]}`))
+	badRuleReq.Header.Set("Content-Type", "application/json")
+	badRuleRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(badRuleRec, badRuleReq)
+	if badRuleRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid regex, got %d", badRuleRec.Code)
+	}
+	goodRuleReq := httptest.NewRequest(http.MethodPost, "/api/v1/triage/rules", bytes.NewBufferString(`{"name":"短文过滤","conditions":[{"field":"word_count","operator":"lt","value":"100"}]}`))
+	goodRuleReq.Header.Set("Content-Type", "application/json")
+	goodRuleRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(goodRuleRec, goodRuleReq)
+	if goodRuleRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 creating custom rule, got %d body=%s", goodRuleRec.Code, goodRuleRec.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(vaultDir, "triage_rules.json")); err != nil {
+		t.Fatalf("expected vault/triage_rules.json persisted, err=%v", err)
+	}
+
+	// /manage renders triage rules card and dry-run button.
+	manageRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(manageRec, httptest.NewRequest(http.MethodGet, "/manage", nil))
+	if manageRec.Code != http.StatusOK || !strings.Contains(manageRec.Body.String(), "内容分拣规则") || !strings.Contains(manageRec.Body.String(), "triage-dryrun-btn") || !strings.Contains(manageRec.Body.String(), "短文过滤") {
+		t.Fatalf("/manage missing triage rule UI")
+	}
+
+	// Manual restore via PATCH locks source=manual and syncs meta.json.
+	patchReq := httptest.NewRequest(http.MethodPatch, "/api/v1/articles/"+promoArt.ID, bytes.NewBufferString(`{"triage_status":"normal"}`))
+	patchReq.Header.Set("Content-Type", "application/json")
+	patchRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(patchRec, patchReq)
+	if patchRec.Code != http.StatusOK || !strings.Contains(patchRec.Body.String(), `"triage_source":"manual"`) {
+		t.Fatalf("unexpected triage patch: code=%d body=%s", patchRec.Code, patchRec.Body.String())
+	}
+	if am, err := vault.ReadArticleMeta(vaultDir, promoArt.VaultRelPath); err != nil || am.TriageStatus != "normal" || am.TriageSource != "manual" {
+		t.Fatalf("meta.json not synced after manual restore: %+v err=%v", am, err)
+	}
+}
+
+func TestArticleRevisionsAPIAndHistoryUI(t *testing.T) {
+	srv, metaDB, _, vaultDir := newTestServer(t, "")
+	ctx := context.Background()
+
+	site, err := metaDB.UpsertSite(ctx, meta.Site{
+		SiteKey: "hist.example.com",
+		Host:    "hist.example.com",
+		Title:   "History Blog",
+		BaseURL: "https://hist.example.com",
+		Mode:    "tracked",
+	})
+	if err != nil {
+		t.Fatalf("upsert site: %v", err)
+	}
+
+	u := "https://hist.example.com/post-1"
+	h := capture.URLHash(u)
+	rel := vault.ArticleRelDir("tracked", site.SiteKey, "2026-12-01T00:00:00Z", h, "History Post")
+	artID := meta.NewID()
+	v1MD := "---\ntitle: History Post V1\n---\n\n第一行相同内容\n旧版独有段落 <script>alert(1)</script>\n最后一行相同内容\n"
+	v2MD := "---\ntitle: History Post V2\n---\n\n第一行相同内容\n新版替换段落\n最后一行相同内容\n"
+	am := vault.ArticleMeta{
+		ID:            artID,
+		SiteKey:       site.SiteKey,
+		SiteHost:      site.Host,
+		SiteMode:      "tracked",
+		OriginalURL:   u,
+		CanonicalURL:  u,
+		URLHash:       h,
+		Title:         "History Post V2",
+		ArchiveStatus: "archived",
+		RevisionCount: 1,
+	}
+	if _, err := vault.WriteArticleAtomic(vaultDir, "hist-1", rel, am, v2MD, "<article><p>v2</p></article>"); err != nil {
+		t.Fatalf("write current v2: %v", err)
+	}
+	snapFile, err := vault.WriteRevisionSnapshot(vaultDir, rel, vault.RevisionSnapshot{
+		ID:            "hrev1",
+		RevNo:         1,
+		Title:         "History Post V1",
+		WordCount:     30,
+		WordDelta:     -5,
+		AddedLines:    1,
+		RemovedLines:  1,
+		BodySHA256:    vault.BodySHA256(v1MD),
+		CaptureEngine: "static",
+		ArticleMD:     v1MD,
+		CleanHTML:     "<article><p>v1</p></article>",
+	})
+	if err != nil {
+		t.Fatalf("write rev #1: %v", err)
+	}
+	art, err := metaDB.UpsertArticle(ctx, meta.Article{
+		ID:            artID,
+		SiteID:        site.ID,
+		OriginalURL:   u,
+		CanonicalURL:  u,
+		URLHash:       h,
+		Title:         "History Post V2",
+		ArchiveStatus: "archived",
+		VaultRelPath:  rel,
+		RevisionCount: 1,
+	})
+	if err != nil {
+		t.Fatalf("upsert article: %v", err)
+	}
+	if err := metaDB.InsertArticleRevision(ctx, meta.ArticleRevision{
+		ID:            "hrev1",
+		ArticleID:     art.ID,
+		RevNo:         1,
+		Title:         "History Post V1",
+		WordCount:     30,
+		WordDelta:     -5,
+		AddedLines:    1,
+		RemovedLines:  1,
+		BodySHA256:    vault.BodySHA256(v1MD),
+		CaptureEngine: "static",
+		SnapshotFile:  snapFile,
+	}, nil); err != nil {
+		t.Fatalf("insert rev #1 metadata: %v", err)
+	}
+
+	// Reader, home, and site pages surface revision count badge & history entry.
+	artRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(artRec, httptest.NewRequest(http.MethodGet, "/articles/"+art.ID, nil))
+	artBody := artRec.Body.String()
+	for _, want := range []string{"历史版本 (1)", `data-ajax-watch="` + art.ID + `"`, "/articles/" + art.ID + "/watch-check"} {
+		if !strings.Contains(artBody, want) {
+			t.Fatalf("GET /articles/{id} missing %q", want)
+		}
+	}
+	homeRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(homeRec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if !strings.Contains(homeRec.Body.String(), "1 版历史") {
+		t.Fatalf("GET / missing revision badge")
+	}
+	siteRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(siteRec, httptest.NewRequest(http.MethodGet, "/sites/"+site.ID, nil))
+	if !strings.Contains(siteRec.Body.String(), "1 版历史") {
+		t.Fatalf("GET /sites/{id} missing revision badge")
+	}
+
+	// /manage exposes site watch toggle and interval input.
+	manageRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(manageRec, httptest.NewRequest(http.MethodGet, "/manage", nil))
+	if !strings.Contains(manageRec.Body.String(), `name="watch_enabled"`) || !strings.Contains(manageRec.Body.String(), `name="watch_interval_hours"`) {
+		t.Fatalf("/manage missing site watch controls")
+	}
+
+	// History workbench renders escaped diff content (no raw <script> injection) and all 3 modes.
+	histRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(histRec, httptest.NewRequest(http.MethodGet, "/articles/"+art.ID+"/history?from=1&to=current&mode=side", nil))
+	histBody := histRec.Body.String()
+	if histRec.Code != http.StatusOK {
+		t.Fatalf("GET /articles/{id}/history status=%d", histRec.Code)
+	}
+	for _, want := range []string{"diff-workbench", "diff-panel-side", "diff-panel-unified", "diff-panel-preview", "diff-prev-hunk", "diff-next-hunk", "&lt;script&gt;alert(1)&lt;/script&gt;"} {
+		if !strings.Contains(histBody, want) {
+			t.Fatalf("history page missing %q", want)
+		}
+	}
+	if strings.Contains(histBody, "<script>alert(1)</script>") {
+		t.Fatalf("raw script tag leaked into history diff HTML!")
+	}
+
+	// Download endpoint returns raw markdown attachment.
+	dlRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(dlRec, httptest.NewRequest(http.MethodGet, "/articles/"+art.ID+"/revisions/1/download", nil))
+	if dlRec.Code != http.StatusOK || !strings.Contains(dlRec.Body.String(), "旧版独有段落") {
+		t.Fatalf("unexpected revision download: code=%d", dlRec.Code)
+	}
+
+	// REST API list revisions + diff.
+	listRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(listRec, httptest.NewRequest(http.MethodGet, "/api/v1/articles/"+art.ID+"/revisions", nil))
+	if listRec.Code != http.StatusOK || !strings.Contains(listRec.Body.String(), `"rev_no":1`) {
+		t.Fatalf("unexpected API list revisions: code=%d body=%s", listRec.Code, listRec.Body.String())
+	}
+	diffRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(diffRec, httptest.NewRequest(http.MethodGet, "/api/v1/articles/"+art.ID+"/revisions/diff?from=1&to=current", nil))
+	if diffRec.Code != http.StatusOK || !strings.Contains(diffRec.Body.String(), `"changed_hunks":1`) {
+		t.Fatalf("unexpected API diff: code=%d body=%s", diffRec.Code, diffRec.Body.String())
+	}
+
+	// PATCH watch_enabled on article & site, and verify watch-check enqueues priority 90 job.
+	pArtReq := httptest.NewRequest(http.MethodPatch, "/api/v1/articles/"+art.ID, bytes.NewBufferString(`{"watch_enabled":true}`))
+	pArtReq.Header.Set("Content-Type", "application/json")
+	pArtRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(pArtRec, pArtReq)
+	if pArtRec.Code != http.StatusOK || !strings.Contains(pArtRec.Body.String(), `"watch_enabled":true`) {
+		t.Fatalf("unexpected article watch patch: code=%d body=%s", pArtRec.Code, pArtRec.Body.String())
+	}
+	pSiteReq := httptest.NewRequest(http.MethodPatch, "/api/v1/sites/"+site.ID, bytes.NewBufferString(`{"watch_enabled":true,"watch_interval_hours":12}`))
+	pSiteReq.Header.Set("Content-Type", "application/json")
+	pSiteRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(pSiteRec, pSiteReq)
+	if pSiteRec.Code != http.StatusOK || !strings.Contains(pSiteRec.Body.String(), `"watch_interval_hours":12`) {
+		t.Fatalf("unexpected site watch patch: code=%d body=%s", pSiteRec.Code, pSiteRec.Body.String())
+	}
+	wcRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(wcRec, httptest.NewRequest(http.MethodPost, "/api/v1/articles/"+art.ID+"/watch-check", nil))
+	if wcRec.Code != http.StatusAccepted {
+		t.Fatalf("unexpected watch-check status: code=%d body=%s", wcRec.Code, wcRec.Body.String())
+	}
+
+	// REST restore archives v2 as rev #2 and restores v1 as current.
+	restRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(restRec, httptest.NewRequest(http.MethodPost, "/api/v1/articles/"+art.ID+"/revisions/1/restore", nil))
+	if restRec.Code != http.StatusOK || !strings.Contains(restRec.Body.String(), `"revision_count":2`) || !strings.Contains(restRec.Body.String(), `"title":"History Post V1"`) {
+		t.Fatalf("unexpected API restore: code=%d body=%s", restRec.Code, restRec.Body.String())
+	}
+
+	// Invalid/missing revision query in UI shows error state without misleading download/restore buttons (MEDIUM-8/9).
+	badHistRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(badHistRec, httptest.NewRequest(http.MethodGet, "/articles/"+art.ID+"/history?from=99999&to=current&back=%2F%3Fview%3Dstarred%26page%3D2", nil))
+	badHistBody := badHistRec.Body.String()
+	if badHistRec.Code != http.StatusOK || !strings.Contains(badHistBody, "未能加载所选版本") || strings.Contains(badHistBody, "下载 #99999") {
+		t.Fatalf("unexpected invalid revision history UI")
+	}
+	if !strings.Contains(badHistBody, "back=%2F%3Fview%3Dstarred%26page%3D2") {
+		t.Fatalf("expected urlquery-escaped back parameter in history links")
+	}
+
+	// Diff API returns 400 for invalid selector syntax and 404 for nonexistent revision (MEDIUM-10).
+	diffBadRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(diffBadRec, httptest.NewRequest(http.MethodGet, "/api/v1/articles/"+art.ID+"/revisions/diff?from=abc", nil))
+	if diffBadRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid revision selector, got %d body=%s", diffBadRec.Code, diffBadRec.Body.String())
+	}
+	diffMissRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(diffMissRec, httptest.NewRequest(http.MethodGet, "/api/v1/articles/"+art.ID+"/revisions/diff?from=99999", nil))
+	if diffMissRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing revision, got %d body=%s", diffMissRec.Code, diffMissRec.Body.String())
+	}
+
+	// Cross-origin POST on Cookie/no-token API must be rejected with 403; Bearer succeeds (MEDIUM-11).
+	authSrv, authDB, _, _ := newTestServer(t, "secret-token-xyz")
+	aSite, _ := authDB.UpsertSite(ctx, meta.Site{
+		SiteKey: "csrf.example.com",
+		Host:    "csrf.example.com",
+		Title:   "CSRF Blog",
+		BaseURL: "https://csrf.example.com",
+		Mode:    "adhoc",
+	})
+	aArt, _ := authDB.UpsertArticle(ctx, meta.Article{
+		SiteID:        aSite.ID,
+		OriginalURL:   "https://csrf.example.com/1",
+		CanonicalURL:  "https://csrf.example.com/1",
+		URLHash:       "csrfhash1",
+		Title:         "CSRF Post",
+		ArchiveStatus: "archived",
+	})
+	// Login to obtain valid session cookie.
+	loginReq := httptest.NewRequest(http.MethodPost, "/login", bytes.NewBufferString("token=secret-token-xyz"))
+	loginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	loginRec := httptest.NewRecorder()
+	authSrv.Handler().ServeHTTP(loginRec, loginReq)
+	cookies := loginRec.Result().Cookies()
+	if len(cookies) == 0 {
+		t.Fatalf("expected session cookie from login")
+	}
+
+	csrfAPIReq := httptest.NewRequest(http.MethodPost, "/api/v1/articles/"+aArt.ID+"/watch-check", nil)
+	csrfAPIReq.AddCookie(cookies[0])
+	csrfAPIReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	csrfAPIRec := httptest.NewRecorder()
+	authSrv.Handler().ServeHTTP(csrfAPIRec, csrfAPIReq)
+	if csrfAPIRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-site Cookie API POST, got %d body=%s", csrfAPIRec.Code, csrfAPIRec.Body.String())
+	}
+
+	bearerAPIReq := httptest.NewRequest(http.MethodPost, "/api/v1/articles/"+aArt.ID+"/watch-check", nil)
+	bearerAPIReq.Header.Set("Authorization", "Bearer secret-token-xyz")
+	bearerAPIReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	bearerAPIRec := httptest.NewRecorder()
+	authSrv.Handler().ServeHTTP(bearerAPIRec, bearerAPIReq)
+	if bearerAPIRec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 for Bearer API POST even with cross-site header, got %d body=%s", bearerAPIRec.Code, bearerAPIRec.Body.String())
+	}
+
+	// Tokenless local dev mode allows Chrome/Firefox extension origins while blocking evil web origins (P2 #5).
+	extClipReq := httptest.NewRequest(http.MethodPost, "/api/v1/ingest/clip", bytes.NewBufferString(`{}`))
+	extClipReq.Header.Set("Origin", "chrome-extension://abcdefghijklmnop")
+	extClipReq.Header.Set("Content-Type", "application/json")
+	extClipRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(extClipRec, extClipReq)
+	if extClipRec.Code == http.StatusForbidden {
+		t.Fatalf("tokenless dev mode must NOT reject chrome-extension:// origin with 403")
+	}
+	evilClipReq := httptest.NewRequest(http.MethodPost, "/api/v1/ingest/clip", bytes.NewBufferString(`{}`))
+	evilClipReq.Header.Set("Origin", "https://evil.example")
+	evilClipReq.Header.Set("Content-Type", "application/json")
+	evilClipRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(evilClipRec, evilClipReq)
+	if evilClipRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin web POST in tokenless mode, got %d", evilClipRec.Code)
+	}
+
+	// Triage rule PATCH validation (scope_host, empty match_mode/action) and DELETE (409 builtin / 204 custom) + UI forms (P1 #3 / P2 #9).
+	createRuleReq := httptest.NewRequest(http.MethodPost, "/api/v1/triage/rules", bytes.NewBufferString(`{"name":"待改规则","conditions":[{"field":"title","operator":"contains","value":"测试"}]}`))
+	createRuleReq.Header.Set("Content-Type", "application/json")
+	createRuleRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(createRuleRec, createRuleReq)
+	if createRuleRec.Code != http.StatusCreated {
+		t.Fatalf("create rule status=%d body=%s", createRuleRec.Code, createRuleRec.Body.String())
+	}
+	var createdRule meta.TriageRule
+	if err := json.Unmarshal(createRuleRec.Body.Bytes(), &createdRule); err != nil {
+		t.Fatalf("decode created rule: %v", err)
+	}
+	for _, badBody := range []string{
+		`{"scope_host":"https://blog.example.com/"}`,
+		`{"match_mode":""}`,
+		`{"action":""}`,
+	} {
+		badPatch := httptest.NewRequest(http.MethodPatch, "/api/v1/triage/rules/"+createdRule.ID, bytes.NewBufferString(badBody))
+		badPatch.Header.Set("Content-Type", "application/json")
+		badPatchRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(badPatchRec, badPatch)
+		if badPatchRec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for PATCH %s, got %d body=%s", badBody, badPatchRec.Code, badPatchRec.Body.String())
+		}
+	}
+	goodPatch := httptest.NewRequest(http.MethodPatch, "/api/v1/triage/rules/"+createdRule.ID, bytes.NewBufferString(`{"scope_host":"sub.example.com","match_mode":"all"}`))
+	goodPatch.Header.Set("Content-Type", "application/json")
+	goodPatchRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(goodPatchRec, goodPatch)
+	if goodPatchRec.Code != http.StatusOK || !strings.Contains(goodPatchRec.Body.String(), `"scope_host":"sub.example.com"`) {
+		t.Fatalf("expected valid PATCH 200, got %d body=%s", goodPatchRec.Code, goodPatchRec.Body.String())
+	}
+
+	delBuiltinRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(delBuiltinRec, httptest.NewRequest(http.MethodDelete, "/api/v1/triage/rules/builtin-about-page", nil))
+	if delBuiltinRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 deleting builtin rule, got %d", delBuiltinRec.Code)
+	}
+	delCustomRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(delCustomRec, httptest.NewRequest(http.MethodDelete, "/api/v1/triage/rules/"+createdRule.ID, nil))
+	if delCustomRec.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 deleting custom rule, got %d body=%s", delCustomRec.Code, delCustomRec.Body.String())
+	}
+
+	// UI /manage/triage/* form endpoints.
+	uiCreate := httptest.NewRequest(http.MethodPost, "/manage/triage/rules", bytes.NewBufferString("name=UI%E8%A7%84%E5%88%99&cond1_field=title&cond1_op=contains&cond1_value=ui"))
+	uiCreate.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	uiCreateRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(uiCreateRec, uiCreate)
+	if uiCreateRec.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 on UI triage rule create, got %d", uiCreateRec.Code)
+	}
+	rulesAfterUI, _ := metaDB.ListTriageRules(ctx)
+	var uiRuleID string
+	for _, rl := range rulesAfterUI {
+		if rl.Name == "UI规则" {
+			uiRuleID = rl.ID
+		}
+	}
+	if uiRuleID == "" {
+		t.Fatalf("UI-created triage rule not persisted")
+	}
+	uiToggleRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(uiToggleRec, httptest.NewRequest(http.MethodPost, "/manage/triage/rules/"+uiRuleID+"/toggle", nil))
+	if uiToggleRec.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 on UI triage toggle, got %d", uiToggleRec.Code)
+	}
+	uiRescanRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(uiRescanRec, httptest.NewRequest(http.MethodPost, "/manage/triage/rescan", nil))
+	if uiRescanRec.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 on UI triage rescan, got %d", uiRescanRec.Code)
+	}
+	uiDelRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(uiDelRec, httptest.NewRequest(http.MethodPost, "/manage/triage/rules/"+uiRuleID+"/delete", nil))
+	if uiDelRec.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 on UI triage delete, got %d", uiDelRec.Code)
+	}
+}

@@ -42,6 +42,20 @@ func RebuildIndex(ctx context.Context, vaultDir string, metaDB *meta.DB, searchD
 	siteIDs := make(map[string]string)
 	collectionIDs := make(map[string]string)
 
+	// Step 0: Restore persisted triage rules and ensure built-ins exist.
+	if rules, rErr := ReadTriageRules(vaultDir); rErr != nil {
+		logger.Warn("rebuild: read triage_rules.json failed, falling back to builtins", "err", rErr)
+	} else {
+		for _, tr := range rules {
+			if err := metaDB.UpsertTriageRule(ctx, tr); err != nil {
+				return stats, fmt.Errorf("rebuild triage rule %q: %w", tr.ID, err)
+			}
+		}
+	}
+	if err := metaDB.EnsureBuiltinTriageRules(ctx); err != nil {
+		return stats, fmt.Errorf("rebuild builtin triage rules: %w", err)
+	}
+
 	// Step 1: Restore tracked sites and blogger groups from sites/*/site.json.
 	sitesDir := filepath.Join(vaultDir, "sites")
 	entries, err := os.ReadDir(sitesDir)
@@ -95,12 +109,14 @@ func RebuildIndex(ctx context.Context, vaultDir string, metaDB *meta.DB, searchD
 				Description:       sm.Description,
 				BaseURL:           sm.BaseURL,
 				FaviconBlobSHA256: sm.FaviconBlobSHA256,
-				Mode:              "tracked",
+				Mode:               firstNonEmpty(sm.Mode, "tracked"),
 				SortOrder:         sm.SortOrder,
 				ConfigJSON:        cfgJSON,
-				Config:            sm.Config,
-				SyncEnabled:       sm.SyncEnabled,
-				CreatedAt:         sm.CreatedAt,
+				Config:             sm.Config,
+				SyncEnabled:        sm.SyncEnabled,
+				WatchEnabled:       sm.WatchEnabled,
+				WatchIntervalHours: sm.WatchIntervalHours,
+				CreatedAt:          sm.CreatedAt,
 				UpdatedAt:         sm.UpdatedAt,
 			}
 			if err := metaDB.ForceUpsertSite(ctx, site); err != nil {
@@ -192,6 +208,9 @@ func RebuildIndex(ctx context.Context, vaultDir string, metaDB *meta.DB, searchD
 				WordCount:      am.WordCount,
 				IsStarred:      am.IsStarred,
 				ReadStatus:     firstNonEmpty(am.ReadStatus, "unread"),
+				TriageStatus:   firstNonEmpty(am.TriageStatus, "normal"),
+				TriageReason:   am.TriageReason,
+				TriageSource:   am.TriageSource,
 				UserNote:       am.UserNote,
 				ArchiveStatus:  firstNonEmpty(am.ArchiveStatus, "archived"),
 				CaptureEngine:  am.CaptureEngine,
@@ -201,6 +220,7 @@ func RebuildIndex(ctx context.Context, vaultDir string, metaDB *meta.DB, searchD
 				VaultRelPath:   relDir,
 				ContentSHA256:  am.ContentSHA256,
 				TotalSizeBytes: am.TotalSize,
+				WatchEnabled:   am.WatchEnabled,
 				FTSIndexed:     false,
 				ArchivedAt:     am.ArchivedAt,
 				CreatedAt:      am.CreatedAt,
@@ -283,6 +303,12 @@ func RebuildIndex(ctx context.Context, vaultDir string, metaDB *meta.DB, searchD
 				return fmt.Errorf("rebuild fts for %s: %w", art.ID, err)
 			}
 			if err := metaDB.MarkArticleFTSIndexed(ctx, art.ID); err != nil {
+				return err
+			}
+			if snaps, sErr := ListRevisionSnapshots(vaultDir, relDir); sErr != nil {
+				logger.Warn("rebuild: read revisions failed", "path", relDir, "err", sErr)
+				stats.Skipped++
+			} else if err := rebuildArticleRevisions(ctx, metaDB, art.ID, snaps, seenBlobs, &stats); err != nil {
 				return err
 			}
 			hotURLHashes[am.URLHash] = struct{}{}
@@ -368,6 +394,9 @@ func RebuildIndex(ctx context.Context, vaultDir string, metaDB *meta.DB, searchD
 					WordCount:      am.WordCount,
 					IsStarred:      am.IsStarred,
 					ReadStatus:     firstNonEmpty(am.ReadStatus, "unread"),
+					TriageStatus:   firstNonEmpty(am.TriageStatus, "normal"),
+					TriageReason:   am.TriageReason,
+					TriageSource:   am.TriageSource,
 					UserNote:       am.UserNote,
 					ArchiveStatus:  firstNonEmpty(am.ArchiveStatus, "archived"),
 					CaptureEngine:  am.CaptureEngine,
@@ -377,6 +406,7 @@ func RebuildIndex(ctx context.Context, vaultDir string, metaDB *meta.DB, searchD
 					VaultRelPath:   coldRef,
 					ContentSHA256:  am.ContentSHA256,
 					TotalSizeBytes: am.TotalSize,
+					WatchEnabled:   am.WatchEnabled,
 					FTSIndexed:     false,
 					ArchivedAt:     am.ArchivedAt,
 					CreatedAt:      am.CreatedAt,
@@ -453,6 +483,11 @@ func RebuildIndex(ctx context.Context, vaultDir string, metaDB *meta.DB, searchD
 				if err := metaDB.MarkArticleFTSIndexed(ctx, art.ID); err != nil {
 					return fmt.Errorf("mark cold fts_indexed for %s: %w", art.ID, err)
 				}
+				if len(bundle.Revisions) > 0 {
+					if err := rebuildArticleRevisions(ctx, metaDB, art.ID, bundle.Revisions, seenBlobs, &stats); err != nil {
+						return err
+					}
+				}
 				stats.Articles++
 			}
 			return nil
@@ -485,6 +520,75 @@ func StripFrontmatter(md string) string {
 		return trimmed
 	}
 	return strings.TrimSpace(rest[idx+5:])
+}
+
+func rebuildArticleRevisions(
+	ctx context.Context,
+	metaDB *meta.DB,
+	articleID string,
+	snaps []RevisionSnapshot,
+	seenBlobs map[string]struct{},
+	stats *RebuildStats,
+) error {
+	for _, snap := range snaps {
+		if snap.RevNo <= 0 {
+			continue
+		}
+		revID := snap.ID
+		if revID == "" {
+			revID = meta.NewID()
+		}
+		filename := snap.SnapshotFile
+		if !IsSafeRevisionFilename(filename) {
+			filename = fmt.Sprintf("rev_%04d_%s.json", snap.RevNo, SanitizeSlug(revID))
+		}
+		var revRefs []meta.ArticleRevisionBlobRef
+		for _, be := range snap.Blobs {
+			if be.SHA256 == "" {
+				continue
+			}
+			if _, seen := seenBlobs[be.SHA256]; !seen {
+				if err := metaDB.UpsertBlob(ctx, meta.Blob{
+					SHA256:    be.SHA256,
+					MimeType:  firstNonEmpty(be.MimeType, "application/octet-stream"),
+					Ext:       firstNonEmpty(be.Ext, "bin"),
+					SizeBytes: be.SizeBytes,
+					OrigBytes: be.OrigBytes,
+					Width:     be.Width,
+					Height:    be.Height,
+				}, ""); err != nil {
+					return fmt.Errorf("rebuild revision blob %s: %w", be.SHA256, err)
+				}
+				seenBlobs[be.SHA256] = struct{}{}
+				stats.Blobs++
+			}
+			revRefs = append(revRefs, meta.ArticleRevisionBlobRef{
+				RevisionID:  revID,
+				ArticleID:   articleID,
+				BlobSHA256:  be.SHA256,
+				OriginalURL: be.OriginalURL,
+			})
+		}
+		rev := meta.ArticleRevision{
+			ID:            revID,
+			ArticleID:     articleID,
+			RevNo:         snap.RevNo,
+			Title:         snap.Title,
+			WordCount:     snap.WordCount,
+			WordDelta:     snap.WordDelta,
+			AddedLines:    snap.AddedLines,
+			RemovedLines:  snap.RemovedLines,
+			BodySHA256:    snap.BodySHA256,
+			CaptureEngine: snap.CaptureEngine,
+			SnapshotFile:  filename,
+			CapturedAt:    snap.CapturedAt,
+			CreatedAt:     snap.CreatedAt,
+		}
+		if err := metaDB.InsertArticleRevision(ctx, rev, revRefs); err != nil {
+			return fmt.Errorf("rebuild revision %d for %s: %w", snap.RevNo, articleID, err)
+		}
+	}
+	return nil
 }
 
 func firstNonEmpty(vals ...string) string {

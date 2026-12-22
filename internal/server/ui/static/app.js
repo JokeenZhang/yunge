@@ -312,7 +312,7 @@
   }
 
   function setupAjaxArticleActions() {
-    function patchArticle(id, payload, cb) {
+    function patchArticle(id, payload, cb, onErr) {
       fetch("/api/v1/articles/" + encodeURIComponent(id), {
         method: "PATCH",
         credentials: "same-origin",
@@ -327,6 +327,7 @@
         })
         .then(function (data) { if (data) cb(data); })
         .catch(function (err) {
+          if (typeof onErr === "function") onErr(err);
           showInlineError("操作失败，请稍后重试（" + (err && err.message ? err.message : "网络错误") + "）");
         });
     }
@@ -347,9 +348,47 @@
             var starBadge = row.querySelector(".js-star-badge");
             if (starBadge) starBadge.style.display = on ? "" : "none";
           }
+          if (on && art.triage_status === "normal") {
+            syncTriageUI(id, "normal", true);
+          }
         });
       });
     });
+
+    function syncTriageUI(id, status, fromStar) {
+      var idKey = cssEsc(id);
+      var isLow = status === "low_value";
+      document.querySelectorAll('[data-ajax-triage="' + idKey + '"]').forEach(function (tBtn) {
+        var wasLow = tBtn.getAttribute("data-triage-next") === "normal";
+        if (fromStar && !wasLow) {
+          return;
+        }
+        var shouldRemove = tBtn.getAttribute("data-triage-remove") === "1";
+        if (shouldRemove) {
+          var tRow = tBtn.closest("[data-article-row]");
+          if (tRow) {
+            tRow.classList.add("triage-leaving");
+            setTimeout(function () { tRow.remove(); }, 200);
+            return;
+          }
+        }
+        tBtn.setAttribute("data-triage-next", isLow ? "normal" : "low_value");
+        tBtn.classList.toggle("active", isLow);
+        var normalText = tBtn.getAttribute("data-triage-text-normal");
+        var lowText = tBtn.getAttribute("data-triage-text-low");
+        if (normalText && lowText) {
+          tBtn.textContent = isLow ? normalText : lowText;
+        } else {
+          tBtn.textContent = isLow ? "↩" : "⊘";
+          tBtn.setAttribute("title", isLow ? "恢复到正常清单" : "移入不重要清单");
+          tBtn.setAttribute("aria-label", isLow ? "恢复到正常清单" : "移入不重要清单");
+        }
+      });
+      var badge = document.querySelector(".js-triage-badge");
+      if (badge && !isLow) {
+        badge.remove();
+      }
+    }
 
     function syncReadButtons(id, status) {
       var labelMap = { unread: "未读", reading: "阅读中", read: "已读" };
@@ -389,6 +428,96 @@
           syncReadButtons(id, art.read_status || next);
         });
       });
+    });
+
+    document.querySelectorAll("[data-ajax-triage]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var id = btn.getAttribute("data-ajax-triage");
+        var next = btn.getAttribute("data-triage-next") || "low_value";
+        patchArticle(id, { triage_status: next }, function (art) {
+          syncTriageUI(id, art.triage_status || next, false);
+        });
+      });
+    });
+
+    document.querySelectorAll("[data-ajax-watch]").forEach(function (cb) {
+      cb.addEventListener("change", function () {
+        var id = cb.getAttribute("data-ajax-watch");
+        var desired = !!cb.checked;
+        patchArticle(id, { watch_enabled: desired }, function (art) {
+          var on = !!art.watch_enabled;
+          cb.checked = on;
+          var hint = document.querySelector(".js-watch-hint");
+          if (hint) {
+            var siteWatch = hint.getAttribute("data-site-watch") === "1";
+            var lastChecked = hint.getAttribute("data-last-checked") || "";
+            var label = on ? "已开启单篇监听" : (siteWatch ? "已继承所属站点监听" : "未开启自动巡检");
+            hint.textContent = label + (lastChecked ? " · 上次检测 " + lastChecked : "");
+          }
+        }, function () {
+          cb.checked = !desired;
+        });
+      });
+    });
+  }
+
+  function setupTriageDryRun() {
+    var btn = document.getElementById("triage-dryrun-btn");
+    var box = document.getElementById("triage-preview-box");
+    if (!btn || !box) {
+      return;
+    }
+    btn.addEventListener("click", function () {
+      btn.disabled = true;
+      var orig = btn.textContent;
+      btn.textContent = "扫描中…";
+      box.style.display = "block";
+      box.textContent = "正在预览存量文章分拣结果…";
+      fetch("/api/v1/triage/rescan", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ dry_run: true })
+      })
+        .then(function (r) {
+          var ct = (r.headers.get("content-type") || "").toLowerCase();
+          if (ct.indexOf("application/json") !== -1) {
+            return r.json().then(function (data) { return { ok: r.ok, data: data }; });
+          }
+          return r.text().then(function (txt) {
+            return { ok: false, data: { error: (txt || "").trim().slice(0, 120) || ("HTTP " + r.status) } };
+          });
+        })
+        .then(function (res) {
+          box.textContent = "";
+          if (!res.ok) {
+            box.textContent = "预览失败：" + (res.data && res.data.error ? res.data.error : "未知错误");
+            return;
+          }
+          var d = res.data || {};
+          var summary = document.createElement("div");
+          summary.textContent = "扫描 " + (d.scanned || 0) + " 篇（跳过人工锁定），命中 " + (d.matched || 0) + " 篇，拟变动 " + (d.changed || 0) + " 篇（移入不重要 " + (d.newly_low_value || 0) + " / 恢复正常 " + (d.restored_normal || 0) + "）。";
+          box.appendChild(summary);
+          if (Array.isArray(d.samples) && d.samples.length > 0) {
+            var ul = document.createElement("ul");
+            ul.className = "triage-preview-list";
+            d.samples.forEach(function (s) {
+              var li = document.createElement("li");
+              var arrow = s.to_status === "low_value" ? "→ 不重要" : "→ 正常";
+              var reason = s.rule_name || s.reason || "";
+              li.textContent = "[" + (s.site_host || "") + "] " + (s.title || s.article_id) + " " + arrow + (reason ? "（" + reason + "）" : "");
+              ul.appendChild(li);
+            });
+            box.appendChild(ul);
+          }
+        })
+        .catch(function () {
+          box.textContent = "预览请求失败，请检查网络。";
+        })
+        .finally(function () {
+          btn.disabled = false;
+          btn.textContent = orig;
+        });
     });
   }
 
@@ -636,6 +765,92 @@
     });
   }
 
+  function safeStorageGet(key, fallback) {
+    try {
+      var v = localStorage.getItem(key);
+      return v === null ? fallback : v;
+    } catch (err) {
+      return fallback;
+    }
+  }
+
+  function safeStorageSet(key, val) {
+    try {
+      localStorage.setItem(key, val);
+    } catch (err) {
+      return;
+    }
+  }
+
+  function setupListViewSwitch() {
+    var btns = Array.from(document.querySelectorAll("[data-list-view-btn]"));
+    if (btns.length === 0) {
+      return;
+    }
+    function normalize(mode) {
+      if (mode === "compact" || mode === "card") {
+        return mode;
+      }
+      return "list";
+    }
+    function apply(mode) {
+      var next = normalize(mode);
+      document.documentElement.setAttribute("data-list-view", next);
+      btns.forEach(function (b) {
+        b.classList.toggle("active", b.getAttribute("data-list-view-btn") === next);
+      });
+      safeStorageSet("yunge_list_view", next);
+    }
+    apply(safeStorageGet("yunge_list_view", "list"));
+    btns.forEach(function (b) {
+      b.addEventListener("click", function () {
+        apply(b.getAttribute("data-list-view-btn"));
+      });
+    });
+  }
+
+  function setupInternalLinkToggle() {
+    var toggle = document.getElementById("internal-links-toggle");
+    var article = document.querySelector("#mode-md-panel.reader-article");
+    if (!toggle || !article) {
+      return;
+    }
+    var links = Array.from(document.querySelectorAll('#mode-md-panel .reader-body a[data-internal-link="1"]'));
+    function apply(enabled) {
+      toggle.checked = enabled;
+      article.setAttribute("data-internal-links", enabled ? "on" : "off");
+      links.forEach(function (a) {
+        if (enabled) {
+          var internalHref = a.getAttribute("data-internal-href");
+          if (internalHref) {
+            a.setAttribute("href", internalHref);
+          }
+          a.removeAttribute("target");
+          a.removeAttribute("rel");
+          a.setAttribute("title", a.getAttribute("data-internal-title") || "站内归档文章");
+        } else {
+          var origHref = a.getAttribute("data-original-href");
+          if (origHref) {
+            a.setAttribute("href", origHref);
+          }
+          a.setAttribute("target", "_blank");
+          a.setAttribute("rel", "noopener noreferrer");
+          var origTitle = a.getAttribute("data-original-title");
+          if (origTitle !== null && origTitle !== "") {
+            a.setAttribute("title", origTitle);
+          } else {
+            a.removeAttribute("title");
+          }
+        }
+      });
+      safeStorageSet("yunge_rewrite_internal_links", enabled ? "1" : "0");
+    }
+    apply(safeStorageGet("yunge_rewrite_internal_links", "1") !== "0");
+    toggle.addEventListener("change", function () {
+      apply(!!toggle.checked);
+    });
+  }
+
   document.addEventListener("DOMContentLoaded", function () {
     setupThemeToggle();
     setupFlashDismiss();
@@ -653,5 +868,208 @@
     setupReadingProgress();
     setupTOCScrollSpy();
     setupFontSizeControl();
+    setupListViewSwitch();
+    setupInternalLinkToggle();
+    setupTriageDryRun();
+    setupDiffWorkbench();
   });
+
+  function setupDiffWorkbench() {
+    var root = document.querySelector(".diff-workbench");
+    if (!root) {
+      return;
+    }
+    var modeBtns = Array.from(document.querySelectorAll("[data-diff-mode-btn]"));
+    var panels = {
+      side: document.getElementById("diff-panel-side"),
+      unified: document.getElementById("diff-panel-unified"),
+      preview: document.getElementById("diff-panel-preview")
+    };
+    var prevBtn = document.getElementById("diff-prev-hunk");
+    var nextBtn = document.getElementById("diff-next-hunk");
+    var counter = document.getElementById("diff-hunk-counter");
+    var collapseToggle = document.getElementById("diff-collapse-toggle");
+    var ignoreWSToggle = document.getElementById("diff-ignore-ws");
+    var fromSelect = document.getElementById("diff-from-select");
+    var toSelect = document.getElementById("diff-to-select");
+    var totalHunks = parseInt(root.getAttribute("data-changed-hunks") || "0", 10) || 0;
+    var activeMode = "side";
+    modeBtns.forEach(function (b) {
+      if (b.classList.contains("active")) {
+        activeMode = b.getAttribute("data-diff-mode-btn") || "side";
+      }
+    });
+    var activeHunk = 0;
+
+    function navigateWithParams(overrides) {
+      var params = new URLSearchParams(location.search);
+      Object.keys(overrides).forEach(function (k) {
+        var val = overrides[k];
+        if (val === "" || val === null || val === undefined) {
+          params.delete(k);
+        } else {
+          params.set(k, val);
+        }
+      });
+      var back = root.getAttribute("data-back-url");
+      if (back && !params.has("back")) {
+        params.set("back", back);
+      }
+      location.href = location.pathname + "?" + params.toString();
+    }
+
+    function updateCounter() {
+      if (counter) {
+        counter.textContent = activeHunk + " / " + totalHunks;
+      }
+    }
+
+    function setMode(mode) {
+      if (!panels[mode]) {
+        mode = "side";
+      }
+      activeMode = mode;
+      Object.keys(panels).forEach(function (k) {
+        if (panels[k]) {
+          panels[k].style.display = k === mode ? "" : "none";
+        }
+      });
+      modeBtns.forEach(function (b) {
+        b.classList.toggle("active", b.getAttribute("data-diff-mode-btn") === mode);
+      });
+      if (window.history && window.history.replaceState) {
+        var params = new URLSearchParams(location.search);
+        params.set("mode", mode);
+        window.history.replaceState(null, "", location.pathname + "?" + params.toString());
+      }
+      root.querySelectorAll(".rev-timeline a.rev-item").forEach(function (a) {
+        try {
+          var u = new URL(a.href, location.origin);
+          u.searchParams.set("mode", mode);
+          a.setAttribute("href", u.pathname + u.search);
+        } catch (err) {
+          return;
+        }
+      });
+      highlightHunk(activeHunk, false);
+    }
+
+    function highlightHunk(idx, scroll) {
+      root.querySelectorAll("tr.diff-hunk-active").forEach(function (tr) {
+        tr.classList.remove("diff-hunk-active");
+      });
+      activeHunk = idx;
+      updateCounter();
+      if (idx <= 0) {
+        return;
+      }
+      var panel = panels[activeMode];
+      if (!panel) {
+        return;
+      }
+      var rows = Array.from(panel.querySelectorAll('tr[data-hunk="' + idx + '"]'));
+      rows.forEach(function (tr) { tr.classList.add("diff-hunk-active"); });
+      if (scroll && rows.length > 0 && typeof rows[0].scrollIntoView === "function") {
+        rows[0].scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+    }
+
+    function stepHunk(delta) {
+      if (totalHunks <= 0 || activeMode === "preview") {
+        return;
+      }
+      var next = activeHunk + delta;
+      if (next < 1) {
+        next = totalHunks;
+      } else if (next > totalHunks) {
+        next = 1;
+      }
+      highlightHunk(next, true);
+    }
+
+    modeBtns.forEach(function (b) {
+      b.addEventListener("click", function () {
+        setMode(b.getAttribute("data-diff-mode-btn") || "side");
+      });
+    });
+
+    if (prevBtn) {
+      prevBtn.addEventListener("click", function () { stepHunk(-1); });
+    }
+    if (nextBtn) {
+      nextBtn.addEventListener("click", function () { stepHunk(1); });
+    }
+
+    root.querySelectorAll("[data-diff-expand]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var group = btn.getAttribute("data-diff-expand");
+        if (!group) {
+          return;
+        }
+        var gKey = cssEsc(group);
+        root.querySelectorAll('[data-diff-group="' + gKey + '"]').forEach(function (tr) {
+          tr.classList.remove("diff-hidden-row");
+        });
+        var triggerRow = btn.closest(".diff-collapse-row");
+        if (triggerRow) {
+          triggerRow.classList.add("diff-hidden-row");
+        }
+      });
+    });
+
+    if (collapseToggle) {
+      collapseToggle.addEventListener("change", function () {
+        var collapse = !!collapseToggle.checked;
+        root.querySelectorAll(".diff-collapsed-row").forEach(function (tr) {
+          tr.classList.toggle("diff-hidden-row", collapse);
+        });
+        root.querySelectorAll(".diff-collapse-row").forEach(function (tr) {
+          tr.classList.toggle("diff-hidden-row", !collapse);
+        });
+      });
+    }
+
+    if (ignoreWSToggle) {
+      ignoreWSToggle.addEventListener("change", function () {
+        navigateWithParams({
+          ignore_ws: ignoreWSToggle.checked ? "1" : "",
+          mode: activeMode
+        });
+      });
+    }
+    if (fromSelect) {
+      fromSelect.addEventListener("change", function () {
+        navigateWithParams({ from: fromSelect.value, mode: activeMode });
+      });
+    }
+    if (toSelect) {
+      toSelect.addEventListener("change", function () {
+        navigateWithParams({ to: toSelect.value, mode: activeMode });
+      });
+    }
+
+    document.addEventListener("keydown", function (ev) {
+      var t = ev.target;
+      var tag = t && t.tagName ? t.tagName.toUpperCase() : "";
+      if (ev.metaKey || ev.ctrlKey || ev.altKey) {
+        return;
+      }
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (t && t.isContentEditable)) {
+        return;
+      }
+      var lightbox = document.getElementById("lightbox");
+      if (lightbox && lightbox.classList.contains("open")) {
+        return;
+      }
+      if (ev.key === "n") {
+        ev.preventDefault();
+        stepHunk(1);
+      } else if (ev.key === "p") {
+        ev.preventDefault();
+        stepHunk(-1);
+      }
+    });
+
+    updateCounter();
+  }
 })();

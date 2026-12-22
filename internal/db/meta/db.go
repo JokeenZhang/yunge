@@ -56,6 +56,10 @@ func Open(path string) (*DB, error) {
 		_ = d.Close()
 		return nil, err
 	}
+	if err := d.EnsureBuiltinTriageRules(context.Background()); err != nil {
+		_ = d.Close()
+		return nil, err
+	}
 	return d, nil
 }
 
@@ -158,6 +162,8 @@ func (d *DB) ResetAll(ctx context.Context) error {
 	stmts := []string{
 		`DELETE FROM article_tags`,
 		`DELETE FROM tags`,
+		`DELETE FROM article_revision_blobs`,
+		`DELETE FROM article_revisions`,
 		`DELETE FROM article_blobs`,
 		`DELETE FROM blob_ingest_map`,
 		`DELETE FROM blobs`,
@@ -169,6 +175,7 @@ func (d *DB) ResetAll(ctx context.Context) error {
 		`DELETE FROM articles`,
 		`DELETE FROM sites`,
 		`DELETE FROM site_groups`,
+		`DELETE FROM triage_rules`,
 	}
 	for _, s := range stmts {
 		if _, err := tx.ExecContext(ctx, s); err != nil {

@@ -3,12 +3,17 @@ package queue
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/yunge-org/yunge/internal/capture"
 	"github.com/yunge-org/yunge/internal/db/meta"
 	"github.com/yunge-org/yunge/internal/db/search"
+	"github.com/yunge-org/yunge/internal/media"
 	"github.com/yunge-org/yunge/internal/vault"
 )
 
@@ -466,5 +471,79 @@ func TestJobsHostSummariesSmartOrderAndBatchControls(t *testing.T) {
 	nCleared, err := sched.ClearFinishedJobs(ctx, "alpha.example.com")
 	if err != nil || nCleared != 4 {
 		t.Fatalf("expected 4 cleared finished jobs, got %d err=%v", nCleared, err)
+	}
+}
+
+func TestEnqueueDueWatchedArticlesAndExecute(t *testing.T) {
+	body := strings.Repeat("初始正文内容，稍后会更新以验证队列定时巡检任务。", 8)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<html><head><title>Watch Queue Post</title></head><body><article><p>` + body + `</p></article></body></html>`))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	vaultDir := filepath.Join(dir, "vault")
+	metaDB, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+	searchDB, err := search.Open(filepath.Join(dir, "search.sqlite"))
+	if err != nil {
+		t.Fatalf("open search db: %v", err)
+	}
+	defer func() { _ = searchDB.Close() }()
+
+	store := media.NewStore(vaultDir, metaDB, media.NewTranscoder("missing", "missing", nil), nil)
+	pipeline := capture.NewPipeline(vaultDir, metaDB, store, "", "YungeTest/1.0", nil)
+	pipeline.SetHTTPClient(srv.Client())
+	sched := NewScheduler(metaDB)
+	runner := NewRunner(sched, pipeline, metaDB, searchDB, vaultDir, 1, nil)
+	ctx := context.Background()
+
+	res, err := pipeline.CaptureURL(ctx, srv.URL+"/watched", "manual", "wq1")
+	if err != nil {
+		t.Fatalf("initial capture: %v", err)
+	}
+	on := true
+	if _, err := metaDB.UpdateArticle(ctx, res.Article.ID, meta.ArticlePatch{WatchEnabled: &on}); err != nil {
+		t.Fatalf("enable watch: %v", err)
+	}
+
+	n, err := runner.EnqueueDueWatchedArticles(ctx, 10)
+	if err != nil || n != 1 {
+		t.Fatalf("expected 1 due watched job enqueued, got %d err=%v", n, err)
+	}
+	job, err := sched.Claim(ctx, "w-watch")
+	if err != nil || job == nil {
+		t.Fatalf("claim watch job failed: job=%v err=%v", job, err)
+	}
+	if job.Priority != PriorityContentWatch || job.ArticleID != res.Article.ID || job.JobType != "check_watch" {
+		t.Fatalf("unexpected watch job: %+v", job)
+	}
+
+	// Enqueueing a manual capture_static for the same URL must NOT deduplicate into check_watch (P1 #4).
+	manualJob, err := sched.Enqueue(ctx, "capture_static", res.Article.CanonicalURL, res.Article.SiteID, res.Article.ID, PriorityManual)
+	if err != nil {
+		t.Fatalf("enqueue manual alongside watch: %v", err)
+	}
+	if manualJob.ID == job.ID || manualJob.JobType != "capture_static" || manualJob.Priority != PriorityManual {
+		t.Fatalf("manual recapture was hijacked by check_watch dedup: watch=%+v manual=%+v", job, manualJob)
+	}
+
+	// Update upstream content and execute job through Runner.executeJob.
+	body = strings.Repeat("更新后的正文内容，应该通过队列监听自动生成历史版本。", 8)
+	runner.executeJob(ctx, "w-watch", *job)
+
+	updated, err := metaDB.GetArticle(ctx, res.Article.ID)
+	if err != nil {
+		t.Fatalf("reload article: %v", err)
+	}
+	if updated.RevisionCount != 1 {
+		t.Fatalf("expected revision_count=1 after watch job execution, got %d", updated.RevisionCount)
+	}
+	if updated.WatchLastCheckedAt == "" {
+		t.Fatalf("expected watch_last_checked_at updated after watch job")
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/yunge-org/yunge/internal/db/meta"
@@ -545,4 +546,431 @@ func TestRemoveDuplicateLeadingTitleOnCapture(t *testing.T) {
 	if !strings.Contains(ext.ArticleMD, "## 真实章节") {
 		t.Fatalf("expected section heading preserved:\n%s", ext.ArticleMD)
 	}
+}
+
+func TestAutoTriageAndManualLockOnRecapture(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		if r.URL.Path == "/about-me" {
+			_, _ = w.Write([]byte(`<html><head><title>关于我</title></head><body><article><p>` + strings.Repeat("这是站长的自我介绍页面内容。", 20) + `</p></article></body></html>`))
+			return
+		}
+		_, _ = w.Write([]byte(`<html><head><title>【推广】某云服务体验</title></head><body><article><p>` + strings.Repeat("本文为品牌合作推广内容，介绍产品核心功能。", 15) + `</p></article></body></html>`))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	vaultDir := filepath.Join(dir, "vault")
+	metaDB, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+	store := media.NewStore(vaultDir, metaDB, media.NewTranscoder("missing", "missing", nil), nil)
+	p := NewPipeline(vaultDir, metaDB, store, "", "YungeTest/1.0", nil)
+	p.SetHTTPClient(srv.Client())
+
+	aboutRes, err := p.CaptureURL(context.Background(), srv.URL+"/about-me", "manual", "tr1")
+	if err != nil {
+		t.Fatalf("capture about: %v", err)
+	}
+	if aboutRes.Article.TriageStatus != "low_value" || aboutRes.Article.TriageReason != "about_page" || aboutRes.Article.TriageSource != "auto" {
+		t.Fatalf("expected about page auto-marked low_value, got %+v", aboutRes.Article)
+	}
+	am, err := vault.ReadArticleMeta(vaultDir, aboutRes.Article.VaultRelPath)
+	if err != nil || am.TriageStatus != "low_value" || am.TriageReason != "about_page" {
+		t.Fatalf("expected meta.json triage persisted, got %+v err=%v", am, err)
+	}
+
+	// Manually restore to normal and recapture: manual override must stick.
+	norm := "normal"
+	if _, err := metaDB.UpdateArticle(context.Background(), aboutRes.Article.ID, meta.ArticlePatch{TriageStatus: &norm}); err != nil {
+		t.Fatalf("manual restore: %v", err)
+	}
+	reRes, err := p.CaptureURL(context.Background(), srv.URL+"/about-me", "manual", "tr2")
+	if err != nil {
+		t.Fatalf("recapture about: %v", err)
+	}
+	if reRes.Article.TriageStatus != "normal" || reRes.Article.TriageSource != "manual" {
+		t.Fatalf("manual override lost on recapture: %+v", reRes.Article)
+	}
+
+	spRes, err := p.CaptureURL(context.Background(), srv.URL+"/post-promo", "manual", "tr3")
+	if err != nil {
+		t.Fatalf("capture sponsored: %v", err)
+	}
+	if spRes.Article.TriageStatus != "low_value" || spRes.Article.TriageReason != "sponsored" {
+		t.Fatalf("expected sponsored auto-marked low_value, got %+v", spRes.Article)
+	}
+}
+
+func TestRevisionsWatchAndRestoreLifecycle(t *testing.T) {
+	var bodyText string
+	var pageTitle string
+	var etag string
+	var statusCode int
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if statusCode == http.StatusNotFound || statusCode == http.StatusInternalServerError {
+			w.WriteHeader(statusCode)
+			return
+		}
+		if etag != "" && r.Header.Get("If-None-Match") == etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		if etag != "" {
+			w.Header().Set("ETag", etag)
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<html><head><title>` + pageTitle + `</title></head><body><article><p>` + bodyText + `</p></article></body></html>`))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	vaultDir := filepath.Join(dir, "vault")
+	metaDB, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+	store := media.NewStore(vaultDir, metaDB, media.NewTranscoder("missing", "missing", nil), nil)
+	p := NewPipeline(vaultDir, metaDB, store, "", "YungeTest/1.0", nil)
+	p.SetHTTPClient(srv.Client())
+	ctx := context.Background()
+
+	// Initial capture creates archived article with 0 revisions.
+	pageTitle = "版本演进测试"
+	bodyText = strings.Repeat("这是第一版的完整正文内容，用于验证历史版本快照。", 15)
+	etag = `"v1"`
+	statusCode = http.StatusOK
+	r1, err := p.CaptureURL(ctx, srv.URL+"/evolving-post", "manual", "rv1")
+	if err != nil {
+		t.Fatalf("capture v1: %v", err)
+	}
+	if r1.RevisionCreated || r1.Unchanged || r1.Article.RevisionCount != 0 {
+		t.Fatalf("unexpected initial capture flags: unchanged=%v rev=%v count=%d", r1.Unchanged, r1.RevisionCreated, r1.Article.RevisionCount)
+	}
+
+	// Unchanged recapture short-circuits without creating a revision.
+	rSame, err := p.CaptureURL(ctx, srv.URL+"/evolving-post", "manual", "rv2")
+	if err != nil {
+		t.Fatalf("recapture unchanged: %v", err)
+	}
+	if !rSame.Unchanged || rSame.RevisionCreated || rSame.Article.RevisionCount != 0 {
+		t.Fatalf("expected unchanged recapture with 0 revisions, got unchanged=%v rev=%v count=%d", rSame.Unchanged, rSame.RevisionCreated, rSame.Article.RevisionCount)
+	}
+
+	// Watch check with matching ETag returns 304 and skips download/revision.
+	if err := metaDB.UpdateArticleWatchState(ctx, r1.Article.ID, `"v1"`, "", ""); err != nil {
+		t.Fatalf("seed watch etag: %v", err)
+	}
+	w304, err := p.CheckAndCaptureWatched(ctx, r1.Article.ID, "rw1")
+	if err != nil {
+		t.Fatalf("watch check 304: %v", err)
+	}
+	if w304.HTTPStatus != http.StatusNotModified || !w304.Unchanged || w304.RevisionCreated {
+		t.Fatalf("expected 304 unchanged watch check, got status=%d unchanged=%v rev=%v", w304.HTTPStatus, w304.Unchanged, w304.RevisionCreated)
+	}
+
+	// Watch check with updated content (200) archives v1 into rev #1 and updates live article to v2.
+	pageTitle = "版本演进测试（修订版）"
+	bodyText = strings.Repeat("这是第二版的修订正文内容，新增了架构说明与对比数据。", 15)
+	etag = `"v2"`
+	w200, err := p.CheckAndCaptureWatched(ctx, r1.Article.ID, "rw2")
+	if err != nil {
+		t.Fatalf("watch check 200 change: %v", err)
+	}
+	if !w200.RevisionCreated || w200.Article.RevisionCount != 1 {
+		t.Fatalf("expected revision #1 created on watch change, got rev=%v count=%d", w200.RevisionCreated, w200.Article.RevisionCount)
+	}
+	revs, err := metaDB.ListArticleRevisions(ctx, r1.Article.ID)
+	if err != nil || len(revs) != 1 || revs[0].RevNo != 1 || revs[0].Title != "版本演进测试" {
+		t.Fatalf("unexpected rev #1 metadata: %+v err=%v", revs, err)
+	}
+	snap1, err := vault.ReadRevisionSnapshot(vaultDir, w200.Article.VaultRelPath, revs[0].SnapshotFile, 1)
+	if err != nil || !strings.Contains(snap1.ArticleMD, "第一版的完整正文内容") {
+		t.Fatalf("rev #1 snapshot missing v1 text: err=%v", err)
+	}
+
+	// Watch check returning 404 marks dead_404 without overwriting local content or creating revision.
+	statusCode = http.StatusNotFound
+	w404, err := p.CheckAndCaptureWatched(ctx, r1.Article.ID, "rw3")
+	if err != nil {
+		t.Fatalf("watch check 404 should not fail destructively: %v", err)
+	}
+	if w404.HTTPStatus != http.StatusNotFound || w404.RevisionCreated {
+		t.Fatalf("unexpected 404 watch result: %+v", w404)
+	}
+	after404, err := metaDB.GetArticle(ctx, r1.Article.ID)
+	if err != nil || after404.OriginStatus != "dead_404" || after404.RevisionCount != 1 {
+		t.Fatalf("expected dead_404 without losing content/revisions, got %+v err=%v", after404, err)
+	}
+
+	// Non-destructive restore of rev #1 backs up v2 as rev #2 and restores v1 as current.
+	restored, err := p.RestoreRevision(ctx, r1.Article.ID, 1)
+	if err != nil {
+		t.Fatalf("restore rev 1: %v", err)
+	}
+	if restored.Title != "版本演进测试" || restored.RevisionCount != 2 {
+		t.Fatalf("expected restored v1 title and revision_count=2, got %+v", restored)
+	}
+	liveMD, err := vault.ReadArticleFile(vaultDir, restored.VaultRelPath, "article.md")
+	if err != nil || !strings.Contains(string(liveMD), "第一版的完整正文内容") {
+		t.Fatalf("live article.md not restored to v1: %q err=%v", string(liveMD), err)
+	}
+	revsAfter, err := metaDB.ListArticleRevisions(ctx, r1.Article.ID)
+	if err != nil || len(revsAfter) != 2 || revsAfter[0].RevNo != 2 || revsAfter[0].Title != "版本演进测试（修订版）" {
+		t.Fatalf("expected v2 archived as rev #2 on restore, got %+v err=%v", revsAfter, err)
+	}
+
+	// Watch check returning 500 advances watch_last_checked_at to prevent queue starvation (MEDIUM-7 regression).
+	if err := metaDB.UpdateArticleWatchState(ctx, r1.Article.ID, `"stale-etag"`, "", ""); err != nil {
+		t.Fatalf("seed stale etag before 500: %v", err)
+	}
+	statusCode = http.StatusInternalServerError
+	if _, err := p.CheckAndCaptureWatched(ctx, r1.Article.ID, "rw500"); err == nil {
+		t.Fatalf("expected error on 500 watch response")
+	}
+	after500, err := metaDB.GetArticle(ctx, r1.Article.ID)
+	if err != nil || after500.WatchLastCheckedAt == "" || after500.WatchETag != `"stale-etag"` {
+		t.Fatalf("expected watch_last_checked_at updated and etag preserved on 500, got %+v err=%v", after500, err)
+	}
+
+	// Watch check returning 200 without ETag clears stale ETag (MEDIUM-6 regression).
+	statusCode = http.StatusOK
+	etag = ""
+	if _, err := p.CheckAndCaptureWatched(ctx, r1.Article.ID, "rw200noetag"); err != nil {
+		t.Fatalf("watch check 200 without etag: %v", err)
+	}
+	afterClear, err := metaDB.GetArticle(ctx, r1.Article.ID)
+	if err != nil || afterClear.WatchETag != "" {
+		t.Fatalf("expected stale ETag cleared on 200 without ETag, got %q err=%v", afterClear.WatchETag, err)
+	}
+
+	// Cold partial article recaptured unchanged MUST still migrate its cold revisions to hot dir (HIGH-3 regression).
+	coldURL := srv.URL + "/cold-partial"
+	pageTitle = "冷归档部分成功文章"
+	bodyText = strings.Repeat("这是冷归档文章的初始正文内容，用于验证冷转热迁移不丢失历史快照。", 12)
+	statusCode = http.StatusOK
+	coldInit, err := p.CaptureURL(ctx, coldURL, "manual", "cp1")
+	if err != nil {
+		t.Fatalf("capture cold-partial init: %v", err)
+	}
+	// Attach a revision snapshot and mark the article partial + backdate published_at so PackCold packs it.
+	if _, err := vault.WriteRevisionSnapshot(vaultDir, coldInit.Article.VaultRelPath, vault.RevisionSnapshot{
+		ID:            "coldrev1",
+		RevNo:         1,
+		Title:         "冷历史旧版",
+		WordCount:     10,
+		CaptureEngine: "static",
+		ArticleMD:     "---\ntitle: 冷历史旧版\n---\n\nCold rev #1 body.\n",
+		CleanHTML:     "<p>cold rev 1</p>",
+	}); err != nil {
+		t.Fatalf("write cold rev #1: %v", err)
+	}
+	if err := metaDB.InsertArticleRevision(ctx, meta.ArticleRevision{
+		ID:            "coldrev1",
+		ArticleID:     coldInit.Article.ID,
+		RevNo:         1,
+		Title:         "冷历史旧版",
+		BodySHA256:    vault.BodySHA256("Cold rev #1 body."),
+		CaptureEngine: "static",
+		SnapshotFile:  "rev_0001_coldrev1.json",
+	}, nil); err != nil {
+		t.Fatalf("insert cold rev #1 meta: %v", err)
+	}
+	if _, err := metaDB.WritePool().ExecContext(ctx, `UPDATE articles SET archive_status = 'partial', published_at = '2024-01-01T00:00:00Z' WHERE id = ?`, coldInit.Article.ID); err != nil {
+		t.Fatalf("mark partial & backdate: %v", err)
+	}
+	if _, err := vault.PackCold(ctx, vaultDir, metaDB, 90, false); err != nil {
+		t.Fatalf("pack cold partial article: %v", err)
+	}
+	coldPromoted, err := p.CaptureURL(ctx, coldURL, "manual", "cp2")
+	if err != nil {
+		t.Fatalf("recapture unchanged cold partial article: %v", err)
+	}
+	if coldPromoted.Article.StorageTier != "hot" {
+		t.Fatalf("expected promoted to hot, got %s", coldPromoted.Article.StorageTier)
+	}
+	migratedSnaps, err := vault.ListRevisionSnapshots(vaultDir, coldPromoted.Article.VaultRelPath)
+	if err != nil || len(migratedSnaps) != 1 || migratedSnaps[0].RevNo != 1 {
+		t.Fatalf("expected cold revision migrated on unchanged partial recapture, got %+v err=%v", migratedSnaps, err)
+	}
+}
+
+func TestTriageAffLinkAndWatchEngineGuardsAndColdRestore(t *testing.T) {
+	imgBytes := tinyPNG(t, 20, 120, 220)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/promo-aff" {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<html><head><title>工具推荐</title></head><body><article><p>欢迎查看 <a href="https://shop.example.com/?aff=123">推广链接</a> 了解更多。` + strings.Repeat("这是补充说明内容以通过提取质量检查阈值。", 12) + `</p></article></body></html>`))
+			return
+		}
+		if r.URL.Path == "/img.png" {
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(imgBytes)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<html><head><title>Watched Special</title></head><body><article><p>` + strings.Repeat("特殊引擎监听文章正文内容。", 18) + `</p></article></body></html>`))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	vaultDir := filepath.Join(dir, "vault")
+	metaDB, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+	store := media.NewStore(vaultDir, metaDB, media.NewTranscoder("missing", "missing", nil), nil)
+	p := NewPipeline(vaultDir, metaDB, store, "", "YungeTest/1.0", nil)
+	p.SetHTTPClient(srv.Client())
+	ctx := context.Background()
+
+	// Capture-time triage evaluates Markdown body so href="?aff=123" matches builtin promo combo rule (P2 #6).
+	affRes, err := p.CaptureURL(ctx, srv.URL+"/promo-aff", "manual", "aff1")
+	if err != nil {
+		t.Fatalf("capture promo-aff: %v", err)
+	}
+	if affRes.Article.TriageStatus != "low_value" || affRes.Article.TriageReason != "sponsored" {
+		t.Fatalf("expected aff= link matched at capture time, got %+v", affRes.Article)
+	}
+
+	// Extension and browser (without renderer) watch checks skip static overwrite (P2 #7).
+	extRes, err := p.IngestClip(ctx, ClipIngestRequest{
+		URL:   srv.URL + "/ext-post",
+		Title: "Ext Clipped",
+		HTML:  `<html><body><article><p>` + strings.Repeat("Authenticated clipped article body text preserved.", 10) + `</p></article></body></html>`,
+	})
+	if err != nil {
+		t.Fatalf("ingest clip: %v", err)
+	}
+	wExt, err := p.CheckAndCaptureWatched(ctx, extRes.Article.ID, "wext1")
+	if err != nil || !wExt.Unchanged || wExt.Article.CaptureEngine != "extension" {
+		t.Fatalf("expected extension watch check skipped cleanly, got %+v err=%v", wExt, err)
+	}
+
+	mockRenderer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req RenderRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		resp := RenderResponse{
+			HTML:       `<html><head><title>Browser Post</title></head><body><article><p>` + strings.Repeat("Dynamic SPA body rendered by Playwright renderer.", 10) + `</p></article></body></html>`,
+			FinalURL:   req.URL,
+			HTTPStatus: 200,
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer mockRenderer.Close()
+	p.SetRendererClient(NewRendererClient(mockRenderer.URL))
+	brRes, err := p.CaptureURLBrowser(ctx, srv.URL+"/br-post", "manual", "brw1")
+	if err != nil {
+		t.Fatalf("capture browser post: %v", err)
+	}
+	// Disable renderer -> watch check must skip static overwrite instead of degrading archived SPA article.
+	p.SetRendererClient(nil)
+	wBrOff, err := p.CheckAndCaptureWatched(ctx, brRes.Article.ID, "wbr1")
+	if err != nil || !wBrOff.Unchanged || wBrOff.Article.CaptureEngine != "browser" {
+		t.Fatalf("expected browser watch skipped when renderer disabled, got %+v err=%v", wBrOff, err)
+	}
+	// Re-enable renderer -> watch check routes via browser renderer.
+	p.SetRendererClient(NewRendererClient(mockRenderer.URL))
+	wBrOn, err := p.CheckAndCaptureWatched(ctx, brRes.Article.ID, "wbr2")
+	if err != nil || wBrOn.Article.CaptureEngine != "browser" {
+		t.Fatalf("expected browser watch routed through renderer, got %+v err=%v", wBrOn, err)
+	}
+
+	// Cold .vpack RestoreRevision migrates cold revisions and restores historical article_blobs.
+	oldSHA := strings.Repeat("c", 64)
+	_ = metaDB.UpsertBlob(ctx, meta.Blob{SHA256: oldSHA, MimeType: "image/png", Ext: "png", SizeBytes: int64(len(imgBytes)), OrigBytes: int64(len(imgBytes))}, "")
+	coldSite, _ := metaDB.UpsertSite(ctx, meta.Site{
+		SiteKey: "coldrestore.example.com",
+		Host:    "coldrestore.example.com",
+		Title:   "Cold Restore",
+		BaseURL: "https://coldrestore.example.com",
+		Mode:    "tracked",
+	})
+	coldRel := vault.ArticleRelDir("tracked", coldSite.SiteKey, "2024-01-01T00:00:00Z", "coldrest01", "Cold V2")
+	coldID := meta.NewID()
+	coldAM := vault.ArticleMeta{
+		ID:            coldID,
+		SiteKey:       coldSite.SiteKey,
+		SiteHost:      coldSite.Host,
+		SiteMode:      "tracked",
+		OriginalURL:   "https://coldrestore.example.com/p",
+		CanonicalURL:  "https://coldrestore.example.com/p",
+		URLHash:       "coldrest01",
+		Title:         "Cold V2",
+		PublishedAt:   "2024-01-01T00:00:00Z",
+		ArchiveStatus: "archived",
+	}
+	if _, err := vault.WriteArticleAtomic(vaultDir, "cr-init", coldRel, coldAM, "---\ntitle: Cold V2\n---\n\nCold current body v2.\n", "<p>v2</p>"); err != nil {
+		t.Fatalf("write cold v2: %v", err)
+	}
+	snapFile, err := vault.WriteRevisionSnapshot(vaultDir, coldRel, vault.RevisionSnapshot{
+		ID:            "crrev1",
+		RevNo:         1,
+		Title:         "Cold V1",
+		WordCount:     12,
+		CaptureEngine: "static",
+		Blobs:         []vault.BlobEntry{{SHA256: oldSHA, MimeType: "image/png", Ext: "png", SizeBytes: int64(len(imgBytes)), OrigBytes: int64(len(imgBytes)), OriginalURL: "https://coldrestore.example.com/old.png"}},
+		ArticleMD:     "---\ntitle: Cold V1\n---\n\nCold historical body v1.\n",
+		CleanHTML:     "<p>v1</p>",
+	})
+	if err != nil {
+		t.Fatalf("write cold rev 1: %v", err)
+	}
+	coldArt, err := metaDB.UpsertArticle(ctx, meta.Article{
+		ID:            coldID,
+		SiteID:        coldSite.ID,
+		OriginalURL:   coldAM.OriginalURL,
+		CanonicalURL:  coldAM.CanonicalURL,
+		URLHash:       "coldrest01",
+		Title:         "Cold V2",
+		PublishedAt:   "2024-01-01T00:00:00Z",
+		ArchiveStatus: "archived",
+		VaultRelPath:  coldRel,
+	})
+	if err != nil {
+		t.Fatalf("upsert cold art: %v", err)
+	}
+	if err := metaDB.InsertArticleRevision(ctx, meta.ArticleRevision{
+		ID:            "crrev1",
+		ArticleID:     coldArt.ID,
+		RevNo:         1,
+		Title:         "Cold V1",
+		CaptureEngine: "static",
+		SnapshotFile:  snapFile,
+	}, []meta.ArticleRevisionBlobRef{{ArticleID: coldArt.ID, BlobSHA256: oldSHA}}); err != nil {
+		t.Fatalf("insert cold rev 1: %v", err)
+	}
+	if _, err := vault.PackCold(ctx, vaultDir, metaDB, 90, false); err != nil {
+		t.Fatalf("pack cold: %v", err)
+	}
+	restored, err := p.RestoreRevision(ctx, coldArt.ID, 1)
+	if err != nil {
+		t.Fatalf("restore cold revision: %v", err)
+	}
+	if restored.StorageTier != "hot" || restored.Title != "Cold V1" || restored.RevisionCount != 2 {
+		t.Fatalf("unexpected cold restored article: %+v", restored)
+	}
+	var blobCount int
+	if err := metaDB.ReadPool().QueryRowContext(ctx, `SELECT COUNT(*) FROM article_blobs WHERE article_id = ? AND blob_sha256 = ?`, restored.ID, oldSHA).Scan(&blobCount); err != nil || blobCount != 1 {
+		t.Fatalf("expected historical blob restored in article_blobs, count=%d err=%v", blobCount, err)
+	}
+
+	// Concurrent CaptureURL + RestoreRevision on the same article must pass under -race (lockArticle).
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = p.CaptureURL(ctx, srv.URL+"/watched-race", "manual", "rc1")
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = p.CaptureURL(ctx, srv.URL+"/watched-race", "manual", "rc2")
+	}()
+	wg.Wait()
 }

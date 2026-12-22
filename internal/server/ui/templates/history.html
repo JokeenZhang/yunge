@@ -1,0 +1,244 @@
+{{define "content"}}
+<div class="diff-workbench" data-article-id="{{.Article.ID}}" data-back-url="{{.BackURL}}" data-changed-hunks="{{.Diff.ChangedHunks}}">
+  <div class="topbar diff-toolbar">
+    <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; min-width:0;">
+      <a class="btn btn-sm btn-icon" href="{{.BackURL}}" title="返回" aria-label="返回">←</a>
+      <h2 class="diff-page-title" title="{{.Article.Title}}">历史版本 · {{.Article.Title}}</h2>
+      <span class="badge">{{len .Revisions}} 版快照</span>
+    </div>
+    <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+      {{if .Revisions}}
+      <div class="diff-version-pickers">
+        <label class="muted diff-picker-label">
+          <span>旧</span>
+          <select id="diff-from-select" aria-label="选择旧版本">
+            {{range .Revisions}}
+            <option value="{{.RevNo}}" {{if eq $.FromSpec (printf "%d" .RevNo)}}selected{{end}}>#{{.RevNo}} · {{shortDateTime .CapturedAt}}</option>
+            {{end}}
+          </select>
+        </label>
+        <span class="muted">→</span>
+        <label class="muted diff-picker-label">
+          <span>新</span>
+          <select id="diff-to-select" aria-label="选择新版本">
+            <option value="current" {{if eq .ToSpec "current"}}selected{{end}}>当前版</option>
+            {{range .Revisions}}
+            <option value="{{.RevNo}}" {{if eq $.ToSpec (printf "%d" .RevNo)}}selected{{end}}>#{{.RevNo}} · {{shortDateTime .CapturedAt}}</option>
+            {{end}}
+          </select>
+        </label>
+      </div>
+      <div class="seg-group" role="group" aria-label="对比模式">
+        <button type="button" class="btn btn-sm {{if eq .Mode "side"}}active{{end}}" data-diff-mode-btn="side">双栏对比</button>
+        <button type="button" class="btn btn-sm {{if eq .Mode "unified"}}active{{end}}" data-diff-mode-btn="unified">统一视图</button>
+        <button type="button" class="btn btn-sm {{if eq .Mode "preview"}}active{{end}}" data-diff-mode-btn="preview">快照预览</button>
+      </div>
+      <div class="diff-hunk-nav" role="group" aria-label="差异块导航">
+        <button type="button" id="diff-prev-hunk" class="btn btn-sm btn-icon" title="上一处变更 (p)" aria-label="上一处变更">↑</button>
+        <span id="diff-hunk-counter" class="muted diff-hunk-counter">0 / {{.Diff.ChangedHunks}}</span>
+        <button type="button" id="diff-next-hunk" class="btn btn-sm btn-icon" title="下一处变更 (n)" aria-label="下一处变更">↓</button>
+      </div>
+      <label class="diff-toolbar-check">
+        <input type="checkbox" id="diff-collapse-toggle" checked>
+        <span>折叠未变</span>
+      </label>
+      <label class="diff-toolbar-check">
+        <input type="checkbox" id="diff-ignore-ws" {{if .IgnoreWS}}checked{{end}}>
+        <span>忽略空白</span>
+      </label>
+      {{if gt .FromRevNo 0}}
+      <a class="btn btn-sm" href="/articles/{{.Article.ID}}/revisions/{{.FromRevNo}}/download" title="下载旧版本 Markdown">下载 #{{.FromRevNo}}</a>
+      <form method="post" action="/articles/{{.Article.ID}}/revisions/{{.FromRevNo}}/restore" onsubmit="return confirm('确认将当前版先备份为新历史记录，再恢复为版本 #{{.FromRevNo}}？');">
+        <input type="hidden" name="back" value="{{.BackURL}}">
+        <button type="submit" class="btn btn-sm btn-primary">恢复此版本</button>
+      </form>
+      {{end}}
+      {{end}}
+    </div>
+  </div>
+
+  {{if .Flash}}
+  <div class="flash">{{.Flash}}</div>
+  {{end}}
+  {{if .FlashError}}
+  <div class="flash flash-err">{{.FlashError}}</div>
+  {{end}}
+
+  {{if not .Revisions}}
+  <div class="card empty-state">
+    <div style="font-size:15px; margin-bottom:6px;">暂无历史版本快照</div>
+    <div class="muted" style="font-size:13px;">当重新抓取或定期变更检测发现正文或标题发生实质变化时，系统会自动保留旧版本快照。</div>
+  </div>
+  {{else}}
+  <div class="history-layout">
+    <aside class="card rev-timeline" aria-label="版本时间线">
+      <div class="nav-label" style="padding:0 0 8px;">版本时间线</div>
+      <div class="rev-item rev-current {{if eq .ToSpec "current"}}active-to{{end}}">
+        <div class="rev-item-head">
+          <strong>当前版</strong>
+          <span class="badge badge-ok">HEAD</span>
+        </div>
+        <div class="rev-item-meta">
+          <span>{{.Article.WordCount}} 字</span>
+          {{if .Article.LastChangedAt}}<span>{{shortDateTime .Article.LastChangedAt}}</span>{{end}}
+        </div>
+      </div>
+      {{range .Revisions}}
+      <a
+        class="rev-item {{if eq $.FromSpec (printf "%d" .RevNo)}}active{{end}}"
+        href="/articles/{{$.Article.ID}}/history?from={{.RevNo}}&amp;to={{$.ToSpec | urlquery}}&amp;mode={{$.Mode | urlquery}}{{if $.IgnoreWS}}&amp;ignore_ws=1{{end}}&amp;back={{$.BackURL | urlquery}}"
+      >
+        <div class="rev-item-head">
+          <strong>#{{.RevNo}}</strong>
+          <span class="muted" style="font-size:11px;">{{shortDateTime .CapturedAt}}</span>
+        </div>
+        <div class="rev-item-title" title="{{.Title}}">{{.Title}}</div>
+        <div class="rev-item-meta">
+          {{if .CaptureEngine}}<span class="badge">{{.CaptureEngine}}</span>{{end}}
+          <span class="diff-stat-add">+{{.AddedLines}}</span>
+          <span class="diff-stat-del">-{{.RemovedLines}}</span>
+          <span>{{if gt .WordDelta 0}}+{{.WordDelta}}{{else}}{{.WordDelta}}{{end}} 字</span>
+        </div>
+      </a>
+      {{end}}
+    </aside>
+
+    <section class="card diff-pane" style="padding:0; overflow:hidden;">
+      <div class="diff-pane-head">
+        <div class="diff-pane-titles">
+          <span class="muted">对比：</span>
+          <strong>{{if gt .FromRevNo 0}}#{{.FromRevNo}}{{else}}{{.FromSpec}}{{end}}</strong>
+          {{if .FromTitle}}<span class="muted diff-head-title">({{.FromTitle}})</span>{{end}}
+          <span class="muted">→</span>
+          <strong>{{if eq .ToSpec "current"}}当前版{{else}}#{{.ToSpec}}{{end}}</strong>
+          {{if .ToTitle}}<span class="muted diff-head-title">({{.ToTitle}})</span>{{end}}
+        </div>
+        <div class="diff-pane-stats">
+          <span class="diff-stat-add">+{{.Diff.AddedLines}}</span>
+          <span class="diff-stat-del">-{{.Diff.RemovedLines}}</span>
+          <span class="muted">{{.Diff.ChangedHunks}} 处变更</span>
+        </div>
+      </div>
+
+      <div id="diff-panel-side" class="diff-panel" style="{{if ne .Mode "side"}}display:none;{{end}}">
+        <div class="diff-scroll">
+          <table class="diff-table diff-table-side">
+            <tbody>
+              {{range $idx, $row := .Diff.SideRows}}
+                {{if eq $row.Kind "collapse"}}
+                <tr class="diff-collapse-row" data-diff-trigger="s-{{$idx}}">
+                  <td colspan="4">
+                    <button type="button" class="diff-expand-btn" data-diff-expand="s-{{$idx}}">⋯ 展开未变更的 {{$row.CollapsedCount}} 行 ⋯</button>
+                  </td>
+                </tr>
+                {{range $row.CollapsedRows}}
+                <tr class="diff-row-equal diff-collapsed-row diff-hidden-row" data-diff-group="s-{{$idx}}">
+                  <td class="diff-ln">{{if gt .OldLine 0}}{{.OldLine}}{{end}}</td>
+                  <td class="diff-code">{{.OldText}}</td>
+                  <td class="diff-ln">{{if gt .NewLine 0}}{{.NewLine}}{{end}}</td>
+                  <td class="diff-code">{{.NewText}}</td>
+                </tr>
+                {{end}}
+                {{else if eq $row.Kind "modify"}}
+                <tr class="diff-row-mod" data-hunk="{{$row.HunkIndex}}">
+                  <td class="diff-ln diff-ln-del">{{if gt $row.OldLine 0}}{{$row.OldLine}}{{end}}</td>
+                  <td class="diff-code diff-del">{{if $row.OldSpans}}{{range $row.OldSpans}}{{if eq .Kind "delete"}}<span class="diff-inline-del">{{.Text}}</span>{{else}}{{.Text}}{{end}}{{end}}{{else}}{{$row.OldText}}{{end}}</td>
+                  <td class="diff-ln diff-ln-ins">{{if gt $row.NewLine 0}}{{$row.NewLine}}{{end}}</td>
+                  <td class="diff-code diff-ins">{{if $row.NewSpans}}{{range $row.NewSpans}}{{if eq .Kind "insert"}}<span class="diff-inline-ins">{{.Text}}</span>{{else}}{{.Text}}{{end}}{{end}}{{else}}{{$row.NewText}}{{end}}</td>
+                </tr>
+                {{else if eq $row.Kind "delete"}}
+                <tr class="diff-row-del" data-hunk="{{$row.HunkIndex}}">
+                  <td class="diff-ln diff-ln-del">{{if gt $row.OldLine 0}}{{$row.OldLine}}{{end}}</td>
+                  <td class="diff-code diff-del">{{$row.OldText}}</td>
+                  <td class="diff-ln diff-empty"></td>
+                  <td class="diff-code diff-empty"></td>
+                </tr>
+                {{else if eq $row.Kind "insert"}}
+                <tr class="diff-row-ins" data-hunk="{{$row.HunkIndex}}">
+                  <td class="diff-ln diff-empty"></td>
+                  <td class="diff-code diff-empty"></td>
+                  <td class="diff-ln diff-ln-ins">{{if gt $row.NewLine 0}}{{$row.NewLine}}{{end}}</td>
+                  <td class="diff-code diff-ins">{{$row.NewText}}</td>
+                </tr>
+                {{else}}
+                <tr class="diff-row-equal">
+                  <td class="diff-ln">{{if gt $row.OldLine 0}}{{$row.OldLine}}{{end}}</td>
+                  <td class="diff-code">{{$row.OldText}}</td>
+                  <td class="diff-ln">{{if gt $row.NewLine 0}}{{$row.NewLine}}{{end}}</td>
+                  <td class="diff-code">{{$row.NewText}}</td>
+                </tr>
+                {{end}}
+              {{else}}
+              <tr>
+                <td colspan="4" class="empty-state">{{if not .DiffValid}}未能加载所选版本，请从左侧时间线重新选择。{{else}}两个版本正文完全一致。{{end}}</td>
+              </tr>
+              {{end}}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="diff-panel-unified" class="diff-panel" style="{{if ne .Mode "unified"}}display:none;{{end}}">
+        <div class="diff-scroll">
+          <table class="diff-table diff-table-unified">
+            <tbody>
+              {{range $idx, $line := .Diff.UnifiedLines}}
+                {{if eq $line.Kind "collapse"}}
+                <tr class="diff-collapse-row" data-diff-trigger="u-{{$idx}}">
+                  <td colspan="3">
+                    <button type="button" class="diff-expand-btn" data-diff-expand="u-{{$idx}}">⋯ 展开未变更的 {{$line.CollapsedCount}} 行 ⋯</button>
+                  </td>
+                </tr>
+                {{range $line.CollapsedLines}}
+                <tr class="diff-row-equal diff-collapsed-row diff-hidden-row" data-diff-group="u-{{$idx}}">
+                  <td class="diff-ln">{{if gt .OldLine 0}}{{.OldLine}}{{end}}</td>
+                  <td class="diff-ln">{{if gt .NewLine 0}}{{.NewLine}}{{end}}</td>
+                  <td class="diff-code">{{.Text}}</td>
+                </tr>
+                {{end}}
+                {{else if eq $line.Kind "delete"}}
+                <tr class="diff-row-del" data-hunk="{{$line.HunkIndex}}">
+                  <td class="diff-ln diff-ln-del">{{if gt $line.OldLine 0}}{{$line.OldLine}}{{end}}</td>
+                  <td class="diff-ln diff-ln-del"></td>
+                  <td class="diff-code diff-del">{{if $line.Spans}}{{range $line.Spans}}{{if eq .Kind "delete"}}<span class="diff-inline-del">{{.Text}}</span>{{else}}{{.Text}}{{end}}{{end}}{{else}}{{$line.Text}}{{end}}</td>
+                </tr>
+                {{else if eq $line.Kind "insert"}}
+                <tr class="diff-row-ins" data-hunk="{{$line.HunkIndex}}">
+                  <td class="diff-ln diff-ln-ins"></td>
+                  <td class="diff-ln diff-ln-ins">{{if gt $line.NewLine 0}}{{$line.NewLine}}{{end}}</td>
+                  <td class="diff-code diff-ins">{{if $line.Spans}}{{range $line.Spans}}{{if eq .Kind "insert"}}<span class="diff-inline-ins">{{.Text}}</span>{{else}}{{.Text}}{{end}}{{end}}{{else}}{{$line.Text}}{{end}}</td>
+                </tr>
+                {{else}}
+                <tr class="diff-row-equal">
+                  <td class="diff-ln">{{if gt $line.OldLine 0}}{{$line.OldLine}}{{end}}</td>
+                  <td class="diff-ln">{{if gt $line.NewLine 0}}{{$line.NewLine}}{{end}}</td>
+                  <td class="diff-code">{{$line.Text}}</td>
+                </tr>
+                {{end}}
+              {{else}}
+              <tr>
+                <td colspan="3" class="empty-state">{{if not .DiffValid}}未能加载所选版本，请从左侧时间线重新选择。{{else}}两个版本正文完全一致。{{end}}</td>
+              </tr>
+              {{end}}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="diff-panel-preview" class="diff-panel diff-preview-wrap" style="{{if ne .Mode "preview"}}display:none;{{end}}">
+        {{if .PreviewHTML}}
+        <article class="reader-article">
+          <h1 class="reader-title">{{.FromTitle}}</h1>
+          <div class="reader-body">
+            {{.PreviewHTML}}
+          </div>
+        </article>
+        {{else}}
+        <div class="empty-state">未能加载所选旧版本的渲染预览。</div>
+        {{end}}
+      </div>
+    </section>
+  </div>
+  {{end}}
+</div>
+{{end}}

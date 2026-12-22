@@ -216,6 +216,40 @@ func (r *Runner) executeJob(ctx context.Context, workerID string, job meta.Crawl
 		}
 		r.NotifyFTS()
 
+	case "check_watch":
+		if job.ArticleID == "" {
+			stopHB()
+			_ = r.scheduler.Fail(ctx, job, 0, fmt.Errorf("check_watch job missing article_id"))
+			return
+		}
+		res, err := r.pipeline.CheckAndCaptureWatched(ctx, job.ArticleID, fmt.Sprintf("%d", job.ID))
+		stopHB()
+		if err != nil {
+			r.logger.Warn("content watch job failed",
+				"job_id", job.ID,
+				"article_id", job.ArticleID,
+				"host", job.TargetHost,
+				"http_status", res.HTTPStatus,
+				"err", err,
+			)
+			if failErr := r.scheduler.Fail(ctx, job, res.HTTPStatus, err); failErr != nil {
+				r.logger.Error("failed recording watch job failure", "job_id", job.ID, "err", failErr)
+			}
+			return
+		}
+		if res.Article.ID != "" {
+			job.ArticleID = res.Article.ID
+		}
+		if res.Article.SiteID != "" {
+			job.SiteID = res.Article.SiteID
+		}
+		if err := r.scheduler.Complete(ctx, job, res.HTTPStatus); err != nil {
+			r.logger.Error("failed completing watch job", "job_id", job.ID, "err", err)
+		}
+		if !res.Unchanged {
+			r.NotifyFTS()
+		}
+
 	case "capture_browser":
 		res, err := r.pipeline.CaptureURLBrowser(ctx, job.TargetURL, "manual", fmt.Sprintf("%d", job.ID))
 		stopHB()
@@ -352,12 +386,31 @@ func (r *Runner) IndexPendingFTS(ctx context.Context, limit int) (int, error) {
 	return indexed, nil
 }
 
+// EnqueueDueWatchedArticles schedules periodic content-change checks for watched articles.
+func (r *Runner) EnqueueDueWatchedArticles(ctx context.Context, limit int) (int, error) {
+	due, err := r.metaDB.ListDueWatchedArticles(ctx, time.Now().UTC(), limit)
+	if err != nil {
+		return 0, err
+	}
+	enqueued := 0
+	for _, a := range due {
+		if _, err := r.scheduler.Enqueue(ctx, "check_watch", a.CanonicalURL, a.SiteID, a.ID, PriorityContentWatch); err != nil {
+			r.logger.Warn("enqueue content watch check failed", "article_id", a.ID, "err", err)
+			continue
+		}
+		enqueued++
+	}
+	return enqueued, nil
+}
+
 func (r *Runner) maintenanceLoop(ctx context.Context) {
 	leaseTicker := time.NewTicker(30 * time.Second)
 	pruneTicker := time.NewTicker(6 * time.Hour)
+	watchTicker := time.NewTicker(1 * time.Hour)
 	originTicker := time.NewTicker(12 * time.Hour)
 	defer leaseTicker.Stop()
 	defer pruneTicker.Stop()
+	defer watchTicker.Stop()
 	defer originTicker.Stop()
 
 	for {
@@ -376,6 +429,13 @@ func (r *Runner) maintenanceLoop(ctx context.Context) {
 				r.logger.Warn("done job pruning failed", "err", err)
 			} else if n > 0 {
 				r.logger.Info("pruned old completed crawl jobs", "count", n)
+			}
+		case <-watchTicker.C:
+			if n, err := r.EnqueueDueWatchedArticles(ctx, 20); err != nil {
+				r.logger.Warn("enqueue due watched articles failed", "err", err)
+			} else if n > 0 {
+				r.logger.Info("enqueued content watch checks", "count", n)
+				r.NotifyJob()
 			}
 		case <-originTicker.C:
 			// Schedule low-priority liveness checks for articles not checked in 30 days.

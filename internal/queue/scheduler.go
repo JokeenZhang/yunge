@@ -19,6 +19,8 @@ const (
 	PriorityManual = 10
 	// PrioritySiteHarvest is assigned to bulk whole-site harvest jobs.
 	PrioritySiteHarvest = 80
+	// PriorityContentWatch is assigned to periodic content-change monitoring checks.
+	PriorityContentWatch = 90
 	// PriorityOriginCheck is assigned to periodic dead-link health checks.
 	PriorityOriginCheck = 95
 

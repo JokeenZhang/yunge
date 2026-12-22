@@ -19,10 +19,12 @@ import (
 	"github.com/yunge-org/yunge/internal/connectors"
 	"github.com/yunge-org/yunge/internal/db/meta"
 	"github.com/yunge-org/yunge/internal/db/search"
+	"github.com/yunge-org/yunge/internal/diff"
 	"github.com/yunge-org/yunge/internal/discovery"
 	"github.com/yunge-org/yunge/internal/logging"
 	"github.com/yunge-org/yunge/internal/queue"
 	"github.com/yunge-org/yunge/internal/security"
+	"github.com/yunge-org/yunge/internal/triage"
 	"github.com/yunge-org/yunge/internal/vault"
 )
 
@@ -64,10 +66,11 @@ type SidebarData struct {
 	AuthEnabled    bool
 }
 
-// SearchItem pairs an article with an optional FTS snippet.
+// SearchItem pairs an article with an optional FTS snippet and cover thumbnail URL.
 type SearchItem struct {
-	Article meta.Article
-	Snippet template.HTML
+	Article  meta.Article
+	Snippet  template.HTML
+	CoverURL string
 }
 
 // YearGroup groups a blogger's articles under a publication year heading.
@@ -182,9 +185,10 @@ func NewHandler(
 				return "未检测"
 			}
 		},
+		"triageLabel": triage.ReasonLabel,
 	}
 
-	pages := []string{"list.html", "article.html", "jobs.html", "sites.html", "site_home.html", "discover.html", "import.html", "login.html"}
+	pages := []string{"list.html", "article.html", "history.html", "jobs.html", "sites.html", "site_home.html", "discover.html", "import.html", "login.html"}
 	tmpls := make(map[string]*template.Template, len(pages))
 	for _, p := range pages {
 		files := []string{"templates/layout.html", "templates/" + p}
@@ -279,14 +283,34 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 	total := 0
 	totalPages := 0
 	engine := ""
+	includeLowValue := q.Get("include_low_value") == "1"
+	hiddenLowValue := 0
 
 	if searchQ != "" {
 		heading = fmt.Sprintf("检索：%s", searchQ)
 		if utf8.RuneCountInString(searchQ) < 3 {
-			page, err := h.metaDB.ListArticles(ctx, meta.ArticleFilter{QueryLike: searchQ, Page: pageNum, Limit: limit})
+			page, err := h.metaDB.ListArticles(ctx, meta.ArticleFilter{
+				QueryLike:       searchQ,
+				IncludeLowValue: includeLowValue,
+				Page:            pageNum,
+				Limit:           limit,
+			})
 			if err != nil {
 				http.Error(w, "search error", http.StatusInternalServerError)
 				return
+			}
+			if !includeLowValue {
+				lowPage, lErr := h.metaDB.ListArticles(ctx, meta.ArticleFilter{
+					QueryLike:    searchQ,
+					TriageStatus: "low_value",
+					Page:         1,
+					Limit:        1,
+				})
+				if lErr != nil {
+					h.logger.Warn("ui search: count hidden low_value failed", "err", lErr)
+				} else {
+					hiddenLowValue = lowPage.Total
+				}
 			}
 			for _, a := range page.Items {
 				items = append(items, SearchItem{Article: a})
@@ -297,22 +321,10 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 			hasPrev = page.HasPrev
 			hasMore = page.HasMore
 		} else {
-			hits, ftsTotal, err := h.searchDB.QueryPage(ctx, searchQ, "", limit, (pageNum-1)*limit)
+			hits, _, err := h.searchDB.QueryPage(ctx, searchQ, "", 1000, 0)
 			if err != nil {
 				http.Error(w, "search error", http.StatusInternalServerError)
 				return
-			}
-			total = ftsTotal
-			if total > 0 {
-				totalPages = (total + limit - 1) / limit
-			}
-			if totalPages > 0 && pageNum > totalPages {
-				pageNum = totalPages
-				hits, _, err = h.searchDB.QueryPage(ctx, searchQ, "", limit, (pageNum-1)*limit)
-				if err != nil {
-					http.Error(w, "search error", http.StatusInternalServerError)
-					return
-				}
 			}
 			ids := make([]string, 0, len(hits))
 			snips := make(map[string]string, len(hits))
@@ -320,12 +332,36 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 				ids = append(ids, hit.ArticleID)
 				snips[hit.ArticleID] = hit.Snippet
 			}
-			arts, err := h.metaDB.GetArticlesByIDs(ctx, ids)
+			// Preserve BM25 relevance order while filtering out low_value unless requested.
+			hydrated, err := h.metaDB.GetArticlesByIDs(ctx, ids)
 			if err != nil {
 				http.Error(w, "search error", http.StatusInternalServerError)
 				return
 			}
-			for _, a := range arts {
+			filtered := make([]meta.Article, 0, len(hydrated))
+			for _, a := range hydrated {
+				if !includeLowValue && a.TriageStatus == "low_value" {
+					hiddenLowValue++
+					continue
+				}
+				filtered = append(filtered, a)
+			}
+			total = len(filtered)
+			if total > 0 {
+				totalPages = (total + limit - 1) / limit
+			}
+			if totalPages > 0 && pageNum > totalPages {
+				pageNum = totalPages
+			}
+			start := (pageNum - 1) * limit
+			if start > total {
+				start = total
+			}
+			end := start + limit
+			if end > total {
+				end = total
+			}
+			for _, a := range filtered[start:end] {
 				items = append(items, SearchItem{
 					Article: a,
 					Snippet: template.HTML(sanitizeSnippetHTML(snips[a.ID])),
@@ -374,6 +410,9 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 		case view == "needs_manual":
 			f.NeedsManual = true
 			heading = "抓取异常待处理"
+		case view == "low_value":
+			f.TriageStatus = "low_value"
+			heading = "不重要"
 		}
 		page, err := h.metaDB.ListArticles(ctx, f)
 		if err != nil {
@@ -437,17 +476,43 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 		return "/?" + sp.Encode()
 	}
 
+	if len(items) > 0 {
+		ids := make([]string, 0, len(items))
+		for _, it := range items {
+			ids = append(ids, it.Article.ID)
+		}
+		coverMap, cErr := h.metaDB.ListArticleCoverBlobs(ctx, ids)
+		if cErr != nil {
+			h.logger.Warn("list home cover blobs failed", "err", cErr)
+		} else {
+			for i := range items {
+				items[i].CoverURL = coverMap[items[i].Article.ID]
+			}
+		}
+	}
+
+	includeLowParams := r.URL.Query()
+	includeLowParams.Set("include_low_value", "1")
+	includeLowParams.Del("page")
+	includeLowParams.Del("cursor")
+	includeLowParams.Del("msg")
+	includeLowParams.Del("err")
+	includeLowURL := "/?" + includeLowParams.Encode()
+
 	h.exec(w, "list.html", map[string]any{
-		"Title":            heading + " · 芸阁",
-		"Sidebar":          sidebar,
-		"Heading":          heading,
-		"ActiveView":       view,
-		"SiteID":           siteID,
-		"CollectionID":     colID,
-		"Tag":              tag,
-		"SearchQ":          searchQ,
-		"ClearSearchURL":   clearSearchURL,
-		"Engine":           engine,
+		"Title":               heading + " · 芸阁",
+		"Sidebar":             sidebar,
+		"Heading":             heading,
+		"ActiveView":          view,
+		"SiteID":              siteID,
+		"CollectionID":        colID,
+		"Tag":                 tag,
+		"SearchQ":             searchQ,
+		"ClearSearchURL":      clearSearchURL,
+		"IncludeLowValue":     includeLowValue,
+		"HiddenLowValueCount": hiddenLowValue,
+		"IncludeLowValueURL":  includeLowURL,
+		"Engine":              engine,
 		"Items":            items,
 		"Total":            total,
 		"Page":             pageNum,
@@ -507,6 +572,8 @@ func (h *Handler) SiteHomePage(w http.ResponseWriter, r *http.Request) {
 		f.IsStarred = &b
 	} else if filter == "unread" {
 		f.ReadStatus = "unread"
+	} else if filter == "low_value" {
+		f.TriageStatus = "low_value"
 	}
 
 	var page meta.ArticleListPage
@@ -531,9 +598,17 @@ func (h *Handler) SiteHomePage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	yearCounts, err := h.metaDB.ListSiteYears(ctx, site.ID)
+	yearTriage := "normal"
+	if filter == "low_value" {
+		yearTriage = "low_value"
+	}
+	yearCounts, err := h.metaDB.ListSiteYears(ctx, site.ID, yearTriage)
 	if err != nil {
 		h.logger.Warn("list site years failed", "site_id", site.ID, "err", err)
+	}
+	lowValueCount, err := h.metaDB.CountSiteLowValueArticles(ctx, site.ID)
+	if err != nil {
+		h.logger.Warn("count site low_value articles failed", "site_id", site.ID, "err", err)
 	}
 
 	// Group articles by publication year (fallback created_at).
@@ -617,19 +692,36 @@ func (h *Handler) SiteHomePage(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
+	var coverMap map[string]string
+	if len(page.Items) > 0 {
+		ids := make([]string, 0, len(page.Items))
+		for _, a := range page.Items {
+			ids = append(ids, a.ID)
+		}
+		var cErr error
+		coverMap, cErr = h.metaDB.ListArticleCoverBlobs(ctx, ids)
+		if cErr != nil {
+			h.logger.Warn("list site cover blobs failed", "site_id", site.ID, "err", cErr)
+			coverMap = nil
+		}
+	}
+
 	h.exec(w, "site_home.html", map[string]any{
 		"Title":            site.Title + " · 芸阁",
 		"Sidebar":          sidebar,
 		"Site":             site,
 		"Groups":           groups,
 		"Years":            years,
+		"CoverMap":         coverMap,
 		"YearCounts":       yearCounts,
 		"YearTabs":         yearTabs,
 		"YearURLAll":       buildSiteFilterURL(filter, ""),
-		"FilterURLAll":     buildSiteFilterURL("", year),
-		"FilterURLStarred": buildSiteFilterURL("starred", year),
-		"FilterURLUnread":  buildSiteFilterURL("unread", year),
-		"ActiveYear":       year,
+		"FilterURLAll":      buildSiteFilterURL("", year),
+		"FilterURLStarred":  buildSiteFilterURL("starred", year),
+		"FilterURLUnread":   buildSiteFilterURL("unread", year),
+		"FilterURLLowValue": buildSiteFilterURL("low_value", year),
+		"LowValueCount":     lowValueCount,
+		"ActiveYear":        year,
 		"Total":          page.Total,
 		"Page":           page.Page,
 		"TotalPages":     page.TotalPages,
@@ -962,11 +1054,29 @@ func (h *Handler) ArticlePage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	backURL := safeBackURL(r.URL.Query().Get("back"), "/")
+
 	rawMD, err := vault.ReadArticleFile(h.vaultDir, art.VaultRelPath, "article.md")
 	if err != nil {
 		h.logger.Warn("ui read article.md failed", "article_id", id, "err", err)
 	}
-	renderedHTML, toc, err := RenderMarkdown(string(rawMD), art.ID, art.Title)
+	renderRes, err := RenderMarkdownWithOptions(string(rawMD), RenderOptions{
+		ArticleID:    art.ID,
+		ArticleTitle: art.Title,
+		BackQuery:    backURL,
+		ResolveLinks: func(hashes []string) map[string]ArticleLinkTarget {
+			found, lErr := h.metaDB.LookupArticleLinksByURLHashes(ctx, hashes)
+			if lErr != nil {
+				h.logger.Warn("lookup internal article links failed", "article_id", art.ID, "err", lErr)
+				return nil
+			}
+			out := make(map[string]ArticleLinkTarget, len(found))
+			for hash, target := range found {
+				out[hash] = ArticleLinkTarget{ID: target.ID, Title: target.Title}
+			}
+			return out
+		},
+	})
 	if err != nil {
 		h.logger.Error("ui render markdown failed", "article_id", id, "err", err)
 		http.Error(w, "render error", http.StatusInternalServerError)
@@ -983,7 +1093,12 @@ func (h *Handler) ArticlePage(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		h.logger.Warn("list collections for article sidebar failed", "err", err)
 	}
-	backURL := safeBackURL(r.URL.Query().Get("back"), "/")
+	siteWatchEnabled := false
+	if site, sErr := h.metaDB.GetSite(ctx, art.SiteID); sErr == nil {
+		siteWatchEnabled = site.WatchEnabled
+	} else {
+		h.logger.Warn("load site for watch hint failed", "site_id", art.SiteID, "err", sErr)
+	}
 	sameSite := strings.HasPrefix(backURL, "/sites/")
 	sortBy := "archived"
 	if bu, bErr := url.Parse(backURL); bErr == nil {
@@ -1008,20 +1123,22 @@ func (h *Handler) ArticlePage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	h.exec(w, "article.html", map[string]any{
-		"Title":           art.Title + " · 芸阁",
-		"Sidebar":         sidebar,
-		"Article":         art,
-		"BodyHTML":        renderedHTML,
-		"NoteHTML":        noteHTML,
-		"TOC":             toc,
-		"CleanURL":        "/vault/clean/" + art.ID + "/a/b/clean.html",
-		"Collections":     allCols,
-		"RendererEnabled": h.pipeline != nil && h.pipeline.RendererEnabled(),
-		"BackURL":         backURL,
-		"BackQuery":       backURL,
-		"PrevArticle":     prevArt,
-		"NextArticle":     nextArt,
-		"Flash":           strings.TrimSpace(r.URL.Query().Get("msg")),
+		"Title":             art.Title + " · 芸阁",
+		"Sidebar":           sidebar,
+		"Article":           art,
+		"BodyHTML":          renderRes.HTML,
+		"NoteHTML":          noteHTML,
+		"TOC":               renderRes.TOC,
+		"InternalLinkCount": renderRes.InternalLinkCount,
+		"CleanURL":          "/vault/clean/" + art.ID + "/a/b/clean.html",
+		"Collections":       allCols,
+		"SiteWatchEnabled":  siteWatchEnabled,
+		"RendererEnabled":   h.pipeline != nil && h.pipeline.RendererEnabled(),
+		"BackURL":           backURL,
+		"BackQuery":         backURL,
+		"PrevArticle":       prevArt,
+		"NextArticle":       nextArt,
+		"Flash":             strings.TrimSpace(r.URL.Query().Get("msg")),
 	})
 }
 
@@ -1391,12 +1508,17 @@ func (h *Handler) SitesPage(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		h.logger.Warn("list collections failed", "err", err)
 	}
+	triageRules, err := h.metaDB.ListTriageRules(ctx)
+	if err != nil {
+		h.logger.Warn("list triage rules failed", "err", err)
+	}
 	h.exec(w, "sites.html", map[string]any{
 		"Title":       "博主与合集管理 · 芸阁",
 		"Sidebar":     sidebar,
 		"Groups":      groups,
 		"Sites":       sites,
 		"Collections": cols,
+		"TriageRules": triageRules,
 		"Flash":       strings.TrimSpace(r.URL.Query().Get("msg")),
 		"FlashError":  strings.TrimSpace(r.URL.Query().Get("err")),
 	})
@@ -1457,9 +1579,9 @@ func (h *Handler) UpdateGroupSubmit(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) DeleteGroupSubmit(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var affected []meta.Site
-	if sites, err := h.metaDB.ListSites(r.Context(), "tracked"); err == nil {
+	if sites, err := h.metaDB.ListSites(r.Context(), ""); err == nil {
 		for _, s := range sites {
-			if s.GroupID == id {
+			if s.GroupID == id && (s.Mode == "tracked" || s.WatchEnabled) {
 				affected = append(affected, s)
 			}
 		}
@@ -1522,13 +1644,13 @@ func (h *Handler) DeleteSiteSubmit(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) syncGroupSitesMeta(ctx context.Context, groupID, groupName, groupIcon string) {
-	sites, err := h.metaDB.ListSites(ctx, "tracked")
+	sites, err := h.metaDB.ListSites(ctx, "")
 	if err != nil {
-		h.logger.Warn("list tracked sites for group sync failed", "group_id", groupID, "err", err)
+		h.logger.Warn("list sites for group sync failed", "group_id", groupID, "err", err)
 		return
 	}
 	for _, s := range sites {
-		if s.GroupID != groupID {
+		if s.GroupID != groupID || (s.Mode != "tracked" && !s.WatchEnabled) {
 			continue
 		}
 		if err := vault.SyncSiteMeta(h.vaultDir, s, groupName, groupIcon); err != nil {
@@ -1542,10 +1664,11 @@ func (h *Handler) listCollectionArticleIDs(ctx context.Context, collectionID str
 	ct, cid := "", ""
 	for {
 		page, err := h.metaDB.ListArticles(ctx, meta.ArticleFilter{
-			CollectionID: collectionID,
-			CursorTime:   ct,
-			CursorID:     cid,
-			Limit:        100,
+			CollectionID:    collectionID,
+			IncludeLowValue: true,
+			CursorTime:      ct,
+			CursorID:        cid,
+			Limit:           100,
 		})
 		if err != nil {
 			return ids, err
@@ -1623,12 +1746,27 @@ func (h *Handler) UpdateSiteSubmit(w http.ResponseWriter, r *http.Request) {
 	if _, ok := r.Form["content_selector"]; ok {
 		cfg.ContentSelector = strings.TrimSpace(r.FormValue("content_selector"))
 	}
+	watchEnabled := r.FormValue("watch_enabled") == "1"
+	watchInterval := existing.WatchIntervalHours
+	if watchInterval <= 0 {
+		watchInterval = 24
+	}
+	if rawInt := strings.TrimSpace(r.FormValue("watch_interval_hours")); rawInt != "" {
+		iv, pErr := strconv.Atoi(rawInt)
+		if pErr != nil || iv < 1 || iv > 720 {
+			http.Redirect(w, r, "/manage?err="+urlQueryEscape("巡检周期必须是 1 到 720 之间的整数（小时）"), http.StatusSeeOther)
+			return
+		}
+		watchInterval = iv
+	}
 
 	updated, err := h.metaDB.UpdateSite(r.Context(), id, meta.SitePatch{
-		Title:   &title,
-		Mode:    &mode,
-		GroupID: &groupID,
-		Config:  &cfg,
+		Title:              &title,
+		Mode:               &mode,
+		GroupID:            &groupID,
+		Config:             &cfg,
+		WatchEnabled:       &watchEnabled,
+		WatchIntervalHours: &watchInterval,
 	})
 	if err != nil {
 		http.Redirect(w, r, "/manage?msg="+urlQueryEscape("更新站点失败："+err.Error()), http.StatusSeeOther)
@@ -1648,6 +1786,339 @@ func (h *Handler) UpdateSiteSubmit(w http.ResponseWriter, r *http.Request) {
 		ret = "/manage"
 	}
 	http.Redirect(w, r, ret+"?msg="+urlQueryEscape("已更新博主设置"), http.StatusSeeOther)
+}
+
+// CreateTriageRuleSubmit handles POST /manage/triage/rules.
+func (h *Handler) CreateTriageRuleSubmit(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		http.Redirect(w, r, "/manage?err="+urlQueryEscape("表单解析失败"), http.StatusSeeOther)
+		return
+	}
+	name := strings.TrimSpace(r.FormValue("name"))
+	category := strings.TrimSpace(r.FormValue("category"))
+	if category == "" {
+		category = "custom"
+	}
+	scopeHost := strings.TrimSpace(r.FormValue("scope_host"))
+	matchMode := strings.TrimSpace(r.FormValue("match_mode"))
+	if matchMode == "" {
+		matchMode = "any"
+	}
+	var conds []meta.TriageCondition
+	if val1 := strings.TrimSpace(r.FormValue("cond1_value")); val1 != "" {
+		conds = append(conds, meta.TriageCondition{
+			Field:    strings.TrimSpace(r.FormValue("cond1_field")),
+			Operator: strings.TrimSpace(r.FormValue("cond1_op")),
+			Value:    val1,
+		})
+	}
+	if val2 := strings.TrimSpace(r.FormValue("cond2_value")); val2 != "" {
+		conds = append(conds, meta.TriageCondition{
+			Field:    strings.TrimSpace(r.FormValue("cond2_field")),
+			Operator: strings.TrimSpace(r.FormValue("cond2_op")),
+			Value:    val2,
+		})
+	}
+	rule := meta.TriageRule{
+		Name:       name,
+		Category:   category,
+		Enabled:    true,
+		Priority:   50,
+		ScopeHost:  scopeHost,
+		MatchMode:  matchMode,
+		Conditions: conds,
+		Action:     "mark_low_value",
+	}
+	if err := triage.ValidateRule(rule); err != nil {
+		http.Redirect(w, r, "/manage?err="+urlQueryEscape("规则校验失败："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	if _, err := h.metaDB.CreateTriageRule(r.Context(), rule); err != nil {
+		http.Redirect(w, r, "/manage?err="+urlQueryEscape("创建规则失败："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	if err := h.syncTriageRulesVault(r.Context()); err != nil {
+		h.logger.Error("ui sync vault triage_rules.json failed after create", "err", err)
+		http.Redirect(w, r, "/manage?err="+urlQueryEscape("规则已入库，但同步 vault 失败："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, "/manage?msg="+urlQueryEscape("已创建分拣规则："+rule.Name), http.StatusSeeOther)
+}
+
+// ToggleTriageRuleSubmit handles POST /manage/triage/rules/{id}/toggle.
+func (h *Handler) ToggleTriageRuleSubmit(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	rule, err := h.metaDB.GetTriageRule(r.Context(), id)
+	if err != nil {
+		http.Redirect(w, r, "/manage?err="+urlQueryEscape("规则不存在"), http.StatusSeeOther)
+		return
+	}
+	next := !rule.Enabled
+	if _, err := h.metaDB.UpdateTriageRule(r.Context(), id, meta.TriageRulePatch{Enabled: &next}); err != nil {
+		http.Redirect(w, r, "/manage?err="+urlQueryEscape("切换规则失败："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	if err := h.syncTriageRulesVault(r.Context()); err != nil {
+		h.logger.Error("ui sync vault triage_rules.json failed after toggle", "err", err)
+		http.Redirect(w, r, "/manage?err="+urlQueryEscape("规则已切换，但同步 vault 失败："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	label := "已停用规则："
+	if next {
+		label = "已启用规则："
+	}
+	http.Redirect(w, r, "/manage?msg="+urlQueryEscape(label+rule.Name), http.StatusSeeOther)
+}
+
+// DeleteTriageRuleSubmit handles POST /manage/triage/rules/{id}/delete.
+func (h *Handler) DeleteTriageRuleSubmit(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := h.metaDB.DeleteTriageRule(r.Context(), id); err != nil {
+		http.Redirect(w, r, "/manage?err="+urlQueryEscape("删除规则失败："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	if err := h.syncTriageRulesVault(r.Context()); err != nil {
+		h.logger.Error("ui sync vault triage_rules.json failed after delete", "err", err)
+		http.Redirect(w, r, "/manage?err="+urlQueryEscape("规则已删除，但同步 vault 失败："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, "/manage?msg="+urlQueryEscape("已删除自定义规则"), http.StatusSeeOther)
+}
+
+// RescanTriageSubmit handles POST /manage/triage/rescan applying active rules to non-manual articles.
+func (h *Handler) RescanTriageSubmit(w http.ResponseWriter, r *http.Request) {
+	res, err := triage.RescanLibrary(r.Context(), h.metaDB, h.vaultDir, false, h.logger)
+	if err != nil {
+		http.Redirect(w, r, "/manage?err="+urlQueryEscape("存量重扫失败："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	msg := fmt.Sprintf("已完成存量重扫：扫描 %d 篇，命中 %d 篇，新增移入不重要 %d 篇，恢复正常 %d 篇",
+		res.Scanned, res.Matched, res.NewlyLowValue, res.RestoredNormal)
+	http.Redirect(w, r, "/manage?msg="+urlQueryEscape(msg), http.StatusSeeOther)
+}
+
+func (h *Handler) syncTriageRulesVault(ctx context.Context) error {
+	return triage.SyncTriageRulesFromDB(ctx, h.metaDB, h.vaultDir)
+}
+
+// ArticleHistoryPage renders the IntelliJ-style Git Diff workbench for an article.
+func (h *Handler) ArticleHistoryPage(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := r.PathValue("id")
+	art, err := h.metaDB.GetArticle(ctx, id)
+	if errors.Is(err, meta.ErrNotFound) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	revs, err := h.metaDB.ListArticleRevisions(ctx, id)
+	if err != nil {
+		h.logger.Error("list revisions for history page failed", "article_id", id, "err", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	sidebar, err := h.buildSidebar(ctx, "", art.SiteID, "", "")
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+
+	q := r.URL.Query()
+	backURL := safeBackURL(q.Get("back"), "/articles/"+art.ID)
+	ignoreWS := q.Get("ignore_ws") == "1"
+	mode := strings.TrimSpace(q.Get("mode"))
+	if mode != "unified" && mode != "preview" {
+		mode = "side"
+	}
+	fromSpec := strings.TrimSpace(q.Get("from"))
+	toSpec := strings.TrimSpace(q.Get("to"))
+	if toSpec == "" {
+		toSpec = "current"
+	}
+	if fromSpec == "" && len(revs) > 0 {
+		fromSpec = strconv.Itoa(revs[0].RevNo)
+	}
+
+	readVersion := func(spec string) (title, fullMD, body string, found bool, rErr error) {
+		if spec == "" {
+			return "", "", "", false, nil
+		}
+		if spec == "current" {
+			raw, err := vault.ReadArticleFile(h.vaultDir, art.VaultRelPath, "article.md")
+			if err != nil {
+				return art.Title, "", "", false, err
+			}
+			s := string(raw)
+			return art.Title, s, vault.StripFrontmatter(s), true, nil
+		}
+		revNo, pErr := strconv.Atoi(spec)
+		if pErr != nil || revNo <= 0 {
+			return "", "", "", false, fmt.Errorf("invalid revision %q", spec)
+		}
+		revMeta, gErr := h.metaDB.GetArticleRevision(ctx, art.ID, revNo)
+		if gErr != nil {
+			return "", "", "", false, gErr
+		}
+		snap, sErr := vault.ReadRevisionSnapshot(h.vaultDir, art.VaultRelPath, revMeta.SnapshotFile, revNo)
+		if sErr != nil {
+			return "", "", "", false, sErr
+		}
+		return snap.Title, snap.ArticleMD, vault.StripFrontmatter(snap.ArticleMD), true, nil
+	}
+
+	var diffRes diff.Result
+	var fromTitle, toTitle, fromFullMD string
+	var previewHTML template.HTML
+	fromRevNo := 0
+	diffValid := len(revs) == 0
+	flashErr := strings.TrimSpace(q.Get("err"))
+
+	if toSpec != "current" {
+		if n, pErr := strconv.Atoi(toSpec); pErr != nil || n <= 0 {
+			if flashErr == "" {
+				flashErr = fmt.Sprintf("目标版本号无效：%s", toSpec)
+			}
+			toSpec = "current"
+		}
+	}
+
+	if fromSpec != "" {
+		ft, fmd, fbody, fok, fErr := readVersion(fromSpec)
+		if fErr != nil {
+			h.logger.Warn("history read from revision failed", "article_id", id, "from", fromSpec, "err", fErr)
+			if flashErr == "" {
+				flashErr = fmt.Sprintf("所选旧版本 #%s 不存在或无法读取", fromSpec)
+			}
+		} else if fok {
+			fromTitle = ft
+			fromFullMD = fmd
+			if n, pErr := strconv.Atoi(fromSpec); pErr == nil && n > 0 {
+				fromRevNo = n
+			}
+		}
+		tt, _, tbody, tok, tErr := readVersion(toSpec)
+		if tErr != nil {
+			h.logger.Warn("history read to revision failed", "article_id", id, "to", toSpec, "err", tErr)
+			if flashErr == "" {
+				flashErr = fmt.Sprintf("所选新版本 %s 不存在或无法读取", toSpec)
+			}
+		} else if tok {
+			toTitle = tt
+		}
+		if fok && tok {
+			diffValid = true
+			diffRes = diff.Compare(fbody, tbody, diff.Options{
+				ContextLines:     3,
+				IgnoreWhitespace: ignoreWS,
+			})
+		}
+		if fok && fromFullMD != "" {
+			if rendered, _, rErr := RenderMarkdown(fromFullMD, art.ID, fromTitle); rErr == nil {
+				previewHTML = rendered
+			} else {
+				h.logger.Warn("history preview markdown render failed", "article_id", id, "from", fromSpec, "err", rErr)
+			}
+		}
+	}
+
+	h.exec(w, "history.html", map[string]any{
+		"Title":       "历史版本 · " + art.Title + " · 芸阁",
+		"Sidebar":     sidebar,
+		"Article":     art,
+		"Revisions":   revs,
+		"FromSpec":    fromSpec,
+		"FromRevNo":   fromRevNo,
+		"ToSpec":      toSpec,
+		"FromTitle":   fromTitle,
+		"ToTitle":     toTitle,
+		"Diff":        diffRes,
+		"DiffValid":   diffValid,
+		"PreviewHTML": previewHTML,
+		"Mode":        mode,
+		"IgnoreWS":    ignoreWS,
+		"BackURL":     backURL,
+		"Flash":       strings.TrimSpace(q.Get("msg")),
+		"FlashError":  flashErr,
+	})
+}
+
+// DownloadRevisionMarkdown handles GET /articles/{id}/revisions/{rev_no}/download.
+func (h *Handler) DownloadRevisionMarkdown(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := r.PathValue("id")
+	art, err := h.metaDB.GetArticle(ctx, id)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	revNo, err := strconv.Atoi(r.PathValue("rev_no"))
+	if err != nil || revNo <= 0 {
+		http.Error(w, "invalid revision number", http.StatusBadRequest)
+		return
+	}
+	revMeta, err := h.metaDB.GetArticleRevision(ctx, art.ID, revNo)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	snap, err := vault.ReadRevisionSnapshot(h.vaultDir, art.VaultRelPath, revMeta.SnapshotFile, revNo)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	fname := fmt.Sprintf("%s_rev%04d.md", vault.SanitizeSlug(art.Title), revNo)
+	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="revision.md"; filename*=UTF-8''%s`, url.PathEscape(fname)))
+	_, _ = w.Write([]byte(snap.ArticleMD))
+}
+
+// RestoreRevisionSubmit handles POST /articles/{id}/revisions/{rev_no}/restore.
+func (h *Handler) RestoreRevisionSubmit(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	_ = r.ParseForm()
+	backURL := safeBackURL(r.FormValue("back"), "")
+	backQ := ""
+	if backURL != "" {
+		backQ = "&back=" + urlQueryEscape(backURL)
+	}
+	revNo, err := strconv.Atoi(r.PathValue("rev_no"))
+	if err != nil || revNo <= 0 {
+		http.Redirect(w, r, "/articles/"+id+"/history?err="+urlQueryEscape("版本号无效")+backQ, http.StatusSeeOther)
+		return
+	}
+	if h.pipeline == nil {
+		http.Redirect(w, r, "/articles/"+id+"/history?err="+urlQueryEscape("管线未初始化")+backQ, http.StatusSeeOther)
+		return
+	}
+	if _, err := h.pipeline.RestoreRevision(r.Context(), id, revNo); err != nil {
+		http.Redirect(w, r, "/articles/"+id+"/history?err="+urlQueryEscape("恢复失败："+err.Error())+backQ, http.StatusSeeOther)
+		return
+	}
+	if h.runner != nil {
+		h.runner.NotifyFTS()
+	}
+	http.Redirect(w, r, "/articles/"+id+"/history?msg="+urlQueryEscape(fmt.Sprintf("已将当前版备份为新历史，并恢复版本 #%d", revNo))+backQ, http.StatusSeeOther)
+}
+
+// WatchCheckSubmit handles POST /articles/{id}/watch-check.
+func (h *Handler) WatchCheckSubmit(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	art, err := h.metaDB.GetArticle(r.Context(), id)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	if _, err := h.scheduler.Enqueue(r.Context(), "check_watch", art.CanonicalURL, art.SiteID, art.ID, queue.PriorityContentWatch); err != nil {
+		http.Redirect(w, r, "/articles/"+id+"?msg="+urlQueryEscape("入队变更检测失败："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	if h.runner != nil {
+		h.runner.NotifyJob()
+	}
+	http.Redirect(w, r, "/articles/"+id+"?msg="+urlQueryEscape("已加入正文变更检测队列"), http.StatusSeeOther)
 }
 
 func (h *Handler) buildSidebar(ctx context.Context, view, siteID, colID, tag string) (SidebarData, error) {

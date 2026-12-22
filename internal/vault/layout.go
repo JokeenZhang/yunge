@@ -40,9 +40,11 @@ type SiteMeta struct {
 	FaviconBlobSHA256 string          `json:"favicon_blob_sha256,omitempty"`
 	Mode              string          `json:"mode"`
 	SortOrder         int             `json:"sort_order"`
-	Config            meta.SiteConfig `json:"config"`
-	SyncEnabled       bool            `json:"sync_enabled"`
-	CreatedAt         string          `json:"created_at"`
+	Config             meta.SiteConfig `json:"config"`
+	SyncEnabled        bool            `json:"sync_enabled"`
+	WatchEnabled       bool            `json:"watch_enabled,omitempty"`
+	WatchIntervalHours int             `json:"watch_interval_hours,omitempty"`
+	CreatedAt          string          `json:"created_at"`
 	UpdatedAt         string          `json:"updated_at"`
 }
 
@@ -76,6 +78,9 @@ type ArticleMeta struct {
 	WordCount     int         `json:"word_count"`
 	IsStarred     bool        `json:"is_starred"`
 	ReadStatus    string      `json:"read_status"`
+	TriageStatus  string      `json:"triage_status,omitempty"`
+	TriageReason  string      `json:"triage_reason,omitempty"`
+	TriageSource  string      `json:"triage_source,omitempty"`
 	UserNote      string      `json:"user_note,omitempty"`
 	Tags          []string    `json:"tags,omitempty"`
 	Collections   []string    `json:"collections,omitempty"`
@@ -85,6 +90,9 @@ type ArticleMeta struct {
 	OriginStatus  string      `json:"origin_status"`
 	ContentSHA256 string      `json:"content_sha256"`
 	TotalSize     int64       `json:"total_size_bytes"`
+	RevisionCount int         `json:"revision_count,omitempty"`
+	LastChangedAt string      `json:"last_changed_at,omitempty"`
+	WatchEnabled  bool        `json:"watch_enabled,omitempty"`
 	Blobs         []BlobEntry `json:"blobs,omitempty"`
 	ArchivedAt    string      `json:"archived_at,omitempty"`
 	CreatedAt     string      `json:"created_at"`
@@ -285,14 +293,27 @@ func WriteArticleAtomic(vaultDir string, stageID string, relDir string, am Artic
 		return "", fmt.Errorf("create article parent dir: %w", err)
 	}
 
-	// Atomically swap existing directory on re-capture so readers never observe half-written files.
+	// Atomically swap existing directory on re-capture so readers never observe half-written files,
+	// while carrying forward any existing _revisions/ snapshots so history is never lost.
 	if _, err := os.Stat(dstDir); err == nil {
 		backupDir := filepath.Join(vaultDir, ".staging", "old_"+SanitizeSlug(stageID))
 		_ = os.RemoveAll(backupDir)
 		if err := os.Rename(dstDir, backupDir); err != nil {
 			return "", fmt.Errorf("move old article dir aside: %w", err)
 		}
+		oldRevs := filepath.Join(backupDir, revisionsDirName)
+		stagedRevs := filepath.Join(stagingDir, revisionsDirName)
+		if revInfo, revErr := os.Stat(oldRevs); revErr == nil && revInfo.IsDir() {
+			if err := os.Rename(oldRevs, stagedRevs); err != nil {
+				_ = os.Rename(backupDir, dstDir)
+				return "", fmt.Errorf("preserve existing revisions: %w", err)
+			}
+			_ = syncDir(stagingDir)
+		}
 		if err := os.Rename(stagingDir, dstDir); err != nil {
+			if _, stErr := os.Stat(stagedRevs); stErr == nil {
+				_ = os.Rename(stagedRevs, oldRevs)
+			}
 			_ = os.Rename(backupDir, dstDir)
 			return "", fmt.Errorf("rename staged article into place: %w", err)
 		}
@@ -360,22 +381,28 @@ func SyncArticleMeta(vaultDir string, a meta.Article) error {
 	}
 	am.IsStarred = a.IsStarred
 	am.ReadStatus = a.ReadStatus
+	am.TriageStatus = a.TriageStatus
+	am.TriageReason = a.TriageReason
+	am.TriageSource = a.TriageSource
 	am.UserNote = a.UserNote
 	am.Tags = a.Tags
 	am.Collections = a.CollectionNames
 	am.ArchiveStatus = a.ArchiveStatus
 	am.OriginStatus = a.OriginStatus
+	am.RevisionCount = a.RevisionCount
+	am.LastChangedAt = a.LastChangedAt
+	am.WatchEnabled = a.WatchEnabled
 	am.UpdatedAt = meta.NowRFC3339()
 
 	return writeJSONAtomic(vaultDir, metaPath, am)
 }
 
-// SyncSiteMeta atomically writes vault/sites/<site_key>/site.json for tracked sites,
-// or removes stale site.json when a site is switched back to adhoc.
+// SyncSiteMeta atomically writes vault/sites/<site_key>/site.json for tracked sites
+// or adhoc sites with site-level content watching enabled; removes stale site.json otherwise.
 func SyncSiteMeta(vaultDir string, s meta.Site, groupName, groupIcon string) error {
 	siteDir := filepath.Join(vaultDir, "sites", SanitizeSiteKey(s.SiteKey))
 	siteJSON := filepath.Join(siteDir, "site.json")
-	if s.Mode != "tracked" {
+	if s.Mode != "tracked" && !s.WatchEnabled {
 		if err := os.Remove(siteJSON); err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("remove stale site.json: %w", err)
 		}
@@ -399,9 +426,11 @@ func SyncSiteMeta(vaultDir string, s meta.Site, groupName, groupIcon string) err
 		FaviconBlobSHA256: s.FaviconBlobSHA256,
 		Mode:              s.Mode,
 		SortOrder:         s.SortOrder,
-		Config:            s.Config,
-		SyncEnabled:       s.SyncEnabled,
-		CreatedAt:         s.CreatedAt,
+		Config:             s.Config,
+		SyncEnabled:        s.SyncEnabled,
+		WatchEnabled:       s.WatchEnabled,
+		WatchIntervalHours: s.WatchIntervalHours,
+		CreatedAt:          s.CreatedAt,
 		UpdatedAt:         s.UpdatedAt,
 	}
 	return writeJSONAtomic(vaultDir, siteJSON, sm)
@@ -522,6 +551,35 @@ func DeleteEmptySiteMeta(vaultDir, siteKey string) error {
 	return nil
 }
 
+// SyncTriageRules atomically persists all triage rules to vault/triage_rules.json.
+func SyncTriageRules(vaultDir string, rules []meta.TriageRule) error {
+	if err := Init(vaultDir); err != nil {
+		return err
+	}
+	if rules == nil {
+		rules = []meta.TriageRule{}
+	}
+	dst := filepath.Join(vaultDir, "triage_rules.json")
+	return writeJSONAtomic(vaultDir, dst, rules)
+}
+
+// ReadTriageRules loads persisted triage rules from vault/triage_rules.json (nil if absent).
+func ReadTriageRules(vaultDir string) ([]meta.TriageRule, error) {
+	path := filepath.Join(vaultDir, "triage_rules.json")
+	raw, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read triage_rules.json: %w", err)
+	}
+	var rules []meta.TriageRule
+	if err := json.Unmarshal(raw, &rules); err != nil {
+		return nil, fmt.Errorf("parse triage_rules.json: %w", err)
+	}
+	return rules, nil
+}
+
 func writeJSONAtomic(vaultDir, dstPath string, v any) error {
 	b, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
@@ -564,6 +622,7 @@ func writeJSONAtomic(vaultDir, dstPath string, v any) error {
 		return err
 	}
 	cleanup = false
+	_ = syncDir(filepath.Dir(dstPath))
 	return nil
 }
 

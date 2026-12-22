@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func openTestDB(t *testing.T) *DB {
@@ -314,5 +315,527 @@ func TestArticleNumberedPaginationAndAdjacent(t *testing.T) {
 	}
 	if prev == nil || prev.ID != arts[2].ID || next == nil || next.ID != arts[0].ID {
 		t.Fatalf("unexpected neighbors: prev=%v next=%v", prev, next)
+	}
+}
+
+func TestListArticleCoverBlobsAndLookupLinks(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+
+	emptyCovers, err := db.ListArticleCoverBlobs(ctx, nil)
+	if err != nil || len(emptyCovers) != 0 {
+		t.Fatalf("expected empty cover map, got %v err=%v", emptyCovers, err)
+	}
+	emptyLinks, err := db.LookupArticleLinksByURLHashes(ctx, nil)
+	if err != nil || len(emptyLinks) != 0 {
+		t.Fatalf("expected empty link map, got %v err=%v", emptyLinks, err)
+	}
+
+	siteA, err := db.UpsertSite(ctx, Site{
+		SiteKey: "alpha.example.com",
+		Host:    "alpha.example.com",
+		Title:   "Alpha",
+		BaseURL: "https://alpha.example.com",
+		Mode:    "tracked",
+	})
+	if err != nil {
+		t.Fatalf("upsert siteA: %v", err)
+	}
+	siteB, err := db.UpsertSite(ctx, Site{
+		SiteKey: "beta.example.com",
+		Host:    "beta.example.com",
+		Title:   "Beta",
+		BaseURL: "https://beta.example.com",
+		Mode:    "adhoc",
+	})
+	if err != nil {
+		t.Fatalf("upsert siteB: %v", err)
+	}
+
+	art1, err := db.UpsertArticle(ctx, Article{
+		SiteID:        siteA.ID,
+		OriginalURL:   "https://alpha.example.com/post-1",
+		CanonicalURL:  "https://alpha.example.com/post-1",
+		URLHash:       "hash-alpha-1",
+		Title:         "Alpha Post 1",
+		ArchiveStatus: "archived",
+	})
+	if err != nil {
+		t.Fatalf("upsert art1: %v", err)
+	}
+	art2, err := db.UpsertArticle(ctx, Article{
+		SiteID:        siteB.ID,
+		OriginalURL:   "https://beta.example.com/post-2",
+		CanonicalURL:  "https://beta.example.com/post-2",
+		URLHash:       "hash-beta-2",
+		Title:         "Beta Post 2",
+		ArchiveStatus: "archived",
+	})
+	if err != nil {
+		t.Fatalf("upsert art2: %v", err)
+	}
+
+	svgSHA := "1111111111111111111111111111111111111111111111111111111111111111"
+	iconSHA := "2222222222222222222222222222222222222222222222222222222222222222"
+	heroSHA := "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890"
+	for _, b := range []Blob{
+		{SHA256: svgSHA, MimeType: "image/svg+xml", Ext: "svg", SizeBytes: 100, OrigBytes: 100, Width: 500, Height: 400},
+		{SHA256: iconSHA, MimeType: "image/png", Ext: "png", SizeBytes: 200, OrigBytes: 200, Width: 64, Height: 64},
+		{SHA256: heroSHA, MimeType: "image/webp", Ext: "webp", SizeBytes: 4096, OrigBytes: 8192, Width: 800, Height: 450},
+	} {
+		if err := db.UpsertBlob(ctx, b, ""); err != nil {
+			t.Fatalf("upsert blob %s: %v", b.SHA256, err)
+		}
+	}
+	if err := db.ReplaceArticleBlobs(ctx, art1.ID, []ArticleBlobRef{
+		{ArticleID: art1.ID, BlobSHA256: svgSHA, OriginalURL: "https://alpha.example.com/a.svg"},
+		{ArticleID: art1.ID, BlobSHA256: iconSHA, OriginalURL: "https://alpha.example.com/i.png"},
+		{ArticleID: art1.ID, BlobSHA256: heroSHA, OriginalURL: "https://alpha.example.com/hero.webp"},
+	}); err != nil {
+		t.Fatalf("replace art1 blobs: %v", err)
+	}
+
+	covers, err := db.ListArticleCoverBlobs(ctx, []string{art1.ID, art2.ID, art1.ID})
+	if err != nil {
+		t.Fatalf("list covers: %v", err)
+	}
+	wantCover := "/vault/_blobs/ab/cd/" + heroSHA + ".webp"
+	if covers[art1.ID] != wantCover {
+		t.Fatalf("expected hero cover %q, got %q", wantCover, covers[art1.ID])
+	}
+	if _, hasArt2 := covers[art2.ID]; hasArt2 {
+		t.Fatalf("expected no cover for art2 without blobs")
+	}
+
+	links, err := db.LookupArticleLinksByURLHashes(ctx, []string{"hash-alpha-1", "hash-beta-2", "hash-missing", "hash-beta-2"})
+	if err != nil {
+		t.Fatalf("lookup links: %v", err)
+	}
+	if len(links) != 2 {
+		t.Fatalf("expected 2 matched links, got %d: %+v", len(links), links)
+	}
+	if links["hash-alpha-1"].ID != art1.ID || links["hash-alpha-1"].SiteID != siteA.ID {
+		t.Fatalf("unexpected alpha link target: %+v", links["hash-alpha-1"])
+	}
+	if links["hash-beta-2"].ID != art2.ID || links["hash-beta-2"].SiteID != siteB.ID {
+		t.Fatalf("unexpected beta link target: %+v", links["hash-beta-2"])
+	}
+}
+
+func TestTriageSchemaDefaultsLockAndStarRestore(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+
+	rules, err := db.ListTriageRules(ctx)
+	if err != nil {
+		t.Fatalf("list rules: %v", err)
+	}
+	if len(rules) != 3 {
+		t.Fatalf("expected 3 seeded builtin rules, got %d", len(rules))
+	}
+	if err := db.DeleteTriageRule(ctx, rules[0].ID); err == nil {
+		t.Fatalf("expected deleting builtin rule rejected")
+	}
+
+	custom, err := db.CreateTriageRule(ctx, TriageRule{
+		Name:       "测试自定义",
+		Enabled:    true,
+		ScopeHost:  "Example.COM",
+		MatchMode:  "any",
+		Conditions: []TriageCondition{{Field: "title", Operator: "contains", Value: "周报"}},
+	})
+	if err != nil {
+		t.Fatalf("create custom rule: %v", err)
+	}
+	if custom.ScopeHost != "example.com" || custom.Builtin {
+		t.Fatalf("unexpected custom rule: %+v", custom)
+	}
+
+	site, err := db.UpsertSite(ctx, Site{
+		SiteKey: "triage.example.com",
+		Host:    "triage.example.com",
+		Title:   "Triage Blog",
+		BaseURL: "https://triage.example.com",
+		Mode:    "tracked",
+	})
+	if err != nil {
+		t.Fatalf("upsert site: %v", err)
+	}
+
+	normal, err := db.UpsertArticle(ctx, Article{
+		SiteID:        site.ID,
+		OriginalURL:   "https://triage.example.com/normal",
+		CanonicalURL:  "https://triage.example.com/normal",
+		URLHash:       "tr-normal",
+		Title:         "Normal Post",
+		PublishedAt:   "2025-10-01T00:00:00Z",
+		ArchiveStatus: "archived",
+	})
+	if err != nil {
+		t.Fatalf("upsert normal: %v", err)
+	}
+	low, err := db.UpsertArticle(ctx, Article{
+		SiteID:        site.ID,
+		OriginalURL:   "https://triage.example.com/about",
+		CanonicalURL:  "https://triage.example.com/about",
+		URLHash:       "tr-low",
+		Title:         "关于我们",
+		PublishedAt:   "2025-10-02T00:00:00Z",
+		TriageStatus:  "low_value",
+		TriageReason:  "about_page",
+		TriageSource:  "auto",
+		ArchiveStatus: "archived",
+	})
+	if err != nil {
+		t.Fatalf("upsert low: %v", err)
+	}
+
+	// Default list hides low_value.
+	defPage, err := db.ListArticles(ctx, ArticleFilter{Limit: 20})
+	if err != nil || defPage.Total != 1 || defPage.Items[0].ID != normal.ID {
+		t.Fatalf("expected only normal article in default list, got %+v err=%v", defPage, err)
+	}
+	lowPage, err := db.ListArticles(ctx, ArticleFilter{TriageStatus: "low_value", Limit: 20})
+	if err != nil || lowPage.Total != 1 || lowPage.Items[0].ID != low.ID {
+		t.Fatalf("expected only low_value article in low_value list, got %+v err=%v", lowPage, err)
+	}
+	allPage, err := db.ListArticles(ctx, ArticleFilter{TriageStatus: "all", Limit: 20})
+	if err != nil || allPage.Total != 2 {
+		t.Fatalf("expected both articles for triage_status=all, got %+v err=%v", allPage, err)
+	}
+	vc, err := db.GetViewCounts(ctx)
+	if err != nil || vc.All != 1 || vc.LowValue != 1 {
+		t.Fatalf("unexpected view counts: %+v err=%v", vc, err)
+	}
+
+	// Manually restore low -> normal (locked manual).
+	normStr := "normal"
+	restored, err := db.UpdateArticle(ctx, low.ID, ArticlePatch{TriageStatus: &normStr})
+	if err != nil || restored.TriageStatus != "normal" || restored.TriageSource != "manual" || restored.TriageReason != "" {
+		t.Fatalf("unexpected manual restore: %+v err=%v", restored, err)
+	}
+
+	// UpsertArticle trying to re-mark as low_value auto must NOT overwrite manual lock.
+	afterUpsert, err := db.UpsertArticle(ctx, Article{
+		SiteID:        site.ID,
+		OriginalURL:   "https://triage.example.com/about",
+		CanonicalURL:  "https://triage.example.com/about",
+		URLHash:       "tr-low",
+		Title:         "关于我们",
+		TriageStatus:  "low_value",
+		TriageReason:  "about_page",
+		TriageSource:  "auto",
+		ArchiveStatus: "archived",
+	})
+	if err != nil || afterUpsert.TriageStatus != "normal" || afterUpsert.TriageSource != "manual" {
+		t.Fatalf("upsert overwrote manual triage lock: %+v err=%v", afterUpsert, err)
+	}
+
+	// Manual lock must also reject conditional auto-triage updates.
+	if _, applied, err := db.UpdateArticleTriageIfNotManual(ctx, low.ID, "low_value", "about_page", "auto"); err != nil || applied {
+		t.Fatalf("expected conditional auto update skipped for manual lock, applied=%v err=%v", applied, err)
+	}
+
+	// Starring a low_value article automatically restores it to normal (manual).
+	lowStr := "low_value"
+	_, _ = db.UpdateArticle(ctx, normal.ID, ArticlePatch{TriageStatus: &lowStr})
+	starOn := true
+	starred, err := db.UpdateArticle(ctx, normal.ID, ArticlePatch{IsStarred: &starOn})
+	if err != nil || !starred.IsStarred || starred.TriageStatus != "normal" || starred.TriageSource != "manual" {
+		t.Fatalf("expected star to restore low_value to normal(manual), got %+v err=%v", starred, err)
+	}
+
+	if err := db.DeleteTriageRule(ctx, custom.ID); err != nil {
+		t.Fatalf("delete custom rule: %v", err)
+	}
+}
+
+func TestRevisionsAndWatchScheduling(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+
+	siteWatch, err := db.UpsertSite(ctx, Site{
+		SiteKey: "watch.example.com",
+		Host:    "watch.example.com",
+		Title:   "Watched Site",
+		BaseURL: "https://watch.example.com",
+		Mode:    "tracked",
+	})
+	if err != nil {
+		t.Fatalf("upsert watched site: %v", err)
+	}
+	on := true
+	iv := 6
+	siteWatch, err = db.UpdateSite(ctx, siteWatch.ID, SitePatch{
+		WatchEnabled:       &on,
+		WatchIntervalHours: &iv,
+	})
+	if err != nil || !siteWatch.WatchEnabled || siteWatch.WatchIntervalHours != 6 {
+		t.Fatalf("expected watch enabled interval=6, got %+v err=%v", siteWatch, err)
+	}
+
+	siteOff, err := db.UpsertSite(ctx, Site{
+		SiteKey: "quiet.example.com",
+		Host:    "quiet.example.com",
+		Title:   "Quiet Site",
+		BaseURL: "https://quiet.example.com",
+		Mode:    "adhoc",
+	})
+	if err != nil {
+		t.Fatalf("upsert quiet site: %v", err)
+	}
+
+	// Inherited site-level watch article (alive, never checked -> due).
+	aSite, err := db.UpsertArticle(ctx, Article{
+		SiteID:        siteWatch.ID,
+		OriginalURL:   "https://watch.example.com/p1",
+		CanonicalURL:  "https://watch.example.com/p1",
+		URLHash:       "w-p1",
+		Title:         "Site Watched Post",
+		ArchiveStatus: "archived",
+		OriginStatus:  "alive",
+		VaultRelPath:  "sites/watch.example.com/2026/2026-12-22_wp1_post",
+	})
+	if err != nil {
+		t.Fatalf("upsert aSite: %v", err)
+	}
+	// Dead article on watched site must be skipped.
+	if _, err := db.UpsertArticle(ctx, Article{
+		SiteID:        siteWatch.ID,
+		OriginalURL:   "https://watch.example.com/dead",
+		CanonicalURL:  "https://watch.example.com/dead",
+		URLHash:       "w-dead",
+		Title:         "Dead Post",
+		ArchiveStatus: "archived",
+		OriginStatus:  "dead_404",
+	}); err != nil {
+		t.Fatalf("upsert dead: %v", err)
+	}
+	// Article-level watch enabled on a non-watched site.
+	aSingle, err := db.UpsertArticle(ctx, Article{
+		SiteID:        siteOff.ID,
+		OriginalURL:   "https://quiet.example.com/p2",
+		CanonicalURL:  "https://quiet.example.com/p2",
+		URLHash:       "w-p2",
+		Title:         "Single Watched Post",
+		ArchiveStatus: "archived",
+		OriginStatus:  "alive",
+		VaultRelPath:  "adhoc/2026/12/2026-12-22_wp2_post",
+	})
+	if err != nil {
+		t.Fatalf("upsert aSingle: %v", err)
+	}
+	aSingle, err = db.UpdateArticle(ctx, aSingle.ID, ArticlePatch{WatchEnabled: &on})
+	if err != nil || !aSingle.WatchEnabled {
+		t.Fatalf("expected article watch enabled, got %+v err=%v", aSingle, err)
+	}
+
+	// UpsertArticle must preserve watch_enabled=true even when caller sends false.
+	aSingleAgain, err := db.UpsertArticle(ctx, Article{
+		SiteID:        siteOff.ID,
+		OriginalURL:   "https://quiet.example.com/p2",
+		CanonicalURL:  "https://quiet.example.com/p2",
+		URLHash:       "w-p2",
+		Title:         "Single Watched Post",
+		ArchiveStatus: "archived",
+		VaultRelPath:  aSingle.VaultRelPath,
+		WatchEnabled:  false,
+	})
+	if err != nil || !aSingleAgain.WatchEnabled {
+		t.Fatalf("UpsertArticle must preserve existing watch_enabled=true, got %+v err=%v", aSingleAgain, err)
+	}
+
+	now := time.Now().UTC()
+	due, err := db.ListDueWatchedArticles(ctx, now, 10)
+	if err != nil {
+		t.Fatalf("list due watched: %v", err)
+	}
+	if len(due) != 2 {
+		t.Fatalf("expected 2 due watched articles, got %d: %+v", len(due), due)
+	}
+
+	// After recording a fresh watch check on aSite, only aSingle should remain due.
+	if err := db.UpdateArticleWatchState(ctx, aSite.ID, `"etag-v1"`, "Mon, 22 Dec 2026 00:00:00 GMT", now.Format(time.RFC3339Nano)); err != nil {
+		t.Fatalf("update watch state: %v", err)
+	}
+	dueAfter, err := db.ListDueWatchedArticles(ctx, now.Add(time.Hour), 10)
+	if err != nil || len(dueAfter) != 1 || dueAfter[0].ID != aSingle.ID {
+		t.Fatalf("expected only aSingle due after check, got %+v err=%v", dueAfter, err)
+	}
+	// After 7 hours (> site watch interval 6h), aSite is due again.
+	dueLater, err := db.ListDueWatchedArticles(ctx, now.Add(7*time.Hour), 10)
+	if err != nil || len(dueLater) != 2 {
+		t.Fatalf("expected 2 due articles after 7h, got %d err=%v", len(dueLater), err)
+	}
+
+	// Insert revisions and verify sequential rev_no, newest-first listing, and article counts.
+	next1, err := db.NextRevisionNo(ctx, aSite.ID)
+	if err != nil || next1 != 1 {
+		t.Fatalf("expected next rev 1, got %d err=%v", next1, err)
+	}
+	blobSHA := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	if err := db.InsertArticleRevision(ctx, ArticleRevision{
+		ArticleID:     aSite.ID,
+		RevNo:         1,
+		Title:         "V1",
+		WordCount:     100,
+		WordDelta:     20,
+		AddedLines:    5,
+		RemovedLines:  2,
+		BodySHA256:    "hash-v1",
+		CaptureEngine: "static",
+		SnapshotFile:  "rev_0001_test1.json",
+	}, []ArticleRevisionBlobRef{{ArticleID: aSite.ID, BlobSHA256: blobSHA, OriginalURL: "https://watch.example.com/old.png"}}); err != nil {
+		t.Fatalf("insert rev 1: %v", err)
+	}
+	if err := db.InsertArticleRevision(ctx, ArticleRevision{
+		ArticleID:     aSite.ID,
+		RevNo:         2,
+		Title:         "V2",
+		WordCount:     120,
+		WordDelta:     10,
+		AddedLines:    3,
+		RemovedLines:  1,
+		BodySHA256:    "hash-v2",
+		CaptureEngine: "browser",
+		SnapshotFile:  "rev_0002_test2.json",
+	}, nil); err != nil {
+		t.Fatalf("insert rev 2: %v", err)
+	}
+	revs, err := db.ListArticleRevisions(ctx, aSite.ID)
+	if err != nil || len(revs) != 2 || revs[0].RevNo != 2 || revs[1].RevNo != 1 {
+		t.Fatalf("unexpected revisions order: %+v err=%v", revs, err)
+	}
+	next3, err := db.NextRevisionNo(ctx, aSite.ID)
+	if err != nil || next3 != 3 {
+		t.Fatalf("expected next rev 3, got %d err=%v", next3, err)
+	}
+	reloaded, err := db.GetArticle(ctx, aSite.ID)
+	if err != nil || reloaded.RevisionCount != 2 || reloaded.LastChangedAt == "" {
+		t.Fatalf("expected revision_count=2 and last_changed_at set, got %+v err=%v", reloaded, err)
+	}
+
+	// Verify ListStaleOriginArticles column list matches scanArticleRows (HIGH-1 regression).
+	stale, err := db.ListStaleOriginArticles(ctx, now.Add(time.Hour).Format(time.RFC3339Nano), 20)
+	if err != nil {
+		t.Fatalf("ListStaleOriginArticles failed (check column alignment with scanArticleRows): %v", err)
+	}
+	if len(stale) < 2 {
+		t.Fatalf("expected stale origin articles returned, got %d", len(stale))
+	}
+
+	// Verify ListDueWatchedArticles skips pending / empty vault_rel_path rows (MEDIUM-7 regression).
+	if _, err := db.UpsertArticle(ctx, Article{
+		SiteID:        siteWatch.ID,
+		OriginalURL:   "https://watch.example.com/pending",
+		CanonicalURL:  "https://watch.example.com/pending",
+		URLHash:       "w-pending",
+		Title:         "Pending Post",
+		ArchiveStatus: "pending",
+		VaultRelPath:  "",
+	}); err != nil {
+		t.Fatalf("upsert pending: %v", err)
+	}
+	dueCheck, err := db.ListDueWatchedArticles(ctx, now.Add(8*time.Hour), 20)
+	if err != nil {
+		t.Fatalf("list due watched with pending row: %v", err)
+	}
+	for _, a := range dueCheck {
+		if a.URLHash == "w-pending" {
+			t.Fatalf("pending article with empty vault_rel_path must not be scheduled for watch checks")
+		}
+	}
+}
+
+func TestCountsExcludeLowValueAndCheckWatchMigration(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+
+	site, err := db.UpsertSite(ctx, Site{
+		SiteKey: "counts.example.com",
+		Host:    "counts.example.com",
+		Title:   "Counts Blog",
+		BaseURL: "https://counts.example.com",
+		Mode:    "tracked",
+	})
+	if err != nil {
+		t.Fatalf("upsert site: %v", err)
+	}
+	col, err := db.CreateCollection(ctx, "精选合集", "", 0)
+	if err != nil {
+		t.Fatalf("create collection: %v", err)
+	}
+
+	normArt, err := db.UpsertArticle(ctx, Article{
+		SiteID:        site.ID,
+		OriginalURL:   "https://counts.example.com/norm",
+		CanonicalURL:  "https://counts.example.com/norm",
+		URLHash:       "cnt-norm",
+		Title:         "Normal Post",
+		PublishedAt:   "2025-05-01T00:00:00Z",
+		TriageStatus:  "normal",
+		ArchiveStatus: "archived",
+	})
+	if err != nil {
+		t.Fatalf("upsert norm: %v", err)
+	}
+	lowArt, err := db.UpsertArticle(ctx, Article{
+		SiteID:        site.ID,
+		OriginalURL:   "https://counts.example.com/low",
+		CanonicalURL:  "https://counts.example.com/low",
+		URLHash:       "cnt-low",
+		Title:         "Low Post",
+		PublishedAt:   "2024-05-01T00:00:00Z",
+		TriageStatus:  "low_value",
+		ArchiveStatus: "archived",
+	})
+	if err != nil {
+		t.Fatalf("upsert low: %v", err)
+	}
+	_ = db.AddArticleToCollection(ctx, col.ID, normArt.ID)
+	_ = db.AddArticleToCollection(ctx, col.ID, lowArt.ID)
+	_ = db.SetArticleTags(ctx, normArt.ID, []string{"Go", "Shared"})
+	_ = db.SetArticleTags(ctx, lowArt.ID, []string{"PromoOnly", "Shared"})
+
+	// Site.ArticleCount excludes low_value while TotalArticleCount includes all rows.
+	gotSite, err := db.GetSite(ctx, site.ID)
+	if err != nil || gotSite.ArticleCount != 1 || gotSite.TotalArticleCount != 2 {
+		t.Fatalf("expected ArticleCount=1 TotalArticleCount=2, got %+v err=%v", gotSite, err)
+	}
+	// Collection count excludes low_value.
+	gotCol, err := db.GetCollection(ctx, col.ID)
+	if err != nil || gotCol.ArticleCount != 1 {
+		t.Fatalf("expected collection ArticleCount=1, got %+v err=%v", gotCol, err)
+	}
+	// Tag counts exclude low_value and omit tags used solely by low_value articles.
+	tags, err := db.ListTags(ctx)
+	if err != nil {
+		t.Fatalf("list tags: %v", err)
+	}
+	tagMap := make(map[string]int, len(tags))
+	for _, ts := range tags {
+		tagMap[ts.Name] = ts.ArticleCount
+	}
+	if tagMap["Go"] != 1 || tagMap["Shared"] != 1 || tagMap["PromoOnly"] != 0 {
+		t.Fatalf("unexpected normal-only tag counts: %+v", tagMap)
+	}
+	// ListSiteYears supports filtering by triage status.
+	normYears, err := db.ListSiteYears(ctx, site.ID)
+	if err != nil || len(normYears) != 1 || normYears[0].Year != "2025" {
+		t.Fatalf("unexpected normal site years: %+v err=%v", normYears, err)
+	}
+	lowYears, err := db.ListSiteYears(ctx, site.ID, "low_value")
+	if err != nil || len(lowYears) != 1 || lowYears[0].Year != "2024" {
+		t.Fatalf("unexpected low_value site years: %+v err=%v", lowYears, err)
+	}
+
+	// Migration v7 allows inserting check_watch job_type.
+	if _, err := db.WritePool().ExecContext(
+		ctx,
+		`INSERT INTO crawl_jobs (job_type, article_id, site_id, target_url, target_host, priority, status, attempt, max_attempts, run_after, created_at)
+		 VALUES ('check_watch', ?, ?, ?, 'counts.example.com', 90, 'queued', 0, 3, ?, ?)`,
+		normArt.ID, site.ID, normArt.CanonicalURL, NowRFC3339(), NowRFC3339(),
+	); err != nil {
+		t.Fatalf("migration v7 failed to allow check_watch job_type: %v", err)
 	}
 }

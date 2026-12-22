@@ -32,11 +32,16 @@
       {{if .SearchQ}}共找到 {{.Total}} 篇相关文章{{else}}共 {{.Total}} 篇{{end}}
     </span>
   </div>
-  <div style="display:flex; align-items:center; gap:6px;">
+  <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
     {{if not .SearchQ}}
     <a class="btn btn-sm {{if ne .SortBy "published"}}btn-primary{{end}}" href="{{.SortArchivedURL}}">最近归档</a>
     <a class="btn btn-sm {{if eq .SortBy "published"}}btn-primary{{end}}" href="{{.SortPublishedURL}}">发布时间</a>
     {{end}}
+    <div class="seg-group" role="group" aria-label="视图模式">
+      <button type="button" class="btn btn-sm active" data-list-view-btn="list" title="标准列表">列表</button>
+      <button type="button" class="btn btn-sm" data-list-view-btn="compact" title="紧凑列表">紧凑</button>
+      <button type="button" class="btn btn-sm" data-list-view-btn="card" title="卡片网格">卡片</button>
+    </div>
   </div>
 </div>
 
@@ -44,44 +49,65 @@
 <p class="muted" style="margin:0 0 12px; font-size:13px;">
   这里存放单独剪藏的零散文章；通过批量发现导入的博客或仓库会归入左侧「追踪博主」并按年份归档。
 </p>
+{{else if eq .ActiveView "low_value"}}
+<p class="muted" style="margin:0 0 12px; font-size:13px;">
+  这里收纳被规则或手动标记为「不重要」的商单推广、关于我们/自我介绍等低阅读价值文章，默认不出现在常规视图中；点击「↩」或星标即可恢复并锁定为正常文章。
+</p>
+{{end}}
+{{if and .SearchQ (gt .HiddenLowValueCount 0) (not .IncludeLowValue)}}
+<div class="flash" style="margin-bottom:12px;">
+  <span>另有 <strong>{{.HiddenLowValueCount}}</strong> 篇匹配结果位于「不重要」清单中。</span>
+  <a class="btn btn-sm" href="{{.IncludeLowValueURL}}">包含并查看</a>
+</div>
 {{end}}
 
-<div class="card" style="padding:0;">
-  {{if .Items}}
+{{if .Items}}
+<div class="card article-collection" style="padding:0;">
     {{range .Items}}
     <div class="article-row" data-article-row="{{.Article.ID}}">
       <a class="article-link" href="/articles/{{.Article.ID}}?back={{$.BackQuery}}">
-        <div class="article-title">
-          <span class="badge badge-star js-star-badge" style="{{if not .Article.IsStarred}}display:none;{{end}}">★</span>
-          {{.Article.Title}}
-        </div>
-        {{if .Snippet}}
-        <p class="article-excerpt snippet">{{.Snippet}}</p>
-        {{else if .Article.Excerpt}}
-        <p class="article-excerpt">{{.Article.Excerpt}}</p>
+        {{if .CoverURL}}
+        <div class="article-cover-wrap"><img class="article-cover" src="{{.CoverURL}}" alt="" loading="lazy"></div>
         {{end}}
-        <div class="meta-row">
-          <span>{{.Article.SiteHost}}</span>
-          {{if .Article.ArchivedAt}}
-          <span>归档 {{shortDate .Article.ArchivedAt}}</span>
-          {{else}}
-          <span>归档 {{shortDate .Article.CreatedAt}}</span>
+        <div class="article-body">
+          <div class="article-title">
+            <span class="badge badge-star js-star-badge" style="{{if not .Article.IsStarred}}display:none;{{end}}">★</span>
+            {{.Article.Title}}
+          </div>
+          {{if .Snippet}}
+          <p class="article-excerpt snippet">{{.Snippet}}</p>
+          {{else if .Article.Excerpt}}
+          <p class="article-excerpt">{{.Article.Excerpt}}</p>
           {{end}}
-          {{if .Article.PublishedAt}}
-          <span>发布 {{shortDate .Article.PublishedAt}}</span>
-          {{end}}
-          <span>{{.Article.WordCount}} 字</span>
-          <span class="badge js-read-badge">{{readLabel .Article.ReadStatus}}</span>
-          {{if eq .Article.ArchiveStatus "archived"}}
-          <span class="badge badge-ok">{{archiveLabel .Article.ArchiveStatus}}</span>
-          {{else if eq .Article.ArchiveStatus "partial"}}
-          <span class="badge badge-warn">{{archiveLabel .Article.ArchiveStatus}}</span>
-          {{else if or (eq .Article.ArchiveStatus "needs_manual") (eq .Article.ArchiveStatus "failed")}}
-          <span class="badge badge-danger">{{archiveLabel .Article.ArchiveStatus}}</span>
-          {{end}}
-          {{if or (eq .Article.OriginStatus "dead_404") (eq .Article.OriginStatus "dead_dns")}}
-          <span class="badge badge-danger">原站已失联</span>
-          {{end}}
+          <div class="meta-row">
+            <span>{{.Article.SiteHost}}</span>
+            {{if .Article.ArchivedAt}}
+            <span>归档 {{shortDate .Article.ArchivedAt}}</span>
+            {{else}}
+            <span>归档 {{shortDate .Article.CreatedAt}}</span>
+            {{end}}
+            {{if .Article.PublishedAt}}
+            <span>发布 {{shortDate .Article.PublishedAt}}</span>
+            {{end}}
+            <span>{{.Article.WordCount}} 字</span>
+            <span class="badge js-read-badge">{{readLabel .Article.ReadStatus}}</span>
+            {{if eq .Article.ArchiveStatus "archived"}}
+            <span class="badge badge-ok">{{archiveLabel .Article.ArchiveStatus}}</span>
+            {{else if eq .Article.ArchiveStatus "partial"}}
+            <span class="badge badge-warn">{{archiveLabel .Article.ArchiveStatus}}</span>
+            {{else if or (eq .Article.ArchiveStatus "needs_manual") (eq .Article.ArchiveStatus "failed")}}
+            <span class="badge badge-danger">{{archiveLabel .Article.ArchiveStatus}}</span>
+            {{end}}
+            {{if or (eq .Article.OriginStatus "dead_404") (eq .Article.OriginStatus "dead_dns")}}
+            <span class="badge badge-danger">原站已失联</span>
+            {{end}}
+            {{if eq .Article.TriageStatus "low_value"}}
+            <span class="badge badge-muted">{{if .Article.TriageReason}}{{triageLabel .Article.TriageReason}}{{else}}不重要{{end}}</span>
+            {{end}}
+            {{if gt .Article.RevisionCount 0}}
+            <span class="badge">{{.Article.RevisionCount}} 版历史</span>
+            {{end}}
+          </div>
         </div>
       </a>
       <div class="quick-actions">
@@ -101,15 +127,24 @@
           title="{{if eq .Article.ReadStatus "read"}}已读（点击标为未读）{{else}}未读（点击标为已读）{{end}}"
           aria-label="切换已读状态"
         >{{if eq .Article.ReadStatus "read"}}✓{{else}}○{{end}}</button>
+        <button
+          type="button"
+          class="btn btn-sm btn-icon {{if eq .Article.TriageStatus "low_value"}}active{{end}}"
+          data-ajax-triage="{{.Article.ID}}"
+          data-triage-next="{{if eq .Article.TriageStatus "low_value"}}normal{{else}}low_value{{end}}"
+          data-triage-remove="{{if and (not $.IncludeLowValue) (or (eq $.ActiveView "low_value") (ne .Article.TriageStatus "low_value"))}}1{{else}}0{{end}}"
+          title="{{if eq .Article.TriageStatus "low_value"}}恢复到正常清单{{else}}移入不重要清单{{end}}"
+          aria-label="{{if eq .Article.TriageStatus "low_value"}}恢复到正常清单{{else}}移入不重要清单{{end}}"
+        >{{if eq .Article.TriageStatus "low_value"}}↩{{else}}⊘{{end}}</button>
       </div>
     </div>
     {{end}}
-  {{else}}
-    <div class="empty-state">
-      {{if .SearchQ}}未找到与「{{.SearchQ}}」匹配的文章。{{else}}暂无匹配文章，试试在上方粘贴一个博客文章链接开始剪藏。{{end}}
-    </div>
-  {{end}}
 </div>
+{{else}}
+<div class="card empty-state">
+  {{if .SearchQ}}未找到与「{{.SearchQ}}」匹配的文章。{{else}}暂无匹配文章，试试在上方粘贴一个博客文章链接开始剪藏。{{end}}
+</div>
+{{end}}
 
 {{if or (gt .TotalPages 1) .HasMore}}
 <div class="pager">
@@ -139,6 +174,7 @@
     {{if .Tag}}<input type="hidden" name="tag" value="{{.Tag}}">{{end}}
     {{if .SearchQ}}<input type="hidden" name="q" value="{{.SearchQ}}">{{end}}
     {{if eq .SortBy "published"}}<input type="hidden" name="sort" value="published">{{end}}
+    {{if .IncludeLowValue}}<input type="hidden" name="include_low_value" value="1">{{end}}
     <input type="hidden" name="limit" value="{{.Limit}}">
     <span class="muted">跳到</span>
     <input type="number" name="page" min="1" max="{{.TotalPages}}" value="{{.Page}}">

@@ -359,3 +359,335 @@ func TestDeleteArticleDirSafety(t *testing.T) {
 		t.Fatalf("expected empty site dir removed, err=%v", err)
 	}
 }
+
+func TestRebuildRestoresTriageRulesAndArticleStatus(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	vaultDir := filepath.Join(dir, "vault")
+	if err := Init(vaultDir); err != nil {
+		t.Fatalf("init vault: %v", err)
+	}
+	metaDB, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+	searchDB, err := search.Open(filepath.Join(dir, "search.sqlite"))
+	if err != nil {
+		t.Fatalf("open search db: %v", err)
+	}
+	defer func() { _ = searchDB.Close() }()
+
+	if _, err := metaDB.CreateTriageRule(ctx, meta.TriageRule{
+		Name:       "自定义周报规则",
+		Category:   "custom",
+		Enabled:    true,
+		Priority:   40,
+		ScopeHost:  "weekly.example.com",
+		MatchMode:  "any",
+		Conditions: []meta.TriageCondition{{Field: "title", Operator: "contains", Value: "周报"}},
+	}); err != nil {
+		t.Fatalf("create rule: %v", err)
+	}
+	rules, err := metaDB.ListTriageRules(ctx)
+	if err != nil {
+		t.Fatalf("list rules: %v", err)
+	}
+	if err := SyncTriageRules(vaultDir, rules); err != nil {
+		t.Fatalf("sync triage rules: %v", err)
+	}
+
+	relDir := ArticleRelDir("adhoc", "weekly.example.com", "2026-12-01T00:00:00Z", "triagehash", "Weekly Digest")
+	am := ArticleMeta{
+		ID:            meta.NewID(),
+		SiteKey:       "weekly.example.com",
+		SiteHost:      "weekly.example.com",
+		SiteMode:      "adhoc",
+		OriginalURL:   "https://weekly.example.com/1",
+		CanonicalURL:  "https://weekly.example.com/1",
+		URLHash:       "triagehash",
+		Title:         "Weekly Digest",
+		TriageStatus:  "low_value",
+		TriageReason:  "自定义周报规则",
+		TriageSource:  "auto",
+		ArchiveStatus: "archived",
+	}
+	if _, err := WriteArticleAtomic(vaultDir, "rb-tr", relDir, am, "---\ntitle: Weekly Digest\n---\n\nDigest body.\n", "<article><p>Digest</p></article>"); err != nil {
+		t.Fatalf("write article: %v", err)
+	}
+
+	if _, err := RebuildIndex(ctx, vaultDir, metaDB, searchDB, nil); err != nil {
+		t.Fatalf("rebuild index: %v", err)
+	}
+	rebuiltRules, err := metaDB.ListTriageRules(ctx)
+	if err != nil || len(rebuiltRules) != 4 {
+		t.Fatalf("expected 4 rules (3 builtin + 1 custom) after rebuild, got %d err=%v", len(rebuiltRules), err)
+	}
+	rebuiltArt, err := metaDB.GetArticleByURLHash(ctx, "triagehash")
+	if err != nil {
+		t.Fatalf("get rebuilt article: %v", err)
+	}
+	if rebuiltArt.TriageStatus != "low_value" || rebuiltArt.TriageReason != "自定义周报规则" || rebuiltArt.TriageSource != "auto" {
+		t.Fatalf("triage fields lost after rebuild: %+v", rebuiltArt)
+	}
+}
+
+func TestRevisionsGCSafeColdPackAndRebuild(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	vaultDir := filepath.Join(dir, "vault")
+	if err := Init(vaultDir); err != nil {
+		t.Fatalf("init vault: %v", err)
+	}
+	metaDB, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+	searchDB, err := search.Open(filepath.Join(dir, "search.sqlite"))
+	if err != nil {
+		t.Fatalf("open search db: %v", err)
+	}
+	defer func() { _ = searchDB.Close() }()
+
+	// Three blobs: live (current article), revOnly (referenced only by rev #1), orphan (unreferenced).
+	liveSHA := strings.Repeat("1", 64)
+	revOnlySHA := strings.Repeat("2", 64)
+	orphanSHA := strings.Repeat("3", 64)
+	writeBlob := func(sha, content string) string {
+		p := filepath.Join(vaultDir, "_blobs", sha[:2], sha[2:4], sha+".png")
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatalf("mkdir blob: %v", err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatalf("write blob: %v", err)
+		}
+		oldTime := time.Now().Add(-48 * time.Hour)
+		_ = os.Chtimes(p, oldTime, oldTime)
+		return p
+	}
+	livePath := writeBlob(liveSHA, "LIVE")
+	revOnlyPath := writeBlob(revOnlySHA, "REVONLY")
+	orphanPath := writeBlob(orphanSHA, "ORPHAN")
+
+	site, err := metaDB.UpsertSite(ctx, meta.Site{
+		SiteKey:            "rev.example.com",
+		Host:               "rev.example.com",
+		Title:              "Rev Blog",
+		BaseURL:            "https://rev.example.com",
+		Mode:               "tracked",
+		WatchEnabled:       true,
+		WatchIntervalHours: 12,
+	})
+	if err != nil {
+		t.Fatalf("upsert site: %v", err)
+	}
+	if err := SyncSiteMeta(vaultDir, site, "", ""); err != nil {
+		t.Fatalf("sync site meta: %v", err)
+	}
+
+	oldPub := time.Now().UTC().AddDate(-1, 0, 0).Format(time.RFC3339)
+	relDir := ArticleRelDir("tracked", site.SiteKey, oldPub, "revhash001", "Revisioned Post")
+	artID := meta.NewID()
+	am := ArticleMeta{
+		ID:            artID,
+		SiteKey:       site.SiteKey,
+		SiteHost:      site.Host,
+		SiteTitle:     site.Title,
+		SiteBaseURL:   site.BaseURL,
+		SiteMode:      "tracked",
+		OriginalURL:   "https://rev.example.com/post",
+		CanonicalURL:  "https://rev.example.com/post",
+		URLHash:       "revhash001",
+		Title:         "Revisioned Post V2",
+		PublishedAt:   oldPub,
+		ArchiveStatus: "archived",
+		RevisionCount: 1,
+		WatchEnabled:  true,
+		Blobs:         []BlobEntry{{SHA256: liveSHA, MimeType: "image/png", Ext: "png", SizeBytes: 4, OrigBytes: 4}},
+	}
+	if _, err := WriteArticleAtomic(vaultDir, "rev-s1", relDir, am, "---\ntitle: Revisioned Post V2\n---\n\nCurrent body V2.\n", "<p>V2</p>"); err != nil {
+		t.Fatalf("write v2 article: %v", err)
+	}
+	snapFile, err := WriteRevisionSnapshot(vaultDir, relDir, RevisionSnapshot{
+		ID:            "snap001",
+		RevNo:         1,
+		Title:         "Revisioned Post V1",
+		WordCount:     10,
+		CaptureEngine: "static",
+		Blobs:         []BlobEntry{{SHA256: revOnlySHA, MimeType: "image/png", Ext: "png", SizeBytes: 7, OrigBytes: 7}},
+		ArticleMD:     "---\ntitle: Revisioned Post V1\n---\n\nOld body V1.\n",
+		CleanHTML:     "<p>V1</p>",
+	})
+	if err != nil {
+		t.Fatalf("write revision snapshot: %v", err)
+	}
+	// Overwriting the hot article via WriteArticleAtomic must preserve _revisions/.
+	if _, err := WriteArticleAtomic(vaultDir, "rev-s2", relDir, am, "---\ntitle: Revisioned Post V2\n---\n\nCurrent body V2 updated.\n", "<p>V2u</p>"); err != nil {
+		t.Fatalf("rewrite v2 article: %v", err)
+	}
+	if _, err := ReadRevisionSnapshot(vaultDir, relDir, snapFile, 1); err != nil {
+		t.Fatalf("WriteArticleAtomic dropped _revisions snapshot: %v", err)
+	}
+
+	art, err := metaDB.UpsertArticle(ctx, meta.Article{
+		ID:            artID,
+		SiteID:        site.ID,
+		OriginalURL:   am.OriginalURL,
+		CanonicalURL:  am.CanonicalURL,
+		URLHash:       am.URLHash,
+		Title:         am.Title,
+		PublishedAt:   oldPub,
+		ArchiveStatus: "archived",
+		VaultRelPath:  relDir,
+		WatchEnabled:  true,
+	})
+	if err != nil {
+		t.Fatalf("upsert article: %v", err)
+	}
+	_ = metaDB.UpsertBlob(ctx, meta.Blob{SHA256: liveSHA, MimeType: "image/png", Ext: "png", SizeBytes: 4, OrigBytes: 4}, "")
+	_ = metaDB.UpsertBlob(ctx, meta.Blob{SHA256: revOnlySHA, MimeType: "image/png", Ext: "png", SizeBytes: 7, OrigBytes: 7}, "")
+	_ = metaDB.ReplaceArticleBlobs(ctx, art.ID, []meta.ArticleBlobRef{{ArticleID: art.ID, BlobSHA256: liveSHA}})
+	if err := metaDB.InsertArticleRevision(ctx, meta.ArticleRevision{
+		ID:            "snap001",
+		ArticleID:     art.ID,
+		RevNo:         1,
+		Title:         "Revisioned Post V1",
+		BodySHA256:    BodySHA256("Old body V1."),
+		CaptureEngine: "static",
+		SnapshotFile:  snapFile,
+	}, []meta.ArticleRevisionBlobRef{{ArticleID: art.ID, BlobSHA256: revOnlySHA}}); err != nil {
+		t.Fatalf("insert rev metadata: %v", err)
+	}
+
+	// GC on hot vault keeps live & revOnly blobs and deletes only orphan blob.
+	gcStats, err := RunGC(ctx, vaultDir, metaDB, 24, false)
+	if err != nil {
+		t.Fatalf("run hot gc: %v", err)
+	}
+	if gcStats.DeletedFiles != 1 {
+		t.Fatalf("expected 1 orphan deleted in hot GC, got %+v", gcStats)
+	}
+	if _, err := os.Stat(livePath); err != nil {
+		t.Fatalf("live blob deleted by GC")
+	}
+	if _, err := os.Stat(revOnlyPath); err != nil {
+		t.Fatalf("revision-only blob MUST be protected from GC")
+	}
+	if _, err := os.Stat(orphanPath); !os.IsNotExist(err) {
+		t.Fatalf("orphan blob should have been deleted")
+	}
+
+	// Pack into cold .vpack and verify revision snapshot + rebuild + cold GC all preserve it.
+	pStats, err := PackCold(ctx, vaultDir, metaDB, 90, false)
+	if err != nil || pStats.PackedCount != 1 {
+		t.Fatalf("pack cold failed: stats=%+v err=%v", pStats, err)
+	}
+	coldArt, err := metaDB.GetArticle(ctx, art.ID)
+	if err != nil || !IsColdPath(coldArt.VaultRelPath) {
+		t.Fatalf("expected cold article, got %+v err=%v", coldArt, err)
+	}
+	coldSnap, err := ReadRevisionSnapshot(vaultDir, coldArt.VaultRelPath, snapFile, 1)
+	if err != nil || !strings.Contains(coldSnap.ArticleMD, "Old body V1.") {
+		t.Fatalf("cold revision snapshot lost: %+v err=%v", coldSnap, err)
+	}
+
+	// Rebuild from disk (cold pack + site.json) restores site watch config, article watch flag, and revision metadata.
+	if _, err := RebuildIndex(ctx, vaultDir, metaDB, searchDB, nil); err != nil {
+		t.Fatalf("rebuild index: %v", err)
+	}
+	rbSite, err := metaDB.GetSiteByKey(ctx, site.SiteKey)
+	if err != nil || !rbSite.WatchEnabled || rbSite.WatchIntervalHours != 12 {
+		t.Fatalf("site watch settings lost after rebuild: %+v err=%v", rbSite, err)
+	}
+	rbArt, err := metaDB.GetArticleByURLHash(ctx, "revhash001")
+	if err != nil || !rbArt.WatchEnabled || rbArt.RevisionCount != 1 {
+		t.Fatalf("article watch/revision count lost after rebuild: %+v err=%v", rbArt, err)
+	}
+	rbRevs, err := metaDB.ListArticleRevisions(ctx, rbArt.ID)
+	if err != nil || len(rbRevs) != 1 || rbRevs[0].Title != "Revisioned Post V1" {
+		t.Fatalf("revision rows lost after rebuild: %+v err=%v", rbRevs, err)
+	}
+
+	// Cold GC must still protect revOnlySHA even after DB rebuild.
+	gcCold, err := RunGC(ctx, vaultDir, metaDB, 24, false)
+	if err != nil || gcCold.DeletedFiles != 0 {
+		t.Fatalf("cold GC must delete 0 files, got stats=%+v err=%v", gcCold, err)
+	}
+	if _, err := os.Stat(revOnlyPath); err != nil {
+		t.Fatalf("revOnly blob deleted by cold GC after rebuild")
+	}
+
+	// Verify RebuildIndex preserves real on-disk snapshot filename when ID differs or is empty (MEDIUM-4 regression).
+	customRel := ArticleRelDir("adhoc", "customrev.example.com", "2026-12-02T00:00:00Z", "customrev01", "Custom Rev Name")
+	customArtID := meta.NewID()
+	customAM := ArticleMeta{
+		ID:            customArtID,
+		SiteKey:       "customrev.example.com",
+		SiteHost:      "customrev.example.com",
+		SiteMode:      "adhoc",
+		OriginalURL:   "https://customrev.example.com/1",
+		CanonicalURL:  "https://customrev.example.com/1",
+		URLHash:       "customrev01",
+		Title:         "Custom Rev Name",
+		ArchiveStatus: "archived",
+	}
+	if _, err := WriteArticleAtomic(vaultDir, "crev-1", customRel, customAM, "---\ntitle: Custom Rev Name\n---\n\nCurrent body.\n", "<p>cur</p>"); err != nil {
+		t.Fatalf("write custom rev article: %v", err)
+	}
+	customRevDir := filepath.Join(vaultDir, filepath.FromSlash(customRel), "_revisions")
+	if err := os.MkdirAll(customRevDir, 0o755); err != nil {
+		t.Fatalf("mkdir custom rev dir: %v", err)
+	}
+	customSnapName := "rev_0001_customdiskname.json"
+	customPayload := `{"rev_no":1,"title":"Old Custom","word_count":5,"article_md":"Old body text","clean_html":"<p>old</p>"}`
+	if err := os.WriteFile(filepath.Join(customRevDir, customSnapName), []byte(customPayload), 0o644); err != nil {
+		t.Fatalf("write custom snapshot: %v", err)
+	}
+	if _, err := RebuildIndex(ctx, vaultDir, metaDB, searchDB, nil); err != nil {
+		t.Fatalf("rebuild with custom snapshot filename: %v", err)
+	}
+	customArt, err := metaDB.GetArticleByURLHash(ctx, "customrev01")
+	if err != nil {
+		t.Fatalf("get custom rev article: %v", err)
+	}
+	customRevs, err := metaDB.ListArticleRevisions(ctx, customArt.ID)
+	if err != nil || len(customRevs) != 1 || customRevs[0].SnapshotFile != customSnapName {
+		t.Fatalf("expected preserved snapshot_file=%q after rebuild, got %+v err=%v", customSnapName, customRevs, err)
+	}
+	if _, err := ReadRevisionSnapshot(vaultDir, customArt.VaultRelPath, customRevs[0].SnapshotFile, 1); err != nil {
+		t.Fatalf("ReadRevisionSnapshot failed for rebuilt custom filename: %v", err)
+	}
+
+	// Adhoc site with watch_enabled=true persists site.json and rebuilds as mode="adhoc" (P2 #8).
+	adhocSite, err := metaDB.UpsertSite(ctx, meta.Site{
+		SiteKey:            "watched-adhoc.example.com",
+		Host:               "watched-adhoc.example.com",
+		Title:              "Watched Adhoc",
+		BaseURL:            "https://watched-adhoc.example.com",
+		Mode:               "adhoc",
+		WatchEnabled:       true,
+		WatchIntervalHours: 8,
+	})
+	if err != nil {
+		t.Fatalf("upsert adhoc watched site: %v", err)
+	}
+	if err := SyncSiteMeta(vaultDir, adhocSite, "", ""); err != nil {
+		t.Fatalf("sync adhoc watched site meta: %v", err)
+	}
+	// Corrupt snapshot file inside another hot article's _revisions/ increments stats.Skipped.
+	if err := os.WriteFile(filepath.Join(customRevDir, "rev_0002_corrupt.json"), []byte("{bad json"), 0o644); err != nil {
+		t.Fatalf("write corrupt snapshot: %v", err)
+	}
+	rbStats, err := RebuildIndex(ctx, vaultDir, metaDB, searchDB, nil)
+	if err != nil {
+		t.Fatalf("rebuild with adhoc watched site & corrupt rev: %v", err)
+	}
+	if rbStats.Skipped < 1 {
+		t.Fatalf("expected stats.Skipped >= 1 for corrupt revision snapshot, got %+v", rbStats)
+	}
+	rbAdhoc, err := metaDB.GetSiteByKey(ctx, "watched-adhoc.example.com")
+	if err != nil || rbAdhoc.Mode != "adhoc" || !rbAdhoc.WatchEnabled || rbAdhoc.WatchIntervalHours != 8 {
+		t.Fatalf("adhoc watched site not faithfully rebuilt: %+v err=%v", rbAdhoc, err)
+	}
+}

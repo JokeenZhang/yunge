@@ -56,6 +56,26 @@ func RunGC(ctx context.Context, vaultDir string, metaDB *meta.DB, graceHours int
 	}
 	_ = rows.Close()
 
+	revRows, err := metaDB.ReadPool().QueryContext(ctx, `SELECT DISTINCT blob_sha256 FROM article_revision_blobs`)
+	if err != nil {
+		return GCStats{}, fmt.Errorf("gc query article_revision_blobs: %w", err)
+	}
+	for revRows.Next() {
+		var sha string
+		if err := revRows.Scan(&sha); err != nil {
+			_ = revRows.Close()
+			return GCStats{}, fmt.Errorf("gc scan article_revision_blobs: %w", err)
+		}
+		if sha != "" {
+			live[strings.ToLower(sha)] = true
+		}
+	}
+	if err := revRows.Err(); err != nil {
+		_ = revRows.Close()
+		return GCStats{}, fmt.Errorf("gc iterate article_revision_blobs: %w", err)
+	}
+	_ = revRows.Close()
+
 	favRows, err := metaDB.ReadPool().QueryContext(ctx, `SELECT DISTINCT favicon_blob_sha256 FROM sites WHERE favicon_blob_sha256 != ''`)
 	if err != nil {
 		return GCStats{}, fmt.Errorf("gc query site favicons: %w", err)
@@ -121,6 +141,22 @@ func RunGC(ctx context.Context, vaultDir string, metaDB *meta.DB, graceHours int
 				if sm.FaviconBlobSHA256 != "" {
 					live[strings.ToLower(sm.FaviconBlobSHA256)] = true
 				}
+			default:
+				if IsSafeRevisionFilename(d.Name()) && filepath.Base(filepath.Dir(path)) == revisionsDirName {
+					raw, rErr := os.ReadFile(path)
+					if rErr != nil {
+						return fmt.Errorf("gc read revision %s: %w", path, rErr)
+					}
+					var snap RevisionSnapshot
+					if err := json.Unmarshal(raw, &snap); err != nil {
+						return fmt.Errorf("gc parse revision %s: %w", path, err)
+					}
+					for _, be := range snap.Blobs {
+						if be.SHA256 != "" {
+							live[strings.ToLower(be.SHA256)] = true
+						}
+					}
+				}
 			}
 			return nil
 		}); err != nil {
@@ -163,6 +199,13 @@ func RunGC(ctx context.Context, vaultDir string, metaDB *meta.DB, graceHours int
 				for _, be := range bundle.Meta.Blobs {
 					if be.SHA256 != "" {
 						live[strings.ToLower(be.SHA256)] = true
+					}
+				}
+				for _, rev := range bundle.Revisions {
+					for _, be := range rev.Blobs {
+						if be.SHA256 != "" {
+							live[strings.ToLower(be.SHA256)] = true
+						}
 					}
 				}
 			}
@@ -215,8 +258,9 @@ func RunGC(ctx context.Context, vaultDir string, metaDB *meta.DB, graceHours int
 			if err := metaDB.ReadPool().QueryRowContext(
 				ctx,
 				`SELECT (SELECT COUNT(*) FROM article_blobs WHERE blob_sha256 = ?) +
+				        (SELECT COUNT(*) FROM article_revision_blobs WHERE blob_sha256 = ?) +
 				        (SELECT COUNT(*) FROM sites WHERE favicon_blob_sha256 = ?)`,
-				sha, sha,
+				sha, sha, sha,
 			).Scan(&refCnt); err != nil {
 				return fmt.Errorf("gc recheck ref for %s: %w", sha, err)
 			}

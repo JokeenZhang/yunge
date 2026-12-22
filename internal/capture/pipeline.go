@@ -10,31 +10,70 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
 	"github.com/PuerkitoBio/goquery"
 
 	"github.com/yunge-org/yunge/internal/db/meta"
+	"github.com/yunge-org/yunge/internal/diff"
 	"github.com/yunge-org/yunge/internal/logging"
 	"github.com/yunge-org/yunge/internal/media"
 	"github.com/yunge-org/yunge/internal/security"
+	"github.com/yunge-org/yunge/internal/triage"
 	"github.com/yunge-org/yunge/internal/vault"
 )
+
+type articleLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
 
 // Pipeline executes L1 static HTTP capture, L2 browser fallback, L3 extension ingest,
 // DOM preprocessing, dual-track extraction, quality gating, and atomic vault persistence.
 type Pipeline struct {
-	vaultDir    string
-	metaDB      *meta.DB
-	mediaStore  *media.Store
-	httpClient  *http.Client
-	renderer    *RendererClient
-	rendererURL string
-	userAgent   string
-	logger      *slog.Logger
-	onArchived  func()
+	vaultDir     string
+	metaDB       *meta.DB
+	mediaStore   *media.Store
+	httpClient   *http.Client
+	renderer     *RendererClient
+	rendererURL  string
+	userAgent    string
+	logger       *slog.Logger
+	onArchived   func()
+	lockMu       sync.Mutex
+	articleLocks map[string]*articleLockEntry
+}
+
+func (p *Pipeline) lockArticle(key string) func() {
+	if key == "" {
+		return func() {}
+	}
+	p.lockMu.Lock()
+	if p.articleLocks == nil {
+		p.articleLocks = make(map[string]*articleLockEntry)
+	}
+	entry, ok := p.articleLocks[key]
+	if !ok {
+		entry = &articleLockEntry{}
+		p.articleLocks[key] = entry
+	}
+	entry.refs++
+	p.lockMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		p.lockMu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(p.articleLocks, key)
+		}
+		p.lockMu.Unlock()
+	}
 }
 
 // NewPipeline creates a capture pipeline backed by a safe SSRF-protected HTTP client.
@@ -101,6 +140,8 @@ type CaptureResult struct {
 	HTTPStatus           int
 	QualityIssue         *QualityIssue
 	NeedsBrowserFallback bool
+	Unchanged            bool
+	RevisionCreated      bool
 }
 
 // ClipIngestRequest carries live DOM and intercepted binary image assets from the L3 extension.
@@ -183,6 +224,9 @@ func (p *Pipeline) processAndStore(
 	preloaded map[string]PreloadedAsset,
 ) (CaptureResult, error) {
 	urlHash := URLHash(canonURL)
+	// Serialize concurrent writes, revision archiving, and restores for the same article.
+	unlockArticle := p.lockArticle(urlHash)
+	defer unlockArticle()
 
 	siteKey := SiteKeyForURL(canonURL)
 	site, err := p.metaDB.UpsertSite(ctx, meta.Site{
@@ -243,7 +287,120 @@ func (p *Pipeline) processAndStore(
 	}
 
 	if stageID == "" {
-		stageID = artID
+		stageID = artID + "_" + meta.NewID()
+	}
+
+	// Detect substantive content changes against existing archived version.
+	var oldSnap *vault.RevisionSnapshot
+	var oldColdRevs []vault.RevisionSnapshot
+	var oldRevRefs []meta.ArticleRevisionBlobRef
+	revisionCreated := false
+	if existing.ID != "" && existing.VaultRelPath != "" {
+		oldMD, mdErr := vault.ReadArticleFile(p.vaultDir, existing.VaultRelPath, "article.md")
+		if mdErr == nil && len(oldMD) > 0 {
+			oldBodySHA := vault.BodySHA256(string(oldMD))
+			newBodySHA := vault.BodySHA256(ext.ArticleMD)
+			sameTitle := strings.TrimSpace(existing.Title) == strings.TrimSpace(ext.Title)
+			if oldBodySHA == newBodySHA && sameTitle && existing.ArchiveStatus == "archived" {
+				if updErr := p.metaDB.UpdateArticleOriginStatus(ctx, existing.ID, "alive", now); updErr != nil {
+					p.logger.Warn("update origin status on unchanged recapture failed", "article_id", existing.ID, "err", updErr)
+				}
+				existing.OriginStatus = "alive"
+				existing.OriginLastCheckedAt = now
+				return CaptureResult{
+					Article:    existing,
+					HTTPStatus: status,
+					Unchanged:  true,
+				}, nil
+			}
+			// Always migrate existing cold revisions whenever promoting a cold article back to hot storage,
+			// even if the body/title did not change (e.g. partial/needs_manual cold recapture).
+			if existing.StorageTier == "cold" || vault.IsColdPath(existing.VaultRelPath) {
+				revs, lErr := vault.ListRevisionSnapshots(p.vaultDir, existing.VaultRelPath)
+				if lErr != nil {
+					return CaptureResult{HTTPStatus: status, QualityIssue: issue}, fmt.Errorf("load cold revisions before recapture: %w", lErr)
+				}
+				oldColdRevs = revs
+			}
+			if oldBodySHA != newBodySHA || !sameTitle {
+				oldClean, cErr := vault.ReadArticleFile(p.vaultDir, existing.VaultRelPath, "clean.html")
+				if cErr != nil && !errors.Is(cErr, os.ErrNotExist) {
+					return CaptureResult{HTTPStatus: status, QualityIssue: issue}, fmt.Errorf("read existing clean.html before archiving revision: %w", cErr)
+				}
+				oldMeta, mErr := vault.ReadArticleMeta(p.vaultDir, existing.VaultRelPath)
+				if mErr != nil {
+					return CaptureResult{HTTPStatus: status, QualityIssue: issue}, fmt.Errorf("read existing meta.json before archiving revision: %w", mErr)
+				}
+				nextNo, nErr := p.metaDB.NextRevisionNo(ctx, existing.ID)
+				if nErr != nil {
+					return CaptureResult{HTTPStatus: status, QualityIssue: issue}, fmt.Errorf("compute next revision number: %w", nErr)
+				}
+				added, removed := diff.LineStats(
+					vault.StripFrontmatter(string(oldMD)),
+					vault.StripFrontmatter(ext.ArticleMD),
+				)
+				revID := meta.NewID()
+				oldSnap = &vault.RevisionSnapshot{
+					ID:            revID,
+					RevNo:         nextNo,
+					Title:         existing.Title,
+					WordCount:     existing.WordCount,
+					WordDelta:     ext.WordCount - existing.WordCount,
+					AddedLines:    added,
+					RemovedLines:  removed,
+					BodySHA256:    oldBodySHA,
+					CaptureEngine: existing.CaptureEngine,
+					CapturedAt:    firstNonEmpty(existing.ArchivedAt, existing.CreatedAt, now),
+					CreatedAt:     now,
+					Blobs:         oldMeta.Blobs,
+					ArticleMD:     string(oldMD),
+					CleanHTML:     string(oldClean),
+				}
+				for _, be := range oldMeta.Blobs {
+					oldRevRefs = append(oldRevRefs, meta.ArticleRevisionBlobRef{
+						RevisionID:  revID,
+						ArticleID:   existing.ID,
+						BlobSHA256:  be.SHA256,
+						OriginalURL: be.OriginalURL,
+					})
+				}
+			}
+		} else if mdErr != nil {
+			p.logger.Warn("read existing article.md for revision check failed", "article_id", existing.ID, "err", mdErr)
+		}
+	}
+
+	triageStatus := "normal"
+	triageReason := ""
+	triageSource := ""
+	if existing.TriageSource == "manual" {
+		triageStatus = firstNonEmpty(existing.TriageStatus, "normal")
+		triageReason = existing.TriageReason
+		triageSource = existing.TriageSource
+	} else {
+		rules, rErr := p.metaDB.ListTriageRules(ctx)
+		if rErr != nil {
+			p.logger.Warn("load triage rules failed, defaulting to normal", "err", rErr)
+		} else if match, matched := triage.Evaluate(rules, triage.Input{
+			URL:       canonURL,
+			Host:      host,
+			Title:     ext.Title,
+			Excerpt:   ext.Excerpt,
+			// Strip YAML frontmatter while keeping Markdown link URLs so aff= and promo URLs match
+			// identically at capture time and during RescanLibrary.
+			Body:      vault.StripFrontmatter(ext.ArticleMD),
+			Author:    ext.Author,
+			WordCount: ext.WordCount,
+		}); matched {
+			triageStatus = "low_value"
+			triageReason = match.Reason
+			triageSource = "auto"
+			p.logger.Info("article auto-triaged as low_value",
+				"url", logging.RedactURL(canonURL),
+				"rule", match.RuleID,
+				"reason", match.Reason,
+			)
+		}
 	}
 
 	am := vault.ArticleMeta{
@@ -263,6 +420,9 @@ func (p *Pipeline) processAndStore(
 		WordCount:     ext.WordCount,
 		IsStarred:     existing.IsStarred,
 		ReadStatus:    firstNonEmpty(existing.ReadStatus, "unread"),
+		TriageStatus:  triageStatus,
+		TriageReason:  triageReason,
+		TriageSource:  triageSource,
 		UserNote:      existing.UserNote,
 		Tags:          existing.Tags,
 		Collections:   existing.CollectionNames,
@@ -271,15 +431,52 @@ func (p *Pipeline) processAndStore(
 		IngestSource:  firstNonEmpty(ingestSource, "manual"),
 		OriginStatus:  "alive",
 		TotalSize:     int64(len(ext.ArticleMD)+len(ext.CleanHTML)) + ext.TotalImgBytes,
+		RevisionCount: existing.RevisionCount,
+		LastChangedAt: existing.LastChangedAt,
+		WatchEnabled:  existing.WatchEnabled,
 		Blobs:         ext.Blobs,
 		ArchivedAt:    now,
 		CreatedAt:     firstNonEmpty(existing.CreatedAt, now),
 		UpdatedAt:     now,
 	}
 
+	isHotExisting := existing.ID != "" &&
+		existing.VaultRelPath != "" &&
+		existing.StorageTier != "cold" &&
+		!vault.IsColdPath(existing.VaultRelPath) &&
+		relDir == existing.VaultRelPath
+
+	// For hot in-place updates, write the historical snapshot BEFORE WriteArticleAtomic swaps
+	// the live directory so a crash or I/O error can never lose the prior version.
+	// WriteArticleAtomic preserves <relDir>/_revisions/ across the swap.
+	var savedSnapFile string
+	if oldSnap != nil && isHotExisting {
+		sf, wErr := vault.WriteRevisionSnapshot(p.vaultDir, relDir, *oldSnap)
+		if wErr != nil {
+			return CaptureResult{HTTPStatus: status, QualityIssue: issue}, fmt.Errorf("write revision snapshot before overwrite: %w", wErr)
+		}
+		savedSnapFile = sf
+	}
+
 	contentSHA, err := vault.WriteArticleAtomic(p.vaultDir, stageID, relDir, am, ext.ArticleMD, ext.CleanHTML)
 	if err != nil {
 		return CaptureResult{HTTPStatus: status, QualityIssue: issue}, fmt.Errorf("write vault atomic: %w", err)
+	}
+
+	// Preserve existing cold revisions when promoting a cold article back to hot storage.
+	// Fail closed before flipping DB storage_tier to hot so cold history is never orphaned.
+	for _, crev := range oldColdRevs {
+		if _, wErr := vault.WriteRevisionSnapshot(p.vaultDir, relDir, crev); wErr != nil {
+			return CaptureResult{HTTPStatus: status, QualityIssue: issue}, fmt.Errorf("migrate cold revision snapshot rev=%d: %w", crev.RevNo, wErr)
+		}
+	}
+
+	if oldSnap != nil && !isHotExisting {
+		sf, wErr := vault.WriteRevisionSnapshot(p.vaultDir, relDir, *oldSnap)
+		if wErr != nil {
+			return CaptureResult{HTTPStatus: status, QualityIssue: issue}, fmt.Errorf("write revision snapshot: %w", wErr)
+		}
+		savedSnapFile = sf
 	}
 
 	saved, err := p.metaDB.UpsertArticle(ctx, meta.Article{
@@ -295,6 +492,9 @@ func (p *Pipeline) processAndStore(
 		WordCount:           ext.WordCount,
 		IsStarred:           existing.IsStarred,
 		ReadStatus:          firstNonEmpty(existing.ReadStatus, "unread"),
+		TriageStatus:        triageStatus,
+		TriageReason:        triageReason,
+		TriageSource:        triageSource,
 		UserNote:            existing.UserNote,
 		ArchiveStatus:       archiveStatus,
 		CaptureEngine:       engine,
@@ -306,12 +506,55 @@ func (p *Pipeline) processAndStore(
 		ContentSHA256:       contentSHA,
 		TotalSizeBytes:      am.TotalSize,
 		FTSIndexed:          false,
+		RevisionCount:       existing.RevisionCount,
+		LastChangedAt:       existing.LastChangedAt,
+		WatchEnabled:        existing.WatchEnabled,
 		ArchivedAt:          now,
 		CreatedAt:           am.CreatedAt,
 		UpdatedAt:           now,
 	})
 	if err != nil {
 		return CaptureResult{HTTPStatus: status, QualityIssue: issue}, fmt.Errorf("commit article to meta db: %w", err)
+	}
+
+	if oldSnap != nil {
+		revMeta := meta.ArticleRevision{
+			ID:            oldSnap.ID,
+			ArticleID:     saved.ID,
+			RevNo:         oldSnap.RevNo,
+			Title:         oldSnap.Title,
+			WordCount:     oldSnap.WordCount,
+			WordDelta:     oldSnap.WordDelta,
+			AddedLines:    oldSnap.AddedLines,
+			RemovedLines:  oldSnap.RemovedLines,
+			BodySHA256:    oldSnap.BodySHA256,
+			CaptureEngine: oldSnap.CaptureEngine,
+			SnapshotFile:  savedSnapFile,
+			CapturedAt:    oldSnap.CapturedAt,
+			CreatedAt:     oldSnap.CreatedAt,
+		}
+		if rErr := p.metaDB.InsertArticleRevision(ctx, revMeta, oldRevRefs); rErr != nil {
+			p.logger.Error("failed inserting article revision row", "article_id", saved.ID, "rev_no", oldSnap.RevNo, "err", rErr)
+			return CaptureResult{Article: saved, HTTPStatus: status, QualityIssue: issue}, fmt.Errorf("insert article revision rev=%d: %w", oldSnap.RevNo, rErr)
+		}
+		revisionCreated = true
+		if reloaded, gErr := p.metaDB.GetArticle(ctx, saved.ID); gErr == nil {
+			saved = reloaded
+		}
+		p.logger.Info("article revision archived",
+			"article_id", saved.ID,
+			"rev_no", oldSnap.RevNo,
+			"added_lines", oldSnap.AddedLines,
+			"removed_lines", oldSnap.RemovedLines,
+			"word_delta", oldSnap.WordDelta,
+		)
+	}
+
+	// If a concurrent manual triage lock won inside UpsertArticle or revision metadata updated, sync disk meta.json.
+	if revisionCreated || (saved.TriageSource == "manual" && (saved.TriageSource != am.TriageSource || saved.TriageStatus != am.TriageStatus)) {
+		if syncErr := vault.SyncArticleMeta(p.vaultDir, saved); syncErr != nil {
+			p.logger.Warn("failed syncing updated article metadata to meta.json", "article_id", saved.ID, "err", syncErr)
+		}
 	}
 
 	refs := make([]meta.ArticleBlobRef, 0, len(ext.Blobs))
@@ -324,7 +567,8 @@ func (p *Pipeline) processAndStore(
 	}
 	// Always replace article_blobs so re-captures that removed images drop stale references.
 	if err := p.metaDB.ReplaceArticleBlobs(ctx, saved.ID, refs); err != nil {
-		p.logger.Warn("failed updating article_blobs references", "article_id", saved.ID, "err", err)
+		p.logger.Error("failed updating article_blobs references", "article_id", saved.ID, "err", err)
+		return CaptureResult{Article: saved, HTTPStatus: status, QualityIssue: issue, RevisionCreated: revisionCreated}, fmt.Errorf("replace article_blobs: %w", err)
 	}
 
 	if p.onArchived != nil {
@@ -344,7 +588,385 @@ func (p *Pipeline) processAndStore(
 		HTTPStatus:           status,
 		QualityIssue:         issue,
 		NeedsBrowserFallback: needsBrowser,
+		RevisionCreated:      revisionCreated,
 	}, nil
+}
+
+// CheckAndCaptureWatched checks a watched article using HTTP conditional requests
+// (If-None-Match / If-Modified-Since), archives a revision on change, and never clobbers on 304/404/410.
+func (p *Pipeline) CheckAndCaptureWatched(ctx context.Context, articleID, stageID string) (CaptureResult, error) {
+	art, err := p.metaDB.GetArticle(ctx, articleID)
+	if err != nil {
+		return CaptureResult{}, fmt.Errorf("load watched article %s: %w", articleID, err)
+	}
+	canonURL, host, err := CanonicalizeURL(art.CanonicalURL)
+	if err != nil {
+		return CaptureResult{}, fmt.Errorf("invalid watched url %q: %w", art.CanonicalURL, err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, canonURL, nil)
+	if err != nil {
+		return CaptureResult{}, err
+	}
+	if p.userAgent != "" {
+		req.Header.Set("User-Agent", p.userAgent)
+	}
+	req.Header.Set("Accept-Encoding", "gzip, deflate, br")
+	if art.WatchETag != "" {
+		req.Header.Set("If-None-Match", art.WatchETag)
+	}
+	if art.WatchLastModified != "" {
+		req.Header.Set("If-Modified-Since", art.WatchLastModified)
+	}
+
+	resp, err := p.httpClient.Do(req)
+	now := meta.NowRFC3339()
+	if err != nil {
+		// Advance watch_last_checked_at on network error to prevent head-of-line queue starvation.
+		if uErr := p.metaDB.UpdateArticleWatchState(ctx, art.ID, art.WatchETag, art.WatchLastModified, now); uErr != nil {
+			p.logger.Warn("update watch timestamp after fetch error failed", "article_id", art.ID, "err", uErr)
+		}
+		return CaptureResult{}, fmt.Errorf("watch fetch (%s): %w", logging.RedactURL(canonURL), err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode == http.StatusNotModified {
+		etag := firstNonEmpty(resp.Header.Get("ETag"), art.WatchETag)
+		lastMod := firstNonEmpty(resp.Header.Get("Last-Modified"), art.WatchLastModified)
+		if uErr := p.metaDB.UpdateArticleWatchState(ctx, art.ID, etag, lastMod, now); uErr != nil {
+			p.logger.Warn("update watch state after 304 failed", "article_id", art.ID, "err", uErr)
+		}
+		p.logger.Info("watch check unchanged (304)", "article_id", art.ID, "url", logging.RedactURL(canonURL))
+		return CaptureResult{Article: art, HTTPStatus: resp.StatusCode, Unchanged: true}, nil
+	}
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
+		if uErr := p.metaDB.UpdateArticleOriginStatus(ctx, art.ID, "dead_404", now); uErr != nil {
+			p.logger.Warn("update origin dead_404 after watch failed", "article_id", art.ID, "err", uErr)
+		}
+		// Keep previous conditional headers instead of storing error-page headers.
+		if uErr := p.metaDB.UpdateArticleWatchState(ctx, art.ID, art.WatchETag, art.WatchLastModified, now); uErr != nil {
+			p.logger.Warn("update watch timestamp after 404 failed", "article_id", art.ID, "err", uErr)
+		}
+		if updated, gErr := p.metaDB.GetArticle(ctx, art.ID); gErr == nil {
+			if syncErr := vault.SyncArticleMeta(p.vaultDir, updated); syncErr != nil {
+				p.logger.Warn("sync meta.json after watch 404 failed", "article_id", art.ID, "err", syncErr)
+			}
+			art = updated
+		}
+		p.logger.Info("watch check origin gone", "article_id", art.ID, "status", resp.StatusCode)
+		return CaptureResult{Article: art, HTTPStatus: resp.StatusCode, Unchanged: true}, nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// Advance watch_last_checked_at on 5xx/other errors to prevent queue starvation.
+		if uErr := p.metaDB.UpdateArticleWatchState(ctx, art.ID, art.WatchETag, art.WatchLastModified, now); uErr != nil {
+			p.logger.Warn("update watch timestamp after non-2xx failed", "article_id", art.ID, "status", resp.StatusCode, "err", uErr)
+		}
+		return CaptureResult{HTTPStatus: resp.StatusCode}, fmt.Errorf("unexpected watch HTTP status %d", resp.StatusCode)
+	}
+
+	// Replace conditional headers directly from the 200 OK response so removed headers do not go stale.
+	freshETag := resp.Header.Get("ETag")
+	freshLastMod := resp.Header.Get("Last-Modified")
+
+	if art.CaptureEngine == "extension" && art.ArchiveStatus == "archived" {
+		if uErr := p.metaDB.UpdateArticleWatchState(ctx, art.ID, freshETag, freshLastMod, now); uErr != nil {
+			p.logger.Warn("update watch state for extension article failed", "article_id", art.ID, "err", uErr)
+		}
+		p.logger.Info("watch check skipped static overwrite for extension-clipped article", "article_id", art.ID, "url", logging.RedactURL(canonURL))
+		return CaptureResult{Article: art, HTTPStatus: resp.StatusCode, Unchanged: true}, nil
+	}
+	if art.CaptureEngine == "browser" {
+		if !p.RendererEnabled() {
+			if art.ArchiveStatus == "archived" {
+				if uErr := p.metaDB.UpdateArticleWatchState(ctx, art.ID, art.WatchETag, art.WatchLastModified, now); uErr != nil {
+					p.logger.Warn("update watch timestamp for browser article without renderer failed", "article_id", art.ID, "err", uErr)
+				}
+				p.logger.Warn("watch check skipped static overwrite for browser-captured article while renderer is disabled", "article_id", art.ID, "url", logging.RedactURL(canonURL))
+				return CaptureResult{Article: art, HTTPStatus: resp.StatusCode, Unchanged: true}, nil
+			}
+		} else {
+			res, bErr := p.CaptureURLBrowser(ctx, canonURL, firstNonEmpty(art.IngestSource, "manual"), stageID)
+			if bErr != nil {
+				if uErr := p.metaDB.UpdateArticleWatchState(ctx, art.ID, art.WatchETag, art.WatchLastModified, now); uErr != nil {
+					p.logger.Warn("update watch timestamp after browser watch error failed", "article_id", art.ID, "err", uErr)
+				}
+				return res, bErr
+			}
+			if uErr := p.metaDB.UpdateArticleWatchState(ctx, art.ID, freshETag, freshLastMod, now); uErr != nil {
+				p.logger.Warn("update watch state after browser watch fetch failed", "article_id", art.ID, "err", uErr)
+			}
+			return res, nil
+		}
+	}
+
+	data, err := security.ReadLimitedBody(resp, security.MaxHTMLBytes)
+	if err != nil {
+		// Advance watch_last_checked_at so oversized/broken 200 responses cannot starve the watch queue.
+		if uErr := p.metaDB.UpdateArticleWatchState(ctx, art.ID, art.WatchETag, art.WatchLastModified, now); uErr != nil {
+			p.logger.Warn("update watch timestamp after body read error failed", "article_id", art.ID, "err", uErr)
+		}
+		return CaptureResult{HTTPStatus: resp.StatusCode}, err
+	}
+	finalURL := canonURL
+	if resp.Request != nil && resp.Request.URL != nil {
+		finalURL = resp.Request.URL.String()
+	}
+	res, err := p.processAndStore(ctx, art.OriginalURL, canonURL, finalURL, host, string(data), "", resp.StatusCode, "static", firstNonEmpty(art.IngestSource, "manual"), stageID, nil)
+	if err != nil {
+		if uErr := p.metaDB.UpdateArticleWatchState(ctx, art.ID, art.WatchETag, art.WatchLastModified, now); uErr != nil {
+			p.logger.Warn("update watch timestamp after process error failed", "article_id", art.ID, "err", uErr)
+		}
+		return res, err
+	}
+	if uErr := p.metaDB.UpdateArticleWatchState(ctx, art.ID, freshETag, freshLastMod, now); uErr != nil {
+		p.logger.Warn("update watch state after fetch failed", "article_id", art.ID, "err", uErr)
+	}
+	return res, nil
+}
+
+// RestoreRevision non-destructively restores a historical revision as the current article
+// by archiving the current version first into _revisions/.
+func (p *Pipeline) RestoreRevision(ctx context.Context, articleID string, revNo int) (meta.Article, error) {
+	art, err := p.metaDB.GetArticle(ctx, articleID)
+	if err != nil {
+		return meta.Article{}, err
+	}
+	unlockArticle := p.lockArticle(art.URLHash)
+	defer unlockArticle()
+
+	// Re-read article under lock to avoid stale vault_rel_path or revision_count.
+	art, err = p.metaDB.GetArticle(ctx, articleID)
+	if err != nil {
+		return meta.Article{}, err
+	}
+	site, err := p.metaDB.GetSite(ctx, art.SiteID)
+	if err != nil {
+		return meta.Article{}, err
+	}
+	targetRev, err := p.metaDB.GetArticleRevision(ctx, articleID, revNo)
+	if err != nil {
+		return meta.Article{}, err
+	}
+	targetSnap, err := vault.ReadRevisionSnapshot(p.vaultDir, art.VaultRelPath, targetRev.SnapshotFile, revNo)
+	if err != nil {
+		return meta.Article{}, fmt.Errorf("read target revision snapshot: %w", err)
+	}
+
+	curMD, err := vault.ReadArticleFile(p.vaultDir, art.VaultRelPath, "article.md")
+	if err != nil {
+		return meta.Article{}, fmt.Errorf("read current article.md: %w", err)
+	}
+	curClean, cErr := vault.ReadArticleFile(p.vaultDir, art.VaultRelPath, "clean.html")
+	if cErr != nil && !errors.Is(cErr, os.ErrNotExist) {
+		return meta.Article{}, fmt.Errorf("read current clean.html: %w", cErr)
+	}
+	curMeta, mErr := vault.ReadArticleMeta(p.vaultDir, art.VaultRelPath)
+	if mErr != nil {
+		return meta.Article{}, fmt.Errorf("read current meta.json: %w", mErr)
+	}
+
+	var coldRevs []vault.RevisionSnapshot
+	if art.StorageTier == "cold" || vault.IsColdPath(art.VaultRelPath) {
+		revs, lErr := vault.ListRevisionSnapshots(p.vaultDir, art.VaultRelPath)
+		if lErr != nil {
+			return meta.Article{}, fmt.Errorf("load cold revisions before restore: %w", lErr)
+		}
+		coldRevs = revs
+	}
+
+	now := meta.NowRFC3339()
+	nextNo, err := p.metaDB.NextRevisionNo(ctx, art.ID)
+	if err != nil {
+		return meta.Article{}, err
+	}
+	added, removed := diff.LineStats(
+		vault.StripFrontmatter(string(curMD)),
+		vault.StripFrontmatter(targetSnap.ArticleMD),
+	)
+	backupRevID := meta.NewID()
+	backupSnap := vault.RevisionSnapshot{
+		ID:            backupRevID,
+		RevNo:         nextNo,
+		Title:         art.Title,
+		WordCount:     art.WordCount,
+		WordDelta:     targetSnap.WordCount - art.WordCount,
+		AddedLines:    added,
+		RemovedLines:  removed,
+		BodySHA256:    vault.BodySHA256(string(curMD)),
+		CaptureEngine: art.CaptureEngine,
+		CapturedAt:    firstNonEmpty(art.ArchivedAt, art.CreatedAt, now),
+		CreatedAt:     now,
+		Blobs:         curMeta.Blobs,
+		ArticleMD:     string(curMD),
+		CleanHTML:     string(curClean),
+	}
+
+	relDir := art.VaultRelPath
+	if relDir == "" || art.StorageTier == "cold" || vault.IsColdPath(relDir) {
+		relDir = vault.ArticleRelDir(site.Mode, site.SiteKey, art.PublishedAt, art.URLHash, firstNonEmpty(targetSnap.Title, art.Title))
+	}
+
+	var totalImgBytes int64
+	for _, b := range targetSnap.Blobs {
+		totalImgBytes += b.SizeBytes
+	}
+	restoredArchiveStatus := art.ArchiveStatus
+	if restoredArchiveStatus == "" || restoredArchiveStatus == "needs_manual" {
+		restoredArchiveStatus = "archived"
+	}
+	am := vault.ArticleMeta{
+		ID:            art.ID,
+		SiteKey:       site.SiteKey,
+		SiteHost:      site.Host,
+		SiteTitle:     site.Title,
+		SiteBaseURL:   site.BaseURL,
+		SiteMode:      site.Mode,
+		OriginalURL:   art.OriginalURL,
+		CanonicalURL:  art.CanonicalURL,
+		URLHash:       art.URLHash,
+		Title:         firstNonEmpty(targetSnap.Title, art.Title),
+		Author:        art.Author,
+		Excerpt:       art.Excerpt,
+		PublishedAt:   art.PublishedAt,
+		WordCount:     targetSnap.WordCount,
+		IsStarred:     art.IsStarred,
+		ReadStatus:    firstNonEmpty(art.ReadStatus, "unread"),
+		TriageStatus:  firstNonEmpty(art.TriageStatus, "normal"),
+		TriageReason:  art.TriageReason,
+		TriageSource:  art.TriageSource,
+		UserNote:      art.UserNote,
+		Tags:          art.Tags,
+		Collections:   art.CollectionNames,
+		ArchiveStatus: restoredArchiveStatus,
+		CaptureEngine: firstNonEmpty(targetSnap.CaptureEngine, art.CaptureEngine),
+		IngestSource:  firstNonEmpty(art.IngestSource, "manual"),
+		OriginStatus:  firstNonEmpty(art.OriginStatus, "unknown"),
+		TotalSize:     int64(len(targetSnap.ArticleMD)+len(targetSnap.CleanHTML)) + totalImgBytes,
+		RevisionCount: art.RevisionCount,
+		LastChangedAt: now,
+		WatchEnabled:  art.WatchEnabled,
+		Blobs:         targetSnap.Blobs,
+		ArchivedAt:    art.ArchivedAt,
+		CreatedAt:     art.CreatedAt,
+		UpdatedAt:     now,
+	}
+
+	isHot := art.VaultRelPath != "" &&
+		art.StorageTier != "cold" &&
+		!vault.IsColdPath(art.VaultRelPath) &&
+		relDir == art.VaultRelPath
+
+	// For hot in-place restores, persist the backup snapshot BEFORE overwriting the live dir.
+	var backupFile string
+	if isHot {
+		bf, bErr := vault.WriteRevisionSnapshot(p.vaultDir, relDir, backupSnap)
+		if bErr != nil {
+			return meta.Article{}, fmt.Errorf("write backup revision before restore: %w", bErr)
+		}
+		backupFile = bf
+	}
+
+	contentSHA, err := vault.WriteArticleAtomic(p.vaultDir, "restore_"+meta.NewID(), relDir, am, targetSnap.ArticleMD, targetSnap.CleanHTML)
+	if err != nil {
+		return meta.Article{}, fmt.Errorf("write restored article: %w", err)
+	}
+	for _, crev := range coldRevs {
+		if _, wErr := vault.WriteRevisionSnapshot(p.vaultDir, relDir, crev); wErr != nil {
+			return meta.Article{}, fmt.Errorf("migrate cold revision on restore rev=%d: %w", crev.RevNo, wErr)
+		}
+	}
+	if !isHot {
+		bf, bErr := vault.WriteRevisionSnapshot(p.vaultDir, relDir, backupSnap)
+		if bErr != nil {
+			return meta.Article{}, fmt.Errorf("write backup revision before restore: %w", bErr)
+		}
+		backupFile = bf
+	}
+
+	var backupRefs []meta.ArticleRevisionBlobRef
+	for _, be := range curMeta.Blobs {
+		backupRefs = append(backupRefs, meta.ArticleRevisionBlobRef{
+			RevisionID:  backupRevID,
+			ArticleID:   art.ID,
+			BlobSHA256:  be.SHA256,
+			OriginalURL: be.OriginalURL,
+		})
+	}
+	if err := p.metaDB.InsertArticleRevision(ctx, meta.ArticleRevision{
+		ID:            backupRevID,
+		ArticleID:     art.ID,
+		RevNo:         backupSnap.RevNo,
+		Title:         backupSnap.Title,
+		WordCount:     backupSnap.WordCount,
+		WordDelta:     backupSnap.WordDelta,
+		AddedLines:    backupSnap.AddedLines,
+		RemovedLines:  backupSnap.RemovedLines,
+		BodySHA256:    backupSnap.BodySHA256,
+		CaptureEngine: backupSnap.CaptureEngine,
+		SnapshotFile:  backupFile,
+		CapturedAt:    backupSnap.CapturedAt,
+		CreatedAt:     backupSnap.CreatedAt,
+	}, backupRefs); err != nil {
+		return meta.Article{}, fmt.Errorf("record backup revision: %w", err)
+	}
+
+	restoredRefs := make([]meta.ArticleBlobRef, 0, len(targetSnap.Blobs))
+	for _, be := range targetSnap.Blobs {
+		restoredRefs = append(restoredRefs, meta.ArticleBlobRef{
+			ArticleID:   art.ID,
+			BlobSHA256:  be.SHA256,
+			OriginalURL: be.OriginalURL,
+		})
+	}
+	saved, err := p.metaDB.UpsertArticle(ctx, meta.Article{
+		ID:                  art.ID,
+		SiteID:              art.SiteID,
+		OriginalURL:         art.OriginalURL,
+		CanonicalURL:        art.CanonicalURL,
+		URLHash:             art.URLHash,
+		Title:               am.Title,
+		Author:              art.Author,
+		Excerpt:             art.Excerpt,
+		PublishedAt:         art.PublishedAt,
+		WordCount:           targetSnap.WordCount,
+		IsStarred:           art.IsStarred,
+		ReadStatus:          art.ReadStatus,
+		TriageStatus:        firstNonEmpty(art.TriageStatus, "normal"),
+		TriageReason:        art.TriageReason,
+		TriageSource:        art.TriageSource,
+		UserNote:            art.UserNote,
+		ArchiveStatus:       am.ArchiveStatus,
+		CaptureEngine:       am.CaptureEngine,
+		IngestSource:        am.IngestSource,
+		OriginStatus:        am.OriginStatus,
+		OriginLastCheckedAt: art.OriginLastCheckedAt,
+		StorageTier:         "hot",
+		VaultRelPath:        relDir,
+		ContentSHA256:       contentSHA,
+		TotalSizeBytes:      am.TotalSize,
+		FTSIndexed:          false,
+		RevisionCount:       art.RevisionCount + 1,
+		LastChangedAt:       now,
+		WatchEnabled:        art.WatchEnabled,
+		ArchivedAt:          art.ArchivedAt,
+		CreatedAt:           art.CreatedAt,
+		UpdatedAt:           now,
+	})
+	if err != nil {
+		return meta.Article{}, fmt.Errorf("update restored article row: %w", err)
+	}
+	if err := p.metaDB.ReplaceArticleBlobs(ctx, saved.ID, restoredRefs); err != nil {
+		p.logger.Error("replace article_blobs on restore failed", "article_id", saved.ID, "err", err)
+		return saved, fmt.Errorf("replace article_blobs after restore: %w", err)
+	}
+	if err := vault.SyncArticleMeta(p.vaultDir, saved); err != nil {
+		p.logger.Error("sync meta.json on restore failed", "article_id", saved.ID, "err", err)
+		return saved, fmt.Errorf("sync meta.json after restore: %w", err)
+	}
+	if p.onArchived != nil {
+		p.onArchived()
+	}
+	p.logger.Info("article restored from revision", "article_id", saved.ID, "restored_rev_no", revNo, "backup_rev_no", nextNo)
+	return saved, nil
 }
 
 // CheckOrigin probes the original URL and classifies liveness for dead-link badges.

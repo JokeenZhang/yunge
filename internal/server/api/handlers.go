@@ -22,10 +22,12 @@ import (
 	"github.com/yunge-org/yunge/internal/connectors"
 	"github.com/yunge-org/yunge/internal/db/meta"
 	"github.com/yunge-org/yunge/internal/db/search"
+	"github.com/yunge-org/yunge/internal/diff"
 	"github.com/yunge-org/yunge/internal/discovery"
 	"github.com/yunge-org/yunge/internal/logging"
 	"github.com/yunge-org/yunge/internal/queue"
 	"github.com/yunge-org/yunge/internal/security"
+	"github.com/yunge-org/yunge/internal/triage"
 	"github.com/yunge-org/yunge/internal/vault"
 )
 
@@ -480,10 +482,11 @@ func (h *Handler) ExportSite(w http.ResponseWriter, r *http.Request) {
 	ct, cid := "", ""
 	for {
 		page, lErr := h.metaDB.ListArticles(r.Context(), meta.ArticleFilter{
-			SiteID:     site.ID,
-			CursorTime: ct,
-			CursorID:   cid,
-			Limit:      100,
+			SiteID:          site.ID,
+			IncludeLowValue: true,
+			CursorTime:      ct,
+			CursorID:        cid,
+			Limit:           100,
 		})
 		if lErr != nil {
 			break
@@ -576,14 +579,16 @@ func (h *Handler) ImportLinkding(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) ListArticles(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	f := meta.ArticleFilter{
-		SiteID:        strings.TrimSpace(q.Get("site_id")),
-		GroupID:       strings.TrimSpace(q.Get("group_id")),
-		CollectionID:  strings.TrimSpace(q.Get("collection_id")),
-		Tag:           strings.TrimSpace(q.Get("tag")),
-		Mode:          strings.TrimSpace(q.Get("mode")),
-		ReadStatus:    strings.TrimSpace(q.Get("read_status")),
-		OriginStatus:  strings.TrimSpace(q.Get("origin_status")),
-		ArchiveStatus: strings.TrimSpace(q.Get("archive_status")),
+		SiteID:          strings.TrimSpace(q.Get("site_id")),
+		GroupID:         strings.TrimSpace(q.Get("group_id")),
+		CollectionID:    strings.TrimSpace(q.Get("collection_id")),
+		Tag:             strings.TrimSpace(q.Get("tag")),
+		Mode:            strings.TrimSpace(q.Get("mode")),
+		ReadStatus:      strings.TrimSpace(q.Get("read_status")),
+		TriageStatus:    strings.TrimSpace(q.Get("triage_status")),
+		IncludeLowValue: q.Get("include_low_value") == "1",
+		OriginStatus:    strings.TrimSpace(q.Get("origin_status")),
+		ArchiveStatus:   strings.TrimSpace(q.Get("archive_status")),
 	}
 	if v := q.Get("is_starred"); v == "1" || strings.EqualFold(v, "true") {
 		b := true
@@ -653,6 +658,9 @@ func (h *Handler) UpdateArticle(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		IsStarred     *bool     `json:"is_starred"`
 		ReadStatus    *string   `json:"read_status"`
+		TriageStatus  *string   `json:"triage_status"`
+		TriageReason  *string   `json:"triage_reason"`
+		WatchEnabled  *bool     `json:"watch_enabled"`
 		UserNote      *string   `json:"user_note"`
 		Tags          *[]string `json:"tags"`
 		CollectionIDs *[]string `json:"collection_ids"`
@@ -664,6 +672,9 @@ func (h *Handler) UpdateArticle(w http.ResponseWriter, r *http.Request) {
 	updated, err := h.metaDB.UpdateArticle(r.Context(), id, meta.ArticlePatch{
 		IsStarred:     req.IsStarred,
 		ReadStatus:    req.ReadStatus,
+		TriageStatus:  req.TriageStatus,
+		TriageReason:  req.TriageReason,
+		WatchEnabled:  req.WatchEnabled,
 		UserNote:      req.UserNote,
 		Tags:          req.Tags,
 		CollectionIDs: req.CollectionIDs,
@@ -732,28 +743,45 @@ func (h *Handler) DeleteSite(w http.ResponseWriter, r *http.Request) {
 // Search handles GET /api/v1/search?q=... using FTS5 trigram (>=3 runes) or LIKE fallback (<3 runes).
 func (h *Handler) Search(w http.ResponseWriter, r *http.Request) {
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	includeLow := r.URL.Query().Get("include_low_value") == "1"
 	if q == "" {
-		writeJSON(w, http.StatusOK, map[string]any{"query": "", "engine": "none", "items": []any{}})
+		writeJSON(w, http.StatusOK, map[string]any{"query": "", "engine": "none", "items": []any{}, "hidden_low_value": 0})
 		return
 	}
 	if utf8.RuneCountInString(q) < 3 {
 		page, err := h.metaDB.ListArticles(r.Context(), meta.ArticleFilter{
-			QueryLike: q,
-			Limit:     30,
+			QueryLike:       q,
+			IncludeLowValue: includeLow,
+			Limit:           30,
 		})
 		if err != nil {
 			h.logger.Error("short search failed", "err", err)
 			writeError(w, http.StatusInternalServerError, "search failed")
 			return
 		}
+		hidden := 0
+		if !includeLow {
+			lowPage, lErr := h.metaDB.ListArticles(r.Context(), meta.ArticleFilter{
+				QueryLike:    q,
+				TriageStatus: "low_value",
+				Page:         1,
+				Limit:        1,
+			})
+			if lErr != nil {
+				h.logger.Warn("api search: count hidden low_value failed", "err", lErr)
+			} else {
+				hidden = lowPage.Total
+			}
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"query":  q,
-			"engine": "like",
-			"items":  page.Items,
+			"query":            q,
+			"engine":           "like",
+			"items":            page.Items,
+			"hidden_low_value": hidden,
 		})
 		return
 	}
-	hits, err := h.searchDB.Query(r.Context(), q, 30)
+	hits, err := h.searchDB.Query(r.Context(), q, 1000)
 	if err != nil {
 		h.logger.Error("fts search failed", "err", err)
 		writeError(w, http.StatusInternalServerError, "search failed")
@@ -771,18 +799,386 @@ func (h *Handler) Search(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "search failed")
 		return
 	}
+	hidden := 0
 	items := make([]map[string]any, 0, len(articles))
 	for _, a := range articles {
+		if !includeLow && a.TriageStatus == "low_value" {
+			hidden++
+			continue
+		}
+		if len(items) >= 30 {
+			continue
+		}
 		items = append(items, map[string]any{
 			"article": a,
 			"snippet": snippets[a.ID],
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"query":  q,
-		"engine": "fts5",
-		"items":  items,
+		"query":            q,
+		"engine":           "fts5",
+		"items":            items,
+		"hidden_low_value": hidden,
 	})
+}
+
+// ListTriageRules handles GET /api/v1/triage/rules.
+func (h *Handler) ListTriageRules(w http.ResponseWriter, r *http.Request) {
+	rules, err := h.metaDB.ListTriageRules(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to list triage rules")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": rules})
+}
+
+// CreateTriageRule handles POST /api/v1/triage/rules.
+func (h *Handler) CreateTriageRule(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name       string                 `json:"name"`
+		Category   string                 `json:"category"`
+		Enabled    *bool                  `json:"enabled"`
+		Priority   int                    `json:"priority"`
+		ScopeHost  string                 `json:"scope_host"`
+		MatchMode  string                 `json:"match_mode"`
+		Conditions []meta.TriageCondition `json:"conditions"`
+		Action     string                 `json:"action"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+	rule := meta.TriageRule{
+		Name:       strings.TrimSpace(req.Name),
+		Category:   strings.TrimSpace(req.Category),
+		Enabled:    enabled,
+		Priority:   req.Priority,
+		ScopeHost:  strings.TrimSpace(req.ScopeHost),
+		MatchMode:  strings.TrimSpace(req.MatchMode),
+		Conditions: req.Conditions,
+		Action:     strings.TrimSpace(req.Action),
+	}
+	if err := triage.ValidateRule(rule); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	created, err := h.metaDB.CreateTriageRule(r.Context(), rule)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := h.syncTriageRulesVault(r.Context()); err != nil {
+		h.logger.Error("sync vault triage_rules.json failed after create", "err", err)
+		writeError(w, http.StatusInternalServerError, "updated database but failed syncing triage_rules.json")
+		return
+	}
+	writeJSON(w, http.StatusCreated, created)
+}
+
+// UpdateTriageRule handles PATCH /api/v1/triage/rules/{id}.
+func (h *Handler) UpdateTriageRule(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	existing, err := h.metaDB.GetTriageRule(r.Context(), id)
+	if errors.Is(err, meta.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "triage rule not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load triage rule")
+		return
+	}
+	var req struct {
+		Name       *string                 `json:"name"`
+		Category   *string                 `json:"category"`
+		Enabled    *bool                   `json:"enabled"`
+		Priority   *int                    `json:"priority"`
+		ScopeHost  *string                 `json:"scope_host"`
+		MatchMode  *string                 `json:"match_mode"`
+		Conditions *[]meta.TriageCondition `json:"conditions"`
+		Action     *string                 `json:"action"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	candidate := existing
+	if req.Name != nil {
+		candidate.Name = *req.Name
+	}
+	if req.Category != nil {
+		candidate.Category = *req.Category
+	}
+	if req.ScopeHost != nil {
+		candidate.ScopeHost = *req.ScopeHost
+	}
+	if req.MatchMode != nil {
+		if strings.TrimSpace(*req.MatchMode) == "" {
+			writeError(w, http.StatusBadRequest, "match_mode cannot be empty")
+			return
+		}
+		candidate.MatchMode = *req.MatchMode
+	}
+	if req.Conditions != nil {
+		candidate.Conditions = *req.Conditions
+	}
+	if req.Action != nil {
+		if strings.TrimSpace(*req.Action) == "" {
+			writeError(w, http.StatusBadRequest, "action cannot be empty")
+			return
+		}
+		candidate.Action = *req.Action
+	}
+	if err := triage.ValidateRule(candidate); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	updated, err := h.metaDB.UpdateTriageRule(r.Context(), id, meta.TriageRulePatch{
+		Name:       req.Name,
+		Category:   req.Category,
+		Enabled:    req.Enabled,
+		Priority:   req.Priority,
+		ScopeHost:  req.ScopeHost,
+		MatchMode:  req.MatchMode,
+		Conditions: req.Conditions,
+		Action:     req.Action,
+	})
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := h.syncTriageRulesVault(r.Context()); err != nil {
+		h.logger.Error("sync vault triage_rules.json failed after update", "err", err)
+		writeError(w, http.StatusInternalServerError, "updated database but failed syncing triage_rules.json")
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+// DeleteTriageRule handles DELETE /api/v1/triage/rules/{id}.
+func (h *Handler) DeleteTriageRule(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := h.metaDB.DeleteTriageRule(r.Context(), id); errors.Is(err, meta.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "triage rule not found")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	if err := h.syncTriageRulesVault(r.Context()); err != nil {
+		h.logger.Error("sync vault triage_rules.json failed after delete", "err", err)
+		writeError(w, http.StatusInternalServerError, "updated database but failed syncing triage_rules.json")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// ListArticleRevisions handles GET /api/v1/articles/{id}/revisions.
+func (h *Handler) ListArticleRevisions(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	art, err := h.metaDB.GetArticle(r.Context(), id)
+	if errors.Is(err, meta.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "article not found")
+		return
+	}
+	if err != nil {
+		h.logger.Error("load article for revisions failed", "article_id", id, "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to load article")
+		return
+	}
+	revs, err := h.metaDB.ListArticleRevisions(r.Context(), id)
+	if err != nil {
+		h.logger.Error("list article revisions failed", "article_id", id, "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to list revisions")
+		return
+	}
+	if revs == nil {
+		revs = []meta.ArticleRevision{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"article_id":     art.ID,
+		"revision_count": art.RevisionCount,
+		"items":          revs,
+	})
+}
+
+var errInvalidRevisionSelector = errors.New("invalid revision selector")
+
+// DiffArticleRevisions handles GET /api/v1/articles/{id}/revisions/diff?from=<rev_no>&to=<rev_no|current>&ignore_ws=1.
+func (h *Handler) DiffArticleRevisions(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	art, err := h.metaDB.GetArticle(r.Context(), id)
+	if errors.Is(err, meta.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "article not found")
+		return
+	}
+	if err != nil {
+		h.logger.Error("load article for revision diff failed", "article_id", id, "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to load article")
+		return
+	}
+	fromParam := strings.TrimSpace(r.URL.Query().Get("from"))
+	toParam := strings.TrimSpace(r.URL.Query().Get("to"))
+	if toParam == "" {
+		toParam = "current"
+	}
+	ignoreWS := r.URL.Query().Get("ignore_ws") == "1"
+
+	readVersion := func(spec string) (string, string, error) {
+		if spec == "current" {
+			raw, rErr := vault.ReadArticleFile(h.vaultDir, art.VaultRelPath, "article.md")
+			if rErr != nil {
+				return "", "", rErr
+			}
+			return art.Title, vault.StripFrontmatter(string(raw)), nil
+		}
+		revNo, pErr := strconv.Atoi(spec)
+		if pErr != nil || revNo <= 0 {
+			return "", "", fmt.Errorf("%w: %q", errInvalidRevisionSelector, spec)
+		}
+		revMeta, gErr := h.metaDB.GetArticleRevision(r.Context(), art.ID, revNo)
+		if gErr != nil {
+			return "", "", gErr
+		}
+		snap, sErr := vault.ReadRevisionSnapshot(h.vaultDir, art.VaultRelPath, revMeta.SnapshotFile, revNo)
+		if sErr != nil {
+			return "", "", sErr
+		}
+		return snap.Title, vault.StripFrontmatter(snap.ArticleMD), nil
+	}
+
+	if fromParam == "" {
+		revs, lErr := h.metaDB.ListArticleRevisions(r.Context(), art.ID)
+		if lErr != nil {
+			h.logger.Error("list revisions for default diff failed", "article_id", art.ID, "err", lErr)
+			writeError(w, http.StatusInternalServerError, "failed to load revisions")
+			return
+		}
+		if len(revs) == 0 {
+			writeError(w, http.StatusNotFound, "no historical revisions found")
+			return
+		}
+		fromParam = strconv.Itoa(revs[0].RevNo)
+	}
+
+	fromTitle, fromBody, err := readVersion(fromParam)
+	if err != nil {
+		switch {
+		case errors.Is(err, errInvalidRevisionSelector):
+			writeError(w, http.StatusBadRequest, "invalid source revision selector")
+		case errors.Is(err, meta.ErrNotFound), errors.Is(err, os.ErrNotExist):
+			writeError(w, http.StatusNotFound, "source revision not found")
+		default:
+			h.logger.Error("read source revision snapshot failed", "article_id", art.ID, "from", fromParam, "err", err)
+			writeError(w, http.StatusInternalServerError, "failed to load revision snapshot")
+		}
+		return
+	}
+	toTitle, toBody, err := readVersion(toParam)
+	if err != nil {
+		switch {
+		case errors.Is(err, errInvalidRevisionSelector):
+			writeError(w, http.StatusBadRequest, "invalid target revision selector")
+		case errors.Is(err, meta.ErrNotFound), errors.Is(err, os.ErrNotExist):
+			writeError(w, http.StatusNotFound, "target revision not found")
+		default:
+			h.logger.Error("read target revision snapshot failed", "article_id", art.ID, "to", toParam, "err", err)
+			writeError(w, http.StatusInternalServerError, "failed to load revision snapshot")
+		}
+		return
+	}
+
+	result := diff.Compare(fromBody, toBody, diff.Options{
+		ContextLines:     3,
+		IgnoreWhitespace: ignoreWS,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"article_id": art.ID,
+		"from":       fromParam,
+		"to":         toParam,
+		"from_title": fromTitle,
+		"to_title":   toTitle,
+		"diff":       result,
+	})
+}
+
+// RestoreArticleRevision handles POST /api/v1/articles/{id}/revisions/{rev_no}/restore.
+func (h *Handler) RestoreArticleRevision(w http.ResponseWriter, r *http.Request) {
+	if h.pipeline == nil {
+		writeError(w, http.StatusServiceUnavailable, "capture pipeline unavailable")
+		return
+	}
+	id := r.PathValue("id")
+	revNo, err := strconv.Atoi(r.PathValue("rev_no"))
+	if err != nil || revNo <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid revision number")
+		return
+	}
+	updated, err := h.pipeline.RestoreRevision(r.Context(), id, revNo)
+	if errors.Is(err, meta.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "article or revision not found")
+		return
+	}
+	if err != nil {
+		h.logger.Error("restore article revision failed", "article_id", id, "rev_no", revNo, "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to restore revision")
+		return
+	}
+	if h.runner != nil {
+		h.runner.NotifyFTS()
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+// TriggerArticleWatchCheck handles POST /api/v1/articles/{id}/watch-check.
+func (h *Handler) TriggerArticleWatchCheck(w http.ResponseWriter, r *http.Request) {
+	art, err := h.metaDB.GetArticle(r.Context(), r.PathValue("id"))
+	if errors.Is(err, meta.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "article not found")
+		return
+	}
+	if err != nil {
+		h.logger.Error("load article for watch check failed", "article_id", r.PathValue("id"), "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to load article")
+		return
+	}
+	job, err := h.scheduler.Enqueue(r.Context(), "check_watch", art.CanonicalURL, art.SiteID, art.ID, queue.PriorityContentWatch)
+	if err != nil {
+		h.logger.Error("enqueue watch check failed", "article_id", art.ID, "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to enqueue watch check")
+		return
+	}
+	if h.runner != nil {
+		h.runner.NotifyJob()
+	}
+	writeJSON(w, http.StatusAccepted, job)
+}
+
+// RescanTriage handles POST /api/v1/triage/rescan ({"dry_run": true|false}).
+func (h *Handler) RescanTriage(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		DryRun bool `json:"dry_run"`
+	}
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := decodeJSON(r, &req); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	res, err := triage.RescanLibrary(r.Context(), h.metaDB, h.vaultDir, req.DryRun, h.logger)
+	if err != nil {
+		h.logger.Error("triage rescan failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "triage rescan failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (h *Handler) syncTriageRulesVault(ctx context.Context) error {
+	return triage.SyncTriageRulesFromDB(ctx, h.metaDB, h.vaultDir)
 }
 
 // ListSiteGroups handles GET /api/v1/site-groups.
@@ -880,26 +1276,30 @@ func (h *Handler) GetSite(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) UpdateSite(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var req struct {
-		GroupID     *string          `json:"group_id"`
-		Title       *string          `json:"title"`
-		Description *string          `json:"description"`
-		Mode        *string          `json:"mode"`
-		SortOrder   *int             `json:"sort_order"`
-		Config      *meta.SiteConfig `json:"config"`
-		SyncEnabled *bool            `json:"sync_enabled"`
+		GroupID            *string          `json:"group_id"`
+		Title              *string          `json:"title"`
+		Description        *string          `json:"description"`
+		Mode               *string          `json:"mode"`
+		SortOrder          *int             `json:"sort_order"`
+		Config             *meta.SiteConfig `json:"config"`
+		SyncEnabled        *bool            `json:"sync_enabled"`
+		WatchEnabled       *bool            `json:"watch_enabled"`
+		WatchIntervalHours *int             `json:"watch_interval_hours"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	s, err := h.metaDB.UpdateSite(r.Context(), id, meta.SitePatch{
-		GroupID:     req.GroupID,
-		Title:       req.Title,
-		Description: req.Description,
-		Mode:        req.Mode,
-		SortOrder:   req.SortOrder,
-		Config:      req.Config,
-		SyncEnabled: req.SyncEnabled,
+		GroupID:            req.GroupID,
+		Title:              req.Title,
+		Description:        req.Description,
+		Mode:               req.Mode,
+		SortOrder:          req.SortOrder,
+		Config:             req.Config,
+		SyncEnabled:        req.SyncEnabled,
+		WatchEnabled:       req.WatchEnabled,
+		WatchIntervalHours: req.WatchIntervalHours,
 	})
 	if errors.Is(err, meta.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "site not found")

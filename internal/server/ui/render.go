@@ -23,8 +23,33 @@ import (
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/atom"
 
+	"github.com/yunge-org/yunge/internal/capture"
 	"github.com/yunge-org/yunge/internal/vault"
 )
+
+// ArticleLinkTarget describes a local archived article matched by URL hash.
+type ArticleLinkTarget struct {
+	ID    string
+	Title string
+}
+
+// LinkResolver batch-resolves canonical URL hashes to archived articles.
+type LinkResolver func(hashes []string) map[string]ArticleLinkTarget
+
+// RenderOptions configures optional behaviors during Markdown rendering.
+type RenderOptions struct {
+	ArticleID    string
+	ArticleTitle string
+	BackQuery    string
+	ResolveLinks LinkResolver
+}
+
+// RenderResult carries rendered HTML, extracted TOC, and link rewrite metadata.
+type RenderResult struct {
+	HTML              template.HTML
+	TOC               []TOCEntry
+	InternalLinkCount int
+}
 
 // TOCEntry represents a heading extracted from rendered article HTML.
 type TOCEntry struct {
@@ -307,6 +332,23 @@ var markdownEngine = goldmark.New(
 // RenderMarkdown converts article.md (stripping YAML frontmatter) into safe HTML and extracts TOC entries.
 // When articleTitle is provided, a matching leading h1/h2 is stripped from both body and TOC.
 func RenderMarkdown(rawMD string, articleID string, articleTitle ...string) (template.HTML, []TOCEntry, error) {
+	title := ""
+	if len(articleTitle) > 0 {
+		title = articleTitle[0]
+	}
+	res, err := RenderMarkdownWithOptions(rawMD, RenderOptions{
+		ArticleID:    articleID,
+		ArticleTitle: title,
+	})
+	if err != nil {
+		return "", nil, err
+	}
+	return res.HTML, res.TOC, nil
+}
+
+// RenderMarkdownWithOptions converts article.md into safe HTML, extracts TOC entries,
+// and optionally rewrites links pointing to archived articles in the local library.
+func RenderMarkdownWithOptions(rawMD string, opts RenderOptions) (RenderResult, error) {
 	body := vault.StripFrontmatter(rawMD)
 	// Rewrite 4-level vault blob links to absolute /vault/_blobs/ URLs for the reader page.
 	body = strings.ReplaceAll(body, "../../../../_blobs/", "/vault/_blobs/")
@@ -315,22 +357,21 @@ func RenderMarkdown(rawMD string, articleID string, articleTitle ...string) (tem
 
 	var buf bytes.Buffer
 	if err := markdownEngine.Convert([]byte(normalized), &buf); err != nil {
-		return "", nil, err
+		return RenderResult{}, err
 	}
 
-	title := ""
-	if len(articleTitle) > 0 {
-		title = articleTitle[0]
-	}
-	processed, toc, err := postProcessRenderedHTML(buf.String(), title)
+	processed, toc, internalCount, err := postProcessRenderedHTML(buf.String(), opts)
 	if err != nil {
-		return "", nil, err
+		return RenderResult{}, err
 	}
 
 	processed = restoreMathBlocks(processed, mathBlocks)
 
-	_ = articleID
-	return template.HTML(processed), toc, nil
+	return RenderResult{
+		HTML:              template.HTML(processed),
+		TOC:               toc,
+		InternalLinkCount: internalCount,
+	}, nil
 }
 
 func preprocessMarkdown(raw string) (string, []mathPlaceholder) {
@@ -427,7 +468,7 @@ func restoreMathBlocks(rendered string, blocks []mathPlaceholder) string {
 	return out
 }
 
-func postProcessRenderedHTML(rawHTML string, articleTitle string) (string, []TOCEntry, error) {
+func postProcessRenderedHTML(rawHTML string, opts RenderOptions) (string, []TOCEntry, int, error) {
 	bodyCtx := &html.Node{
 		Type:     html.ElementNode,
 		DataAtom: atom.Body,
@@ -435,7 +476,7 @@ func postProcessRenderedHTML(rawHTML string, articleTitle string) (string, []TOC
 	}
 	nodes, err := html.ParseFragment(strings.NewReader(rawHTML), bodyCtx)
 	if err != nil {
-		return "", nil, err
+		return "", nil, 0, err
 	}
 	root := &html.Node{Type: html.ElementNode, DataAtom: atom.Body, Data: "body"}
 	for _, n := range nodes {
@@ -443,7 +484,7 @@ func postProcessRenderedHTML(rawHTML string, articleTitle string) (string, []TOC
 	}
 
 	// Remove a leading h1/h2 matching the article title so it is not duplicated in body or TOC.
-	if normTitle := normalizeHeadingTitle(articleTitle); normTitle != "" {
+	if normTitle := normalizeHeadingTitle(opts.ArticleTitle); normTitle != "" {
 		if first := firstElementChild(root); first != nil {
 			ftag := strings.ToLower(first.Data)
 			if ftag == "h1" || ftag == "h2" {
@@ -454,6 +495,16 @@ func postProcessRenderedHTML(rawHTML string, articleTitle string) (string, []TOC
 			}
 		}
 	}
+
+	type linkCandidate struct {
+		node     *html.Node
+		origHref string
+		fragment string
+		hashes   []string
+	}
+	var linkCandidates []linkCandidate
+	var uniqueHashes []string
+	seenHashes := make(map[string]struct{})
 
 	usedIDs := make(map[string]bool)
 	var toc []TOCEntry
@@ -548,6 +599,23 @@ func postProcessRenderedHTML(rawHTML string, articleTitle string) (string, []TOC
 				if strings.HasPrefix(lowerHref, "http://") || strings.HasPrefix(lowerHref, "https://") {
 					setAttr(c, "target", "_blank")
 					setAttr(c, "rel", "noopener noreferrer")
+					if opts.ResolveLinks != nil {
+						hashes, frag := candidateURLHashes(href)
+						if len(hashes) > 0 {
+							linkCandidates = append(linkCandidates, linkCandidate{
+								node:     c,
+								origHref: href,
+								fragment: frag,
+								hashes:   hashes,
+							})
+							for _, h := range hashes {
+								if _, exists := seenHashes[h]; !exists {
+									seenHashes[h] = struct{}{}
+									uniqueHashes = append(uniqueHashes, h)
+								}
+							}
+						}
+					}
 				}
 				c = next
 				continue
@@ -579,6 +647,51 @@ func postProcessRenderedHTML(rawHTML string, articleTitle string) (string, []TOC
 
 	walk(root, false)
 
+	internalCount := 0
+	if opts.ResolveLinks != nil && len(linkCandidates) > 0 && len(uniqueHashes) > 0 {
+		resolved := opts.ResolveLinks(uniqueHashes)
+		for _, lc := range linkCandidates {
+			var matched ArticleLinkTarget
+			found := false
+			for _, h := range lc.hashes {
+				target, ok := resolved[h]
+				if !ok || target.ID == "" || target.ID == opts.ArticleID {
+					continue
+				}
+				matched = target
+				found = true
+				break
+			}
+			if !found {
+				continue
+			}
+			internalHref := "/articles/" + matched.ID
+			if opts.BackQuery != "" {
+				internalHref += "?back=" + url.QueryEscape(opts.BackQuery)
+			}
+			if lc.fragment != "" {
+				internalHref += "#" + lc.fragment
+			}
+			setAttr(lc.node, "href", internalHref)
+			removeAttr(lc.node, "target")
+			removeAttr(lc.node, "rel")
+			if origTitle := strings.TrimSpace(getAttr(lc.node, "title")); origTitle != "" {
+				setAttr(lc.node, "data-original-title", origTitle)
+			}
+			label := "站内归档文章"
+			if t := strings.TrimSpace(matched.Title); t != "" {
+				label = "站内归档：" + t
+			}
+			setAttr(lc.node, "title", label)
+			setAttr(lc.node, "data-internal-link", "1")
+			setAttr(lc.node, "data-internal-href", internalHref)
+			setAttr(lc.node, "data-original-href", lc.origHref)
+			setAttr(lc.node, "data-internal-title", label)
+			addCSSClass(lc.node, "internal-archive-link")
+			internalCount++
+		}
+	}
+
 	if len(toc) > 0 {
 		minLevel := toc[0].Level
 		for _, e := range toc[1:] {
@@ -601,10 +714,10 @@ func postProcessRenderedHTML(rawHTML string, articleTitle string) (string, []TOC
 	var out bytes.Buffer
 	for c := root.FirstChild; c != nil; c = c.NextSibling {
 		if err := html.Render(&out, c); err != nil {
-			return "", nil, err
+			return "", nil, 0, err
 		}
 	}
-	return out.String(), toc, nil
+	return out.String(), toc, internalCount, nil
 }
 
 func transformCallout(bq *html.Node) (string, bool) {
@@ -836,6 +949,81 @@ func setAttr(n *html.Node, key, val string) {
 		}
 	}
 	n.Attr = append(n.Attr, html.Attribute{Key: key, Val: val})
+}
+
+func candidateURLHashes(rawHref string) ([]string, string) {
+	parsed, err := url.Parse(strings.TrimSpace(rawHref))
+	if err != nil {
+		return nil, ""
+	}
+	fragment := parsed.EscapedFragment()
+
+	canon, _, err := capture.CanonicalizeURL(rawHref)
+	if err != nil || canon == "" {
+		return nil, fragment
+	}
+	cu, err := url.Parse(canon)
+	if err != nil {
+		return nil, fragment
+	}
+
+	slashToggled := toggleURLTrailingSlash(*cu)
+	candidates := []string{
+		canon,
+		slashToggled,
+		toggleURLScheme(canon),
+		toggleURLScheme(slashToggled),
+	}
+
+	seen := make(map[string]struct{}, len(candidates))
+	hashes := make([]string, 0, len(candidates))
+	for _, cand := range candidates {
+		if cand == "" {
+			continue
+		}
+		if _, dup := seen[cand]; dup {
+			continue
+		}
+		seen[cand] = struct{}{}
+		hashes = append(hashes, capture.URLHash(cand))
+	}
+	return hashes, fragment
+}
+
+func toggleURLTrailingSlash(u url.URL) string {
+	switch {
+	case u.Path == "":
+		u.Path = "/"
+	case u.Path == "/":
+		u.Path = ""
+	case strings.HasSuffix(u.Path, "/"):
+		u.Path = strings.TrimSuffix(u.Path, "/")
+	default:
+		u.Path += "/"
+	}
+	return u.String()
+}
+
+func toggleURLScheme(raw string) string {
+	switch {
+	case strings.HasPrefix(raw, "https://"):
+		return "http://" + raw[len("https://"):]
+	case strings.HasPrefix(raw, "http://"):
+		return "https://" + raw[len("http://"):]
+	default:
+		return ""
+	}
+}
+
+func removeAttr(n *html.Node, key string) {
+	out := n.Attr[:0]
+	for _, a := range n.Attr {
+		if strings.EqualFold(a.Key, key) {
+			continue
+		}
+		out = append(out, a)
+	}
+	n.Attr = out
 }
 
 func hasCSSClass(n *html.Node, cls string) bool {
