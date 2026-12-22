@@ -1,0 +1,211 @@
+{{define "content"}}
+<div class="topbar" style="margin-bottom:14px;">
+  <form class="toolbar-form" method="get" action="/search" style="max-width:720px; flex:1;">
+    <input type="text" name="q" value="{{.SearchQ}}" placeholder="搜索文章标题、正文、个人笔记、作者、博主、合集或标签…" autofocus>
+    {{if ne .Scope "all"}}<input type="hidden" name="scope" value="{{.Scope}}">{{end}}
+    {{if .IncludeLowValue}}<input type="hidden" name="include_low_value" value="1">{{end}}
+    <button type="submit" class="btn btn-primary">搜索</button>
+    {{if .SearchQ}}
+    <a class="btn btn-sm btn-icon" href="/search" title="清除搜索" aria-label="清除搜索">×</a>
+    {{end}}
+  </form>
+  <div class="seg-group" role="group" aria-label="视图模式">
+    <button type="button" class="btn btn-sm active" data-list-view-btn="list" title="标准列表">列表</button>
+    <button type="button" class="btn btn-sm" data-list-view-btn="compact" title="紧凑列表">紧凑</button>
+    <button type="button" class="btn btn-sm" data-list-view-btn="card" title="卡片网格">卡片</button>
+  </div>
+</div>
+
+{{if .SearchQ}}
+<div class="search-tabs" role="tablist" aria-label="检索范围">
+  <a class="search-tab {{if eq .Scope "all"}}active{{end}}" href="{{.ScopeURLAll}}">全部 <span class="nav-count">{{.Counts.Total}}</span></a>
+  <a class="search-tab {{if eq .Scope "articles"}}active{{end}}" href="{{.ScopeURLArticles}}">文章 <span class="nav-count">{{.Counts.Articles}}</span></a>
+  <a class="search-tab {{if eq .Scope "authors"}}active{{end}}" href="{{.ScopeURLAuthors}}">作者 <span class="nav-count">{{.Counts.Authors}}</span></a>
+  <a class="search-tab {{if eq .Scope "sites"}}active{{end}}" href="{{.ScopeURLSites}}">博主 <span class="nav-count">{{.Counts.Sites}}</span></a>
+  <a class="search-tab {{if eq .Scope "collections"}}active{{end}}" href="{{.ScopeURLCollections}}">合集 <span class="nav-count">{{.Counts.Collections}}</span></a>
+  <a class="search-tab {{if eq .Scope "tags"}}active{{end}}" href="{{.ScopeURLTags}}">标签 <span class="nav-count">{{.Counts.Tags}}</span></a>
+</div>
+
+{{if and (gt .HiddenLowValueCount 0) (not .IncludeLowValue)}}
+<div class="flash" style="margin-bottom:12px;">
+  <span>另有 <strong>{{.HiddenLowValueCount}}</strong> 篇匹配文章位于「不重要」清单中。</span>
+  <a class="btn btn-sm" href="{{.IncludeLowValueURL}}">包含并查看</a>
+</div>
+{{else if .IncludeLowValue}}
+<div class="flash" style="margin-bottom:12px;">
+  <span>当前已包含「不重要」清单中的文章。</span>
+  <a class="btn btn-sm" href="{{.ExcludeLowValueURL}}">恢复隐藏</a>
+</div>
+{{end}}
+
+{{if and (or (eq .Scope "all") (eq .Scope "sites")) .Sites}}
+<section class="search-section">
+  <div class="search-section-head">
+    <h3>博主 / 站点</h3>
+    {{if and (eq .Scope "all") (gt .Counts.Sites (len .Sites))}}
+    <a class="muted" href="{{.ScopeURLSites}}">查看全部 {{.Counts.Sites}} 个 →</a>
+    {{end}}
+  </div>
+  <div class="entity-grid">
+    {{range .Sites}}
+    <a class="entity-card" href="/sites/{{.ID}}">
+      <div class="entity-card-head">
+        {{if .FaviconBlobSHA256}}<img class="site-fav" src="/api/v1/sites/{{.ID}}/favicon" alt="">{{else}}<span class="site-avatar">{{siteInitial .Title}}</span>{{end}}
+        <span class="entity-title">{{.Title}}</span>
+      </div>
+      <div class="entity-sub">{{.Host}} · {{.ArticleCount}} 篇</div>
+    </a>
+    {{end}}
+  </div>
+</section>
+{{end}}
+
+{{if and (or (eq .Scope "all") (eq .Scope "authors")) .Authors}}
+<section class="search-section">
+  <div class="search-section-head">
+    <h3>作者</h3>
+    {{if and (eq .Scope "all") (gt .Counts.Authors (len .Authors))}}
+    <a class="muted" href="{{.ScopeURLAuthors}}">查看全部 {{.Counts.Authors}} 位 →</a>
+    {{end}}
+  </div>
+  <div class="entity-grid">
+    {{range .Authors}}
+    <a class="entity-card" href="/?author={{.Name | urlquery}}">
+      <div class="entity-card-head">
+        <span class="site-avatar">{{siteInitial .Name}}</span>
+        <span class="entity-title">{{.Name}}</span>
+      </div>
+      <div class="entity-sub">{{.ArticleCount}} 篇{{if .Sites}} · {{joinCSV .Sites}}{{end}}</div>
+    </a>
+    {{end}}
+  </div>
+</section>
+{{end}}
+
+{{if and (or (eq .Scope "all") (eq .Scope "collections")) .Collections}}
+<section class="search-section">
+  <div class="search-section-head">
+    <h3>专题合集</h3>
+    {{if and (eq .Scope "all") (gt .Counts.Collections (len .Collections))}}
+    <a class="muted" href="{{.ScopeURLCollections}}">查看全部 {{.Counts.Collections}} 个 →</a>
+    {{end}}
+  </div>
+  <div class="entity-grid">
+    {{range .Collections}}
+    <a class="entity-card" href="/?collection_id={{.ID}}">
+      <div class="entity-card-head">
+        <span class="entity-title">{{.Name}}</span>
+      </div>
+      <div class="entity-sub">{{.ArticleCount}} 篇{{if .Description}} · {{.Description}}{{end}}</div>
+    </a>
+    {{end}}
+  </div>
+</section>
+{{end}}
+
+{{if and (or (eq .Scope "all") (eq .Scope "tags")) .Tags}}
+<section class="search-section">
+  <div class="search-section-head">
+    <h3>标签</h3>
+    {{if and (eq .Scope "all") (gt .Counts.Tags (len .Tags))}}
+    <a class="muted" href="{{.ScopeURLTags}}">查看全部 {{.Counts.Tags}} 个 →</a>
+    {{end}}
+  </div>
+  <div class="entity-chips">
+    {{range .Tags}}
+    <a class="entity-chip" href="/?tag={{.Name | urlquery}}">
+      <span># {{.Name}}</span>
+      <span class="nav-count">{{.ArticleCount}}</span>
+    </a>
+    {{end}}
+  </div>
+</section>
+{{end}}
+
+{{if or (eq .Scope "all") (eq .Scope "articles")}}
+<section class="search-section">
+  <div class="search-section-head">
+    <h3>文章 <span class="muted" style="font-weight:400; font-size:12px;">({{.Total}})</span></h3>
+    {{if and (eq .Scope "all") (gt .Counts.Articles (len .Items))}}
+    <a class="muted" href="{{.ScopeURLArticles}}">查看全部 {{.Counts.Articles}} 篇 →</a>
+    {{end}}
+  </div>
+  {{if .Items}}
+  <div class="card article-collection" style="padding:0;">
+    {{range .Items}}
+    <div class="article-row" data-article-row="{{.Article.ID}}">
+      <a class="article-link" href="/articles/{{.Article.ID}}?back={{$.BackQuery | urlquery}}">
+        {{if .CoverURL}}
+        <div class="article-cover-wrap"><img class="article-cover" src="{{.CoverURL}}" alt="" loading="lazy"></div>
+        {{end}}
+        <div class="article-body">
+          <div class="article-title">
+            <span class="badge badge-star js-star-badge" style="{{if not .Article.IsStarred}}display:none;{{end}}">★</span>
+            {{.Article.Title}}
+          </div>
+          {{if .Snippet}}
+          <p class="article-excerpt snippet">{{.Snippet}}</p>
+          {{else if .Article.Excerpt}}
+          <p class="article-excerpt">{{.Article.Excerpt}}</p>
+          {{end}}
+          <div class="meta-row">
+            <span>{{.Article.SiteHost}}</span>
+            {{if .Article.Author}}<span>作者 {{.Article.Author}}</span>{{end}}
+            {{if .Article.PublishedAt}}<span>发布 {{shortDate .Article.PublishedAt}}</span>{{end}}
+            <span>{{.Article.WordCount}} 字</span>
+            <span class="badge js-read-badge">{{readLabel .Article.ReadStatus}}</span>
+            {{if eq .Article.TriageStatus "low_value"}}
+            <span class="badge badge-muted">{{if .Article.TriageReason}}{{triageLabel .Article.TriageReason}}{{else}}不重要{{end}}</span>
+            {{end}}
+          </div>
+        </div>
+      </a>
+    </div>
+    {{end}}
+  </div>
+  {{if or (gt .TotalPages 1) .HasMore}}
+  <div class="pager">
+    <span class="muted">共 {{.Total}} 篇{{if gt .TotalPages 0}} · 第 {{.Page}} / {{.TotalPages}} 页{{end}}</span>
+    <div class="pager-links">
+      {{if and .HasPrev (gt .TotalPages 1)}}
+      <a class="btn btn-sm" href="{{.FirstPageURL}}">首页</a>
+      <a class="btn btn-sm btn-icon" href="{{.PrevPageURL}}" title="上一页" aria-label="上一页">←</a>
+      {{end}}
+      {{range .PageItems}}
+        {{if .Ellipsis}}
+        <span class="muted" style="padding:0 4px;">…</span>
+        {{else}}
+        <a class="btn btn-sm {{if .Active}}btn-primary{{end}}" href="{{.URL}}">{{.Label}}</a>
+        {{end}}
+      {{end}}
+      {{if .HasMore}}
+      <a class="btn btn-sm btn-icon" href="{{.NextURL}}" title="下一页" aria-label="下一页">→</a>
+      {{if gt .TotalPages 1}}<a class="btn btn-sm" href="{{.LastPageURL}}">末页</a>{{end}}
+      {{end}}
+    </div>
+  </div>
+  {{end}}
+  {{else if and (eq .Scope "articles") (gt .Counts.Total 0)}}
+  <div class="card empty-state">未找到与「{{.SearchQ}}」匹配的文章。</div>
+  {{end}}
+</section>
+{{end}}
+
+{{if eq .Counts.Total 0}}
+<div class="card empty-state">未找到与「{{.SearchQ}}」相关的文章、作者、博主、合集或标签。</div>
+{{else if and (eq .Scope "authors") (not .Authors)}}
+<div class="card empty-state">未找到匹配的作者。</div>
+{{else if and (eq .Scope "sites") (not .Sites)}}
+<div class="card empty-state">未找到匹配的博主 / 站点。</div>
+{{else if and (eq .Scope "collections") (not .Collections)}}
+<div class="card empty-state">未找到匹配的专题合集。</div>
+{{else if and (eq .Scope "tags") (not .Tags)}}
+<div class="card empty-state">未找到匹配的标签。</div>
+{{end}}
+
+{{else}}
+<div class="card empty-state">
+  输入关键词跨全库检索文章（含个人笔记）、作者、博主、专题合集与标签；也可以随时按 <strong>⌘K</strong> / <strong>Ctrl+K</strong> 呼出快捷搜索。
+</div>
+{{end}}
+{{end}}

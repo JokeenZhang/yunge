@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -737,7 +738,7 @@ func (d *DB) UpdateArticle(ctx context.Context, id string, patch ArticlePatch) (
 		 WHERE id = ?`,
 		boolToInt(art.IsStarred), art.ReadStatus, art.TriageStatus, art.TriageReason, art.TriageSource,
 		boolToInt(art.WatchEnabled), art.UserNote,
-		boolToInt(art.FTSIndexed && patch.Tags == nil), now, id,
+		boolToInt(art.FTSIndexed && patch.Tags == nil && patch.UserNote == nil), now, id,
 	); err != nil {
 		return art, fmt.Errorf("update article row: %w", err)
 	}
@@ -822,6 +823,10 @@ func (d *DB) ListArticles(ctx context.Context, f ArticleFilter) (ArticleListPage
 		where = append(where, "EXISTS (SELECT 1 FROM article_tags atg JOIN tags t ON t.id = atg.tag_id WHERE atg.article_id = a.id AND t.name = ? COLLATE NOCASE)")
 		args = append(args, f.Tag)
 	}
+	if author := strings.TrimSpace(f.Author); author != "" {
+		where = append(where, "LOWER(TRIM(a.author)) = LOWER(?)")
+		args = append(args, author)
+	}
 	if f.Mode != "" {
 		where = append(where, "s.mode = ?")
 		args = append(args, f.Mode)
@@ -865,9 +870,12 @@ func (d *DB) ListArticles(ctx context.Context, f ArticleFilter) (ArticleListPage
 		}
 	}
 	if f.QueryLike != "" {
-		pat := "%" + escapeLike(strings.TrimSpace(f.QueryLike)) + "%"
-		where = append(where, `(a.title LIKE ? ESCAPE '\' OR EXISTS (SELECT 1 FROM article_tags atg JOIN tags t ON t.id = atg.tag_id WHERE atg.article_id = a.id AND t.name LIKE ? ESCAPE '\'))`)
-		args = append(args, pat, pat)
+		tokens := strings.Fields(strings.TrimSpace(f.QueryLike))
+		for _, tok := range tokens {
+			pat := "%" + escapeLike(tok) + "%"
+			where = append(where, `(a.title LIKE ? ESCAPE '\' OR a.author LIKE ? ESCAPE '\' OR a.excerpt LIKE ? ESCAPE '\' OR a.user_note LIKE ? ESCAPE '\' OR s.title LIKE ? ESCAPE '\' OR s.host LIKE ? ESCAPE '\' OR EXISTS (SELECT 1 FROM article_tags atg JOIN tags t ON t.id = atg.tag_id WHERE atg.article_id = a.id AND t.name LIKE ? ESCAPE '\'))`)
+			args = append(args, pat, pat, pat, pat, pat, pat, pat)
+		}
 	}
 	baseWhere := append([]string{}, where...)
 	baseArgs := append([]any{}, args...)
@@ -1257,6 +1265,213 @@ func (d *DB) ListTags(ctx context.Context) ([]TagSummary, error) {
 		return nil, err
 	}
 	defer rows.Close()
+	var out []TagSummary
+	for rows.Next() {
+		var ts TagSummary
+		if err := rows.Scan(&ts.ID, &ts.Name, &ts.ArticleCount); err != nil {
+			return nil, err
+		}
+		out = append(out, ts)
+	}
+	return out, rows.Err()
+}
+
+// ListAuthors returns distinct authors aggregated across visible (normal) articles, optionally filtered by keyword tokens.
+func (d *DB) ListAuthors(ctx context.Context, query string, limit int) ([]AuthorSummary, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	where := []string{"a.triage_status = 'normal'", "TRIM(a.author) != ''"}
+	var args []any
+	for _, tok := range strings.Fields(strings.TrimSpace(query)) {
+		where = append(where, `LOWER(TRIM(a.author)) LIKE LOWER(?) ESCAPE '\'`)
+		args = append(args, "%"+escapeLike(tok)+"%")
+	}
+	q := `
+SELECT TRIM(a.author) AS name, LOWER(TRIM(a.author)) AS norm_name, s.title, COUNT(a.id) AS cnt
+FROM articles a
+JOIN sites s ON s.id = a.site_id
+WHERE ` + strings.Join(where, " AND ") + `
+GROUP BY norm_name, s.id`
+
+	rows, err := d.read.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list authors: %w", err)
+	}
+	defer rows.Close()
+
+	type agg struct {
+		name      string
+		count     int
+		bestCount int
+		sites     map[string]struct{}
+	}
+	byNorm := make(map[string]*agg)
+	for rows.Next() {
+		var name, norm, siteTitle string
+		var cnt int
+		if err := rows.Scan(&name, &norm, &siteTitle, &cnt); err != nil {
+			return nil, fmt.Errorf("scan author row: %w", err)
+		}
+		entry, ok := byNorm[norm]
+		if !ok {
+			entry = &agg{
+				name:      name,
+				bestCount: cnt,
+				sites:     make(map[string]struct{}),
+			}
+			byNorm[norm] = entry
+		} else if cnt > entry.bestCount {
+			entry.name = name
+			entry.bestCount = cnt
+		}
+		entry.count += cnt
+		if t := strings.TrimSpace(siteTitle); t != "" {
+			entry.sites[t] = struct{}{}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate author rows: %w", err)
+	}
+
+	out := make([]AuthorSummary, 0, len(byNorm))
+	for _, entry := range byNorm {
+		sites := make([]string, 0, len(entry.sites))
+		for s := range entry.sites {
+			sites = append(sites, s)
+		}
+		sort.Strings(sites)
+		out = append(out, AuthorSummary{
+			Name:         entry.name,
+			ArticleCount: entry.count,
+			Sites:        sites,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].ArticleCount != out[j].ArticleCount {
+			return out[i].ArticleCount > out[j].ArticleCount
+		}
+		return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// SearchSites finds sites matching all whitespace-separated tokens across title, host, description, or site_key.
+func (d *DB) SearchSites(ctx context.Context, query string, limit int) ([]Site, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	q := `
+SELECT
+	s.id, s.site_key, s.host, COALESCE(s.group_id, ''), s.title, s.description,
+	s.base_url, s.favicon_blob_sha256, s.mode, s.sort_order, s.config_json,
+	s.sync_enabled, s.watch_enabled, s.watch_interval_hours,
+	COALESCE(s.last_discovered_at, ''), COALESCE(s.sitemap_etag, ''),
+	COALESCE(s.sitemap_last_modified, ''), s.created_at, s.updated_at,
+	(SELECT COUNT(*) FROM articles a WHERE a.site_id = s.id AND a.triage_status = 'normal') AS article_count,
+	(SELECT COUNT(*) FROM articles a WHERE a.site_id = s.id) AS total_article_count,
+	(SELECT COUNT(*) FROM articles a WHERE a.site_id = s.id AND a.triage_status = 'normal' AND a.origin_status IN ('dead_404', 'dead_dns')) AS dead_count
+FROM sites s`
+	var where []string
+	var args []any
+	for _, tok := range strings.Fields(strings.TrimSpace(query)) {
+		pat := "%" + escapeLike(tok) + "%"
+		where = append(where, `(s.title LIKE ? ESCAPE '\' OR s.host LIKE ? ESCAPE '\' OR s.description LIKE ? ESCAPE '\' OR s.site_key LIKE ? ESCAPE '\')`)
+		args = append(args, pat, pat, pat, pat)
+	}
+	if len(where) > 0 {
+		q += " WHERE " + strings.Join(where, " AND ")
+	}
+	q += " ORDER BY article_count DESC, s.sort_order ASC, s.title ASC LIMIT ?"
+	args = append(args, limit)
+
+	rows, err := d.read.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("search sites: %w", err)
+	}
+	defer rows.Close()
+
+	var out []Site
+	for rows.Next() {
+		s, err := scanSiteRows(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// SearchCollections finds topic collections matching all whitespace-separated tokens across name or description.
+func (d *DB) SearchCollections(ctx context.Context, query string, limit int) ([]Collection, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	q := `
+SELECT c.id, c.name, c.description, c.sort_order, c.created_at, c.updated_at,
+       (SELECT COUNT(*) FROM collection_articles ca JOIN articles a ON a.id = ca.article_id WHERE ca.collection_id = c.id AND a.triage_status = 'normal')
+FROM collections c`
+	var where []string
+	var args []any
+	for _, tok := range strings.Fields(strings.TrimSpace(query)) {
+		pat := "%" + escapeLike(tok) + "%"
+		where = append(where, `(c.name LIKE ? ESCAPE '\' OR c.description LIKE ? ESCAPE '\')`)
+		args = append(args, pat, pat)
+	}
+	if len(where) > 0 {
+		q += " WHERE " + strings.Join(where, " AND ")
+	}
+	q += " ORDER BY c.sort_order ASC, c.name ASC LIMIT ?"
+	args = append(args, limit)
+
+	rows, err := d.read.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("search collections: %w", err)
+	}
+	defer rows.Close()
+
+	var out []Collection
+	for rows.Next() {
+		var c Collection
+		if err := rows.Scan(&c.ID, &c.Name, &c.Description, &c.SortOrder, &c.CreatedAt, &c.UpdatedAt, &c.ArticleCount); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// SearchTags finds tags matching all whitespace-separated tokens with visible (normal) article counts.
+func (d *DB) SearchTags(ctx context.Context, query string, limit int) ([]TagSummary, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	q := `
+SELECT t.id, t.name, COUNT(a.id) AS cnt
+FROM tags t
+JOIN article_tags atg ON atg.tag_id = t.id
+JOIN articles a ON a.id = atg.article_id AND a.triage_status = 'normal'`
+	var where []string
+	var args []any
+	for _, tok := range strings.Fields(strings.TrimSpace(query)) {
+		where = append(where, `t.name LIKE ? ESCAPE '\'`)
+		args = append(args, "%"+escapeLike(tok)+"%")
+	}
+	if len(where) > 0 {
+		q += " WHERE " + strings.Join(where, " AND ")
+	}
+	q += " GROUP BY t.id HAVING cnt > 0 ORDER BY cnt DESC, t.name ASC LIMIT ?"
+	args = append(args, limit)
+
+	rows, err := d.read.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("search tags: %w", err)
+	}
+	defer rows.Close()
+
 	var out []TagSummary
 	for rows.Next() {
 		var ts TagSummary

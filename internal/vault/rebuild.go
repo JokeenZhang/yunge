@@ -288,10 +288,11 @@ func RebuildIndex(ctx context.Context, vaultDir string, metaDB *meta.DB, searchD
 				}
 			}
 
-			bodyText := ""
+			rawMD := ""
 			if mdBytes, err := os.ReadFile(filepath.Join(artDir, "article.md")); err == nil {
-				bodyText = StripFrontmatter(string(mdBytes))
+				rawMD = string(mdBytes)
 			}
+			bodyText := BuildSearchBody(rawMD, am.UserNote)
 			if err := searchDB.Upsert(ctx, search.Document{
 				ArticleID: art.ID,
 				SiteHost:  am.SiteHost,
@@ -476,7 +477,7 @@ func RebuildIndex(ctx context.Context, vaultDir string, metaDB *meta.DB, searchD
 					Title:     am.Title,
 					Author:    am.Author,
 					TagsText:  strings.Join(am.Tags, " "),
-					BodyText:  StripFrontmatter(bundle.ArticleMD),
+					BodyText:  BuildSearchBody(bundle.ArticleMD, am.UserNote),
 				}); err != nil {
 					return fmt.Errorf("rebuild cold fts for %s: %w", art.ID, err)
 				}
@@ -520,6 +521,20 @@ func StripFrontmatter(md string) string {
 		return trimmed
 	}
 	return strings.TrimSpace(rest[idx+5:])
+}
+
+// BuildSearchBody strips YAML frontmatter from article Markdown and appends non-empty user_note text
+// so personal annotations participate in FTS5 full-text search.
+func BuildSearchBody(md, userNote string) string {
+	body := StripFrontmatter(md)
+	note := strings.TrimSpace(userNote)
+	if note == "" {
+		return body
+	}
+	if body == "" {
+		return note
+	}
+	return body + "\n\n" + note
 }
 
 func rebuildArticleRevisions(

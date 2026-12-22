@@ -24,6 +24,7 @@ import (
 	"github.com/yunge-org/yunge/internal/db/search"
 	"github.com/yunge-org/yunge/internal/diff"
 	"github.com/yunge-org/yunge/internal/discovery"
+	"github.com/yunge-org/yunge/internal/globalsearch"
 	"github.com/yunge-org/yunge/internal/logging"
 	"github.com/yunge-org/yunge/internal/queue"
 	"github.com/yunge-org/yunge/internal/security"
@@ -35,15 +36,16 @@ const maxClipMultipartBytes int64 = 64 << 20
 
 // Handler implements Yunge's REST API endpoints.
 type Handler struct {
-	metaDB    *meta.DB
-	searchDB  *search.DB
-	scheduler *queue.Scheduler
-	runner    *queue.Runner
-	pipeline  *capture.Pipeline
-	discovery *discovery.Engine
-	vaultDir  string
-	startedAt time.Time
-	logger    *slog.Logger
+	metaDB       *meta.DB
+	searchDB     *search.DB
+	globalSearch *globalsearch.Service
+	scheduler    *queue.Scheduler
+	runner       *queue.Runner
+	pipeline     *capture.Pipeline
+	discovery    *discovery.Engine
+	vaultDir     string
+	startedAt    time.Time
+	logger       *slog.Logger
 }
 
 // NewHandler creates an API handler group.
@@ -61,15 +63,23 @@ func NewHandler(
 		logger = slog.Default()
 	}
 	return &Handler{
-		metaDB:    metaDB,
-		searchDB:  searchDB,
-		scheduler: scheduler,
-		runner:    runner,
-		pipeline:  pipeline,
-		discovery: disc,
-		vaultDir:  vaultDir,
-		startedAt: time.Now().UTC(),
-		logger:    logger,
+		metaDB:       metaDB,
+		searchDB:     searchDB,
+		globalSearch: globalsearch.New(metaDB, searchDB, logger),
+		scheduler:    scheduler,
+		runner:       runner,
+		pipeline:     pipeline,
+		discovery:    disc,
+		vaultDir:     vaultDir,
+		startedAt:    time.Now().UTC(),
+		logger:       logger,
+	}
+}
+
+// SetGlobalSearch overrides the shared global search service instance.
+func (h *Handler) SetGlobalSearch(gs *globalsearch.Service) {
+	if gs != nil {
+		h.globalSearch = gs
 	}
 }
 
@@ -583,6 +593,7 @@ func (h *Handler) ListArticles(w http.ResponseWriter, r *http.Request) {
 		GroupID:         strings.TrimSpace(q.Get("group_id")),
 		CollectionID:    strings.TrimSpace(q.Get("collection_id")),
 		Tag:             strings.TrimSpace(q.Get("tag")),
+		Author:          strings.TrimSpace(q.Get("author")),
 		Mode:            strings.TrimSpace(q.Get("mode")),
 		ReadStatus:      strings.TrimSpace(q.Get("read_status")),
 		TriageStatus:    strings.TrimSpace(q.Get("triage_status")),
@@ -692,7 +703,7 @@ func (h *Handler) UpdateArticle(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "updated database but failed syncing meta.json")
 		return
 	}
-	if req.Tags != nil && h.runner != nil {
+	if (req.Tags != nil || req.UserNote != nil) && h.runner != nil {
 		h.runner.NotifyFTS()
 	}
 	writeJSON(w, http.StatusOK, updated)
@@ -820,6 +831,48 @@ func (h *Handler) Search(w http.ResponseWriter, r *http.Request) {
 		"items":            items,
 		"hidden_low_value": hidden,
 	})
+}
+
+// GlobalSearch handles GET /api/v1/global-search across articles, authors, sites, collections, and tags.
+func (h *Handler) GlobalSearch(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	limit := 0
+	if v, err := strconv.Atoi(q.Get("limit")); err == nil && v > 0 {
+		limit = v
+	}
+	page := 1
+	if v, err := strconv.Atoi(q.Get("page")); err == nil && v > 0 {
+		page = v
+	}
+	res, err := h.globalSearch.Query(r.Context(), globalsearch.Request{
+		Query:           q.Get("q"),
+		Scope:           q.Get("scope"),
+		IncludeLowValue: q.Get("include_low_value") == "1",
+		Limit:           limit,
+		Page:            page,
+	})
+	if err != nil {
+		h.logger.Error("global search failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "global search failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// ListAuthors handles GET /api/v1/authors?q=&limit=.
+func (h *Handler) ListAuthors(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	limit := 50
+	if v, err := strconv.Atoi(q.Get("limit")); err == nil && v > 0 && v <= 200 {
+		limit = v
+	}
+	authors, err := h.metaDB.ListAuthors(r.Context(), q.Get("q"), limit)
+	if err != nil {
+		h.logger.Error("list authors failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to list authors")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": authors})
 }
 
 // ListTriageRules handles GET /api/v1/triage/rules.

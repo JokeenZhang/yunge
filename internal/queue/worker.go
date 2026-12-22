@@ -366,7 +366,7 @@ func (r *Runner) IndexPendingFTS(ctx context.Context, limit int) (int, error) {
 			r.logger.Warn("fts index: read article.md failed, deferring", "article_id", a.ID, "path", a.VaultRelPath, "err", err)
 			continue
 		}
-		body := vault.StripFrontmatter(string(mdBytes))
+		body := vault.BuildSearchBody(string(mdBytes), a.UserNote)
 		err = r.searchDB.Upsert(ctx, search.Document{
 			ArticleID: a.ID,
 			SiteHost:  a.SiteHost,

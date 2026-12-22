@@ -839,3 +839,117 @@ func TestCountsExcludeLowValueAndCheckWatchMigration(t *testing.T) {
 		t.Fatalf("migration v7 failed to allow check_watch job_type: %v", err)
 	}
 }
+
+func TestAuthorFilterEntitySearchAndNoteFTSReset(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+
+	site, err := db.UpsertSite(ctx, Site{
+		SiteKey:     "comma.example.com",
+		Host:        "comma.example.com",
+		Title:       "Alpha, Beta Blog",
+		Description: "Deep systems writing",
+		BaseURL:     "https://comma.example.com",
+		Mode:        "tracked",
+	})
+	if err != nil {
+		t.Fatalf("upsert site: %v", err)
+	}
+	a1, err := db.UpsertArticle(ctx, Article{
+		SiteID:        site.ID,
+		OriginalURL:   "https://comma.example.com/1",
+		CanonicalURL:  "https://comma.example.com/1",
+		URLHash:       "meta-gs-1",
+		Title:         "First Post",
+		Author:        "Alice",
+		Excerpt:       "Unique excerpt token",
+		UserNote:      "initial note",
+		ArchiveStatus: "archived",
+		TriageStatus:  "normal",
+		FTSIndexed:    true,
+	})
+	if err != nil {
+		t.Fatalf("upsert a1: %v", err)
+	}
+	if _, err := db.UpsertArticle(ctx, Article{
+		SiteID:        site.ID,
+		OriginalURL:   "https://comma.example.com/2",
+		CanonicalURL:  "https://comma.example.com/2",
+		URLHash:       "meta-gs-2",
+		Title:         "Second Post",
+		Author:        "alice",
+		ArchiveStatus: "archived",
+		TriageStatus:  "normal",
+		FTSIndexed:    true,
+	}); err != nil {
+		t.Fatalf("upsert a2: %v", err)
+	}
+	if _, err := db.UpsertArticle(ctx, Article{
+		SiteID:        site.ID,
+		OriginalURL:   "https://comma.example.com/3",
+		CanonicalURL:  "https://comma.example.com/3",
+		URLHash:       "meta-gs-3",
+		Title:         "Hidden Low Value",
+		Author:        "Alice",
+		ArchiveStatus: "archived",
+		TriageStatus:  "low_value",
+	}); err != nil {
+		t.Fatalf("upsert a3: %v", err)
+	}
+
+	// Updating user_note must clear fts_indexed so the async worker re-indexes it.
+	newNote := "annotated zeta insight"
+	updated, err := db.UpdateArticle(ctx, a1.ID, ArticlePatch{UserNote: &newNote})
+	if err != nil {
+		t.Fatalf("update user_note: %v", err)
+	}
+	if updated.FTSIndexed {
+		t.Fatalf("expected fts_indexed=false after updating user_note")
+	}
+
+	// Exact case-insensitive author filter.
+	byAuthor, err := db.ListArticles(ctx, ArticleFilter{Author: "  ALICE  ", Limit: 10})
+	if err != nil {
+		t.Fatalf("list by author: %v", err)
+	}
+	if len(byAuthor.Items) != 2 {
+		t.Fatalf("expected 2 normal articles by Alice, got %d", len(byAuthor.Items))
+	}
+
+	// Multi-token QueryLike matches user_note + site title.
+	likeRes, err := db.ListArticles(ctx, ArticleFilter{QueryLike: "zeta Beta", Limit: 10})
+	if err != nil {
+		t.Fatalf("query like multi-token: %v", err)
+	}
+	if len(likeRes.Items) != 1 || likeRes.Items[0].ID != a1.ID {
+		t.Fatalf("expected a1 for multi-token note+site match, got %+v", likeRes.Items)
+	}
+
+	// ListAuthors preserves comma-containing site title as a single entry.
+	authors, err := db.ListAuthors(ctx, "ali", 10)
+	if err != nil {
+		t.Fatalf("list authors: %v", err)
+	}
+	if len(authors) != 1 || authors[0].ArticleCount != 2 || len(authors[0].Sites) != 1 || authors[0].Sites[0] != "Alpha, Beta Blog" {
+		t.Fatalf("unexpected authors result: %+v", authors)
+	}
+
+	sites, err := db.SearchSites(ctx, "Beta", 10)
+	if err != nil || len(sites) != 1 || sites[0].ID != site.ID {
+		t.Fatalf("unexpected SearchSites: %+v err=%v", sites, err)
+	}
+	if _, err := db.CreateCollection(ctx, "Systems Deep Dive", "Kernel notes", 0); err != nil {
+		t.Fatalf("create collection: %v", err)
+	}
+	cols, err := db.SearchCollections(ctx, "Kernel", 10)
+	if err != nil || len(cols) != 1 || cols[0].Name != "Systems Deep Dive" {
+		t.Fatalf("unexpected SearchCollections: %+v err=%v", cols, err)
+	}
+	if err := db.SetArticleTags(ctx, a1.ID, []string{"rust-internals"}); err != nil {
+		t.Fatalf("set tags: %v", err)
+	}
+	tags, err := db.SearchTags(ctx, "rust", 10)
+	if err != nil || len(tags) != 1 || tags[0].Name != "rust-internals" {
+		t.Fatalf("unexpected SearchTags: %+v err=%v", tags, err)
+	}
+}

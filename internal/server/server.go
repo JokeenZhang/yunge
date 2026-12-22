@@ -20,6 +20,7 @@ import (
 	"github.com/yunge-org/yunge/internal/db/meta"
 	"github.com/yunge-org/yunge/internal/db/search"
 	"github.com/yunge-org/yunge/internal/discovery"
+	"github.com/yunge-org/yunge/internal/globalsearch"
 	"github.com/yunge-org/yunge/internal/logging"
 	"github.com/yunge-org/yunge/internal/queue"
 	"github.com/yunge-org/yunge/internal/server/api"
@@ -36,12 +37,13 @@ var (
 
 // Server wires HTTP routes, authentication, security headers, logging, and vault serving.
 type Server struct {
-	handler  http.Handler
-	apiToken string
-	metaDB   *meta.DB
-	vaultDir string
-	logger   *slog.Logger
-	uiH      *ui.Handler
+	handler      http.Handler
+	apiToken     string
+	metaDB       *meta.DB
+	globalSearch *globalsearch.Service
+	vaultDir     string
+	logger       *slog.Logger
+	uiH          *ui.Handler
 }
 
 // New constructs a configured HTTP server ready to listen.
@@ -64,18 +66,22 @@ func New(
 		logger.Warn("YUNGE_API_TOKEN is unset; running WITHOUT authentication (local development only)")
 	}
 
+	gs := globalsearch.New(metaDB, searchDB, logger)
 	apiH := api.NewHandler(metaDB, searchDB, scheduler, runner, pipeline, disc, vaultDir, logger)
+	apiH.SetGlobalSearch(gs)
 	uiH, err := ui.NewHandler(metaDB, searchDB, scheduler, runner, pipeline, disc, vaultDir, authEnabled, logger)
 	if err != nil {
 		return nil, fmt.Errorf("init ui handler: %w", err)
 	}
+	uiH.SetGlobalSearch(gs)
 
 	s := &Server{
-		apiToken: apiToken,
-		metaDB:   metaDB,
-		vaultDir: vaultDir,
-		logger:   logger,
-		uiH:      uiH,
+		apiToken:     apiToken,
+		metaDB:       metaDB,
+		globalSearch: gs,
+		vaultDir:     vaultDir,
+		logger:       logger,
+		uiH:          uiH,
 	}
 
 	mux := http.NewServeMux()
@@ -104,6 +110,8 @@ func New(
 	mux.Handle("POST /api/v1/articles/{id}/revisions/{rev_no}/restore", s.requireAPIAuth(http.HandlerFunc(apiH.RestoreArticleRevision)))
 	mux.Handle("GET /api/v1/articles/{id}/export", s.requireAPIAuth(http.HandlerFunc(apiH.ExportArticle)))
 	mux.Handle("GET /api/v1/search", s.requireAPIAuth(http.HandlerFunc(apiH.Search)))
+	mux.Handle("GET /api/v1/global-search", s.requireAPIAuth(http.HandlerFunc(apiH.GlobalSearch)))
+	mux.Handle("GET /api/v1/authors", s.requireAPIAuth(http.HandlerFunc(apiH.ListAuthors)))
 
 	mux.Handle("GET /api/v1/triage/rules", s.requireAPIAuth(http.HandlerFunc(apiH.ListTriageRules)))
 	mux.Handle("POST /api/v1/triage/rules", s.requireAPIAuth(http.HandlerFunc(apiH.CreateTriageRule)))
@@ -166,6 +174,7 @@ func New(
 
 	// Embedded Web UI pages.
 	mux.Handle("GET /{$}", s.requireUIAuth(http.HandlerFunc(uiH.Home)))
+	mux.Handle("GET /search", s.requireUIAuth(http.HandlerFunc(uiH.GlobalSearchPage)))
 	mux.Handle("POST /capture", s.requireUIAuth(http.HandlerFunc(uiH.CaptureSubmit)))
 	mux.Handle("GET /articles/{id}", s.requireUIAuth(http.HandlerFunc(uiH.ArticlePage)))
 	mux.Handle("POST /articles/{id}/update", s.requireUIAuth(http.HandlerFunc(uiH.ArticleUpdate)))

@@ -135,9 +135,10 @@ type Article struct {
 type ArticleFilter struct {
 	SiteID        string
 	GroupID       string
-	CollectionID  string
-	Tag           string
-	Mode          string
+	CollectionID    string
+	Tag             string
+	Author          string
+	Mode            string
 	IsStarred       *bool
 	ReadStatus      string
 	TriageStatus    string
@@ -183,6 +184,13 @@ type Collection struct {
 	ArticleCount int    `json:"article_count,omitempty"`
 	CreatedAt    string `json:"created_at"`
 	UpdatedAt    string `json:"updated_at"`
+}
+
+// AuthorSummary aggregates a distinct author with visible article count and site titles.
+type AuthorSummary struct {
+	Name         string   `json:"name"`
+	ArticleCount int      `json:"article_count"`
+	Sites        []string `json:"sites,omitempty"`
 }
 
 // TagSummary represents a tag and its article count.

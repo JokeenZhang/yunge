@@ -172,6 +172,7 @@
     {{if .SiteID}}<input type="hidden" name="site_id" value="{{.SiteID}}">{{end}}
     {{if .CollectionID}}<input type="hidden" name="collection_id" value="{{.CollectionID}}">{{end}}
     {{if .Tag}}<input type="hidden" name="tag" value="{{.Tag}}">{{end}}
+    {{if .Author}}<input type="hidden" name="author" value="{{.Author}}">{{end}}
     {{if .SearchQ}}<input type="hidden" name="q" value="{{.SearchQ}}">{{end}}
     {{if eq .SortBy "published"}}<input type="hidden" name="sort" value="published">{{end}}
     {{if .IncludeLowValue}}<input type="hidden" name="include_low_value" value="1">{{end}}

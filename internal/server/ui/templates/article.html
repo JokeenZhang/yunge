@@ -76,7 +76,7 @@
       </h1>
       <div class="meta-row" style="margin-bottom:22px; padding-bottom:14px; border-bottom:1px solid var(--border);">
         <span>{{.Article.SiteHost}}</span>
-        {{if .Article.Author}}<span>作者：{{.Article.Author}}</span>{{end}}
+        {{if .Article.Author}}<a class="meta-link" href="/?author={{.Article.Author | urlquery}}" title="查看该作者全部文章">作者：{{.Article.Author}}</a>{{end}}
         {{if .Article.PublishedAt}}<span>发布：{{shortDate .Article.PublishedAt}}</span>{{end}}
         <span>{{.Article.WordCount}} 字</span>
         <span class="badge">{{archiveLabel .Article.ArchiveStatus}}</span>

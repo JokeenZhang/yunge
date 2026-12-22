@@ -12,7 +12,10 @@
   <header class="mobile-header">
     <button type="button" id="drawer-open-btn" class="btn btn-sm btn-icon" aria-label="打开菜单" title="打开菜单">☰</button>
     <a href="/" class="brand-title" style="font-size:16px;">芸阁</a>
-    <button type="button" class="btn btn-sm btn-icon" data-theme-toggle title="切换明暗主题" aria-label="切换明暗主题">◐</button>
+    <div style="display:flex; gap:6px; align-items:center;">
+      <button type="button" class="btn btn-sm btn-icon" data-open-search title="全局搜索 (⌘K / Ctrl+K)" aria-label="全局搜索">⌕</button>
+      <button type="button" class="btn btn-sm btn-icon" data-theme-toggle title="切换明暗主题" aria-label="切换明暗主题">◐</button>
+    </div>
   </header>
   <div id="sidebar-backdrop" class="sidebar-backdrop"></div>
   <div class="app-shell">
@@ -30,6 +33,13 @@
           </form>
           {{end}}
         </div>
+      </div>
+
+      <div class="sidebar-search-wrap">
+        <button type="button" class="sidebar-search-btn {{if eq .Sidebar.ActiveView "search"}}active{{end}}" data-open-search aria-label="打开全局搜索">
+          <span class="sidebar-search-left"><span aria-hidden="true">⌕</span><span>全局搜索…</span></span>
+          <kbd class="kbd-hint">⌘K</kbd>
+        </button>
       </div>
 
       <div class="nav-section">
@@ -141,6 +151,23 @@
   </div>
   <div id="lightbox" class="lightbox">
     <img src="" alt="预览图片">
+  </div>
+  <div id="global-search-modal" class="gsearch-modal" aria-hidden="true" role="dialog" aria-modal="true" aria-label="全局搜索">
+    <div class="gsearch-backdrop" data-close-search></div>
+    <div class="gsearch-dialog">
+      <div class="gsearch-input-row">
+        <span class="gsearch-icon" aria-hidden="true">⌕</span>
+        <input type="text" id="gsearch-input" class="gsearch-input" placeholder="搜索文章、笔记、作者、博主、合集或标签…" autocomplete="off" spellcheck="false">
+        <button type="button" class="btn btn-sm btn-icon" data-close-search aria-label="关闭搜索">×</button>
+      </div>
+      <div id="gsearch-results" class="gsearch-results">
+        <div class="gsearch-empty">输入关键词开始检索（支持 ↑/↓ 选择，Enter 打开，Esc 关闭）</div>
+      </div>
+      <div class="gsearch-footer">
+        <span class="muted">↑↓ 切换 · Enter 打开 · Esc 关闭</span>
+        <a id="gsearch-full-link" href="/search" class="gsearch-full-link">前往完整搜索页 →</a>
+      </div>
+    </div>
   </div>
   <script src="/static/app.js"></script>
 </body>

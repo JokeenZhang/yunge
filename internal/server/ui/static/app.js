@@ -617,12 +617,19 @@
       if (lightbox && lightbox.classList.contains("open")) {
         return;
       }
+      var gsearchModal = document.getElementById("global-search-modal");
+      if (gsearchModal && gsearchModal.classList.contains("open")) {
+        return;
+      }
       if (ev.key === "/") {
-        var searchInput = document.querySelector('input[name="q"]');
+        var searchInput = document.querySelector('.main-pane input[name="q"]');
         if (searchInput) {
           ev.preventDefault();
           searchInput.focus();
           searchInput.select();
+        } else if (gsearchModal) {
+          ev.preventDefault();
+          openGlobalSearchModal();
         }
       } else if (ev.key === "s") {
         if (!document.querySelector(".reader-article")) {
@@ -872,7 +879,329 @@
     setupInternalLinkToggle();
     setupTriageDryRun();
     setupDiffWorkbench();
+    setupGlobalSearchModal();
   });
+
+  var openGlobalSearchModal = function () {};
+
+  function appendMarkedSnippet(container, rawSnippet) {
+    var text = String(rawSnippet || "");
+    var parts = text.split(/(<mark>|<\/mark>)/);
+    var inMark = false;
+    parts.forEach(function (part) {
+      if (part === "<mark>") {
+        inMark = true;
+      } else if (part === "</mark>") {
+        inMark = false;
+      } else if (part) {
+        if (inMark) {
+          var mark = document.createElement("mark");
+          mark.textContent = part;
+          container.appendChild(mark);
+        } else {
+          container.appendChild(document.createTextNode(part));
+        }
+      }
+    });
+  }
+
+  function setupGlobalSearchModal() {
+    var modal = document.getElementById("global-search-modal");
+    var input = document.getElementById("gsearch-input");
+    var resultsEl = document.getElementById("gsearch-results");
+    var fullLink = document.getElementById("gsearch-full-link");
+    if (!modal || !input || !resultsEl) {
+      return;
+    }
+
+    var debounceTimer = null;
+    var reqSeq = 0;
+    var activeIdx = -1;
+    var activeController = null;
+
+    function isOpen() {
+      return modal.classList.contains("open");
+    }
+
+    function setActive(idx) {
+      var items = Array.from(resultsEl.querySelectorAll("a.gsearch-item"));
+      items.forEach(function (el) { el.classList.remove("active"); });
+      if (items.length === 0) {
+        activeIdx = -1;
+        return;
+      }
+      if (idx < 0) {
+        idx = items.length - 1;
+      } else if (idx >= items.length) {
+        idx = 0;
+      }
+      activeIdx = idx;
+      var target = items[activeIdx];
+      target.classList.add("active");
+      if (typeof target.scrollIntoView === "function") {
+        target.scrollIntoView({ block: "nearest" });
+      }
+    }
+
+    function renderMessage(msg) {
+      resultsEl.textContent = "";
+      var empty = document.createElement("div");
+      empty.className = "gsearch-empty";
+      empty.textContent = msg;
+      resultsEl.appendChild(empty);
+      activeIdx = -1;
+    }
+
+    function appendGroup(label, rows) {
+      if (!rows || rows.length === 0) {
+        return;
+      }
+      var group = document.createElement("div");
+      group.className = "gsearch-group";
+      var head = document.createElement("div");
+      head.className = "gsearch-group-label";
+      head.textContent = label;
+      group.appendChild(head);
+      rows.forEach(function (row) {
+        var a = document.createElement("a");
+        a.className = "gsearch-item";
+        a.href = row.href;
+        var title = document.createElement("div");
+        title.className = "gsearch-item-title";
+        title.textContent = row.title;
+        a.appendChild(title);
+        if (row.meta) {
+          var meta = document.createElement("div");
+          meta.className = "gsearch-item-meta";
+          meta.textContent = row.meta;
+          a.appendChild(meta);
+        }
+        if (row.snippet) {
+          var snip = document.createElement("div");
+          snip.className = "gsearch-item-snippet snippet";
+          appendMarkedSnippet(snip, row.snippet);
+          a.appendChild(snip);
+        }
+        group.appendChild(a);
+      });
+      resultsEl.appendChild(group);
+    }
+
+    function renderResults(data) {
+      resultsEl.textContent = "";
+      var total = data && data.counts ? (data.counts.total || 0) : 0;
+      if (total === 0) {
+        var emptyMsg = document.createElement("div");
+        emptyMsg.className = "gsearch-empty";
+        emptyMsg.textContent = "未找到匹配的文章、作者、博主、合集或标签。";
+        resultsEl.appendChild(emptyMsg);
+        activeIdx = -1;
+        if (data && data.hidden_low_value > 0) {
+          var emptyNote = document.createElement("div");
+          emptyNote.className = "gsearch-note";
+          var emptyNoteLink = document.createElement("a");
+          emptyNoteLink.href = "/search?q=" + encodeURIComponent(data.query || "") + "&include_low_value=1";
+          emptyNoteLink.textContent = "另有 " + data.hidden_low_value + " 篇匹配结果在「不重要」清单中，点击前往完整搜索页查看 →";
+          emptyNote.appendChild(emptyNoteLink);
+          resultsEl.appendChild(emptyNote);
+        }
+        return;
+      }
+      appendGroup("博主 / 站点", (data.sites || []).slice(0, 4).map(function (s) {
+        return {
+          href: "/sites/" + encodeURIComponent(s.id),
+          title: s.title || s.host,
+          meta: (s.host || "") + " · " + (s.article_count || 0) + " 篇"
+        };
+      }));
+      appendGroup("作者", (data.authors || []).slice(0, 4).map(function (au) {
+        var siteText = Array.isArray(au.sites) && au.sites.length > 0 ? " · " + au.sites.join(", ") : "";
+        return {
+          href: "/?author=" + encodeURIComponent(au.name || ""),
+          title: au.name || "",
+          meta: (au.article_count || 0) + " 篇" + siteText
+        };
+      }));
+      appendGroup("专题合集", (data.collections || []).slice(0, 4).map(function (c) {
+        return {
+          href: "/?collection_id=" + encodeURIComponent(c.id),
+          title: c.name || "",
+          meta: (c.article_count || 0) + " 篇" + (c.description ? " · " + c.description : "")
+        };
+      }));
+      appendGroup("标签", (data.tags || []).slice(0, 5).map(function (t) {
+        return {
+          href: "/?tag=" + encodeURIComponent(t.name || ""),
+          title: "# " + (t.name || ""),
+          meta: (t.article_count || 0) + " 篇"
+        };
+      }));
+      appendGroup("文章", (data.articles || []).slice(0, 6).map(function (hit) {
+        var art = hit.article || {};
+        var bits = [];
+        if (art.site_host) bits.push(art.site_host);
+        if (art.author) bits.push(art.author);
+        if (art.published_at) bits.push(String(art.published_at).slice(0, 10));
+        return {
+          href: "/articles/" + encodeURIComponent(art.id || ""),
+          title: art.title || "(无标题)",
+          meta: bits.join(" · "),
+          snippet: hit.snippet || ""
+        };
+      }));
+      if (data.hidden_low_value > 0) {
+        var note = document.createElement("div");
+        note.className = "gsearch-note";
+        var noteLink = document.createElement("a");
+        noteLink.href = "/search?q=" + encodeURIComponent(data.query || "") + "&include_low_value=1";
+        noteLink.textContent = "另有 " + data.hidden_low_value + " 篇匹配结果在「不重要」清单中，点击前往完整搜索页查看 →";
+        note.appendChild(noteLink);
+        resultsEl.appendChild(note);
+      }
+      setActive(0);
+    }
+
+    function updateFullLink(q) {
+      if (!fullLink) {
+        return;
+      }
+      fullLink.href = q ? "/search?q=" + encodeURIComponent(q) : "/search";
+    }
+
+    function runQuery(rawQ) {
+      var q = String(rawQ || "").trim();
+      updateFullLink(q);
+      if (activeController && typeof activeController.abort === "function") {
+        activeController.abort();
+      }
+      if (!q) {
+        renderMessage("输入关键词开始检索（支持 ↑/↓ 选择，Enter 打开，Esc 关闭）");
+        return;
+      }
+      var seq = ++reqSeq;
+      activeController = typeof AbortController !== "undefined" ? new AbortController() : null;
+      var opts = { credentials: "same-origin" };
+      if (activeController) {
+        opts.signal = activeController.signal;
+      }
+      fetch("/api/v1/global-search?q=" + encodeURIComponent(q) + "&limit=6", opts)
+        .then(function (r) {
+          if (!r.ok) {
+            throw new Error("HTTP " + r.status);
+          }
+          return r.json();
+        })
+        .then(function (data) {
+          if (seq !== reqSeq) {
+            return;
+          }
+          renderResults(data);
+        })
+        .catch(function (err) {
+          if (err && err.name === "AbortError") {
+            return;
+          }
+          if (seq !== reqSeq) {
+            return;
+          }
+          renderMessage("检索请求失败，请稍后重试。");
+        });
+    }
+
+    function open() {
+      modal.classList.add("open");
+      modal.setAttribute("aria-hidden", "false");
+      document.body.classList.add("modal-open");
+      input.focus();
+      input.select();
+      if (input.value.trim()) {
+        runQuery(input.value);
+      } else {
+        updateFullLink("");
+      }
+    }
+
+    function close() {
+      modal.classList.remove("open");
+      modal.setAttribute("aria-hidden", "true");
+      document.body.classList.remove("modal-open");
+      if (debounceTimer) {
+        clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
+      if (activeController && typeof activeController.abort === "function") {
+        activeController.abort();
+        activeController = null;
+      }
+    }
+
+    openGlobalSearchModal = open;
+
+    document.querySelectorAll("[data-open-search]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var sidebar = document.querySelector(".sidebar");
+        var backdrop = document.getElementById("sidebar-backdrop");
+        if (sidebar) sidebar.classList.remove("drawer-open");
+        if (backdrop) backdrop.classList.remove("open");
+        open();
+      });
+    });
+
+    modal.querySelectorAll("[data-close-search]").forEach(function (el) {
+      el.addEventListener("click", close);
+    });
+
+    input.addEventListener("input", function () {
+      if (debounceTimer) {
+        clearTimeout(debounceTimer);
+      }
+      var val = input.value;
+      updateFullLink(val.trim());
+      debounceTimer = setTimeout(function () {
+        runQuery(val);
+      }, 180);
+    });
+
+    input.addEventListener("keydown", function (ev) {
+      // Ignore keys while an IME (e.g. Chinese pinyin) is composing candidates.
+      if (ev.isComposing || ev.keyCode === 229) {
+        return;
+      }
+      if (ev.key === "ArrowDown") {
+        ev.preventDefault();
+        setActive(activeIdx + 1);
+      } else if (ev.key === "ArrowUp") {
+        ev.preventDefault();
+        setActive(activeIdx - 1);
+      } else if (ev.key === "Enter") {
+        var items = resultsEl.querySelectorAll("a.gsearch-item");
+        if (activeIdx >= 0 && items[activeIdx]) {
+          ev.preventDefault();
+          location.href = items[activeIdx].href;
+        } else if (input.value.trim()) {
+          ev.preventDefault();
+          location.href = "/search?q=" + encodeURIComponent(input.value.trim());
+        }
+      } else if (ev.key === "Escape") {
+        ev.preventDefault();
+        close();
+      }
+    });
+
+    document.addEventListener("keydown", function (ev) {
+      if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && ev.key.toLowerCase() === "k") {
+        ev.preventDefault();
+        if (isOpen()) {
+          close();
+        } else {
+          open();
+        }
+      } else if (ev.key === "Escape" && isOpen()) {
+        ev.preventDefault();
+        close();
+      }
+    });
+  }
 
   function setupDiffWorkbench() {
     var root = document.querySelector(".diff-workbench");

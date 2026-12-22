@@ -21,6 +21,7 @@ import (
 	"github.com/yunge-org/yunge/internal/db/search"
 	"github.com/yunge-org/yunge/internal/diff"
 	"github.com/yunge-org/yunge/internal/discovery"
+	"github.com/yunge-org/yunge/internal/globalsearch"
 	"github.com/yunge-org/yunge/internal/logging"
 	"github.com/yunge-org/yunge/internal/queue"
 	"github.com/yunge-org/yunge/internal/security"
@@ -33,17 +34,18 @@ var embeddedFS embed.FS
 
 // Handler renders the offline embedded Web UI.
 type Handler struct {
-	metaDB      *meta.DB
-	searchDB    *search.DB
-	scheduler   *queue.Scheduler
-	runner      *queue.Runner
-	pipeline    *capture.Pipeline
-	discovery   *discovery.Engine
-	vaultDir    string
-	authEnabled bool
-	logger      *slog.Logger
-	templates   map[string]*template.Template
-	staticFS    http.Handler
+	metaDB       *meta.DB
+	searchDB     *search.DB
+	globalSearch *globalsearch.Service
+	scheduler    *queue.Scheduler
+	runner       *queue.Runner
+	pipeline     *capture.Pipeline
+	discovery    *discovery.Engine
+	vaultDir     string
+	authEnabled  bool
+	logger       *slog.Logger
+	templates    map[string]*template.Template
+	staticFS     http.Handler
 }
 
 // NavGroup groups tracked sites under a collapsible blogger group in the sidebar.
@@ -188,7 +190,7 @@ func NewHandler(
 		"triageLabel": triage.ReasonLabel,
 	}
 
-	pages := []string{"list.html", "article.html", "history.html", "jobs.html", "sites.html", "site_home.html", "discover.html", "import.html", "login.html"}
+	pages := []string{"list.html", "search.html", "article.html", "history.html", "jobs.html", "sites.html", "site_home.html", "discover.html", "import.html", "login.html"}
 	tmpls := make(map[string]*template.Template, len(pages))
 	for _, p := range pages {
 		files := []string{"templates/layout.html", "templates/" + p}
@@ -208,18 +210,26 @@ func NewHandler(
 	}
 
 	return &Handler{
-		metaDB:      metaDB,
-		searchDB:    searchDB,
-		scheduler:   scheduler,
-		runner:      runner,
-		pipeline:    pipeline,
-		discovery:   disc,
-		vaultDir:    vaultDir,
-		authEnabled: authEnabled,
-		logger:      logger,
-		templates:   tmpls,
-		staticFS:    http.FileServer(http.FS(sub)),
+		metaDB:       metaDB,
+		searchDB:     searchDB,
+		globalSearch: globalsearch.New(metaDB, searchDB, logger),
+		scheduler:    scheduler,
+		runner:       runner,
+		pipeline:     pipeline,
+		discovery:    disc,
+		vaultDir:     vaultDir,
+		authEnabled:  authEnabled,
+		logger:       logger,
+		templates:    tmpls,
+		staticFS:     http.FileServer(http.FS(sub)),
 	}, nil
+}
+
+// SetGlobalSearch overrides the shared global search service instance.
+func (h *Handler) SetGlobalSearch(gs *globalsearch.Service) {
+	if gs != nil {
+		h.globalSearch = gs
+	}
 }
 
 // Static serves embedded CSS/JS assets with nosniff.
@@ -246,6 +256,7 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 	siteID := strings.TrimSpace(q.Get("site_id"))
 	colID := strings.TrimSpace(q.Get("collection_id"))
 	tag := strings.TrimSpace(q.Get("tag"))
+	author := strings.TrimSpace(q.Get("author"))
 	searchQ := strings.TrimSpace(q.Get("q"))
 	cursor := strings.TrimSpace(q.Get("cursor"))
 	flash := strings.TrimSpace(q.Get("msg"))
@@ -264,7 +275,7 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 		pageNum = pg
 	}
 
-	if view == "" && siteID == "" && colID == "" && tag == "" && searchQ == "" {
+	if view == "" && siteID == "" && colID == "" && tag == "" && author == "" && searchQ == "" {
 		view = "all"
 	}
 
@@ -394,6 +405,9 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 		case tag != "":
 			f.Tag = tag
 			heading = "标签：" + tag
+		case author != "":
+			f.Author = author
+			heading = "作者：" + author
 		case view == "starred":
 			b := true
 			f.IsStarred = &b
@@ -507,6 +521,7 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 		"SiteID":              siteID,
 		"CollectionID":        colID,
 		"Tag":                 tag,
+		"Author":              author,
 		"SearchQ":             searchQ,
 		"ClearSearchURL":      clearSearchURL,
 		"IncludeLowValue":     includeLowValue,
@@ -1245,7 +1260,7 @@ func (h *Handler) ArticleUpdate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "failed syncing meta.json", http.StatusInternalServerError)
 		return
 	}
-	if patch.Tags != nil && h.runner != nil {
+	if (patch.Tags != nil || patch.UserNote != nil) && h.runner != nil {
 		h.runner.NotifyFTS()
 	}
 	http.Redirect(w, r, "/articles/"+id+"?msg="+urlQueryEscape("笔记已保存"), http.StatusSeeOther)
@@ -2182,6 +2197,119 @@ func (h *Handler) exec(w http.ResponseWriter, name string, data map[string]any) 
 
 func urlQueryEscape(s string) string {
 	return url.QueryEscape(s)
+}
+
+// GlobalSearchPage renders the standalone /search multi-entity search results page.
+func (h *Handler) GlobalSearchPage(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	q := r.URL.Query()
+	searchQ := strings.TrimSpace(q.Get("q"))
+	scope := globalsearch.NormalizeScope(q.Get("scope"))
+	includeLow := q.Get("include_low_value") == "1"
+	pageNum := 1
+	if pg, err := strconv.Atoi(q.Get("page")); err == nil && pg > 0 {
+		pageNum = pg
+	}
+	limit := 10
+	if scope == globalsearch.ScopeArticles {
+		limit = 25
+	}
+	if lim, err := strconv.Atoi(q.Get("limit")); err == nil && (lim == 10 || lim == 25 || lim == 50 || lim == 100) {
+		limit = lim
+	}
+
+	sidebar, err := h.buildSidebar(ctx, "search", "", "", "")
+	if err != nil {
+		h.logger.Error("build search sidebar failed", "err", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+
+	res, err := h.globalSearch.Query(ctx, globalsearch.Request{
+		Query:           searchQ,
+		Scope:           scope,
+		IncludeLowValue: includeLow,
+		Limit:           limit,
+		Page:            pageNum,
+	})
+	if err != nil {
+		h.logger.Error("ui global search failed", "err", err)
+		http.Error(w, "search error", http.StatusInternalServerError)
+		return
+	}
+
+	items := make([]SearchItem, 0, len(res.Articles))
+	for _, ah := range res.Articles {
+		items = append(items, SearchItem{
+			Article:  ah.Article,
+			Snippet:  template.HTML(sanitizeSnippetHTML(ah.Snippet)),
+			CoverURL: ah.CoverURL,
+		})
+	}
+
+	buildSearchURL := func(nextScope string, pg int, withLow bool) string {
+		params := url.Values{}
+		if searchQ != "" {
+			params.Set("q", searchQ)
+		}
+		if nextScope != "" && nextScope != globalsearch.ScopeAll {
+			params.Set("scope", nextScope)
+		}
+		if withLow {
+			params.Set("include_low_value", "1")
+		}
+		if pg > 1 {
+			params.Set("page", strconv.Itoa(pg))
+		}
+		if enc := params.Encode(); enc != "" {
+			return "/search?" + enc
+		}
+		return "/search"
+	}
+	buildPageURL := func(pg int) string {
+		return buildSearchURL(res.Scope, pg, includeLow)
+	}
+	pageItems := buildPageNav(res.Page, res.TotalPages, buildPageURL)
+	title := "全局搜索 · 芸阁"
+	if searchQ != "" {
+		title = fmt.Sprintf("搜索：%s · 芸阁", searchQ)
+	}
+
+	h.exec(w, "search.html", map[string]any{
+		"Title":               title,
+		"Sidebar":             sidebar,
+		"SearchQ":             searchQ,
+		"Scope":               res.Scope,
+		"Engine":              res.Engine,
+		"Counts":              res.Counts,
+		"IncludeLowValue":     includeLow,
+		"HiddenLowValueCount": res.HiddenLowValue,
+		"IncludeLowValueURL":  buildSearchURL(res.Scope, 1, true),
+		"ExcludeLowValueURL":  buildSearchURL(res.Scope, 1, false),
+		"ScopeURLAll":         buildSearchURL(globalsearch.ScopeAll, 1, includeLow),
+		"ScopeURLArticles":    buildSearchURL(globalsearch.ScopeArticles, 1, includeLow),
+		"ScopeURLAuthors":     buildSearchURL(globalsearch.ScopeAuthors, 1, includeLow),
+		"ScopeURLSites":       buildSearchURL(globalsearch.ScopeSites, 1, includeLow),
+		"ScopeURLCollections": buildSearchURL(globalsearch.ScopeCollections, 1, includeLow),
+		"ScopeURLTags":        buildSearchURL(globalsearch.ScopeTags, 1, includeLow),
+		"Items":               items,
+		"Authors":             res.Authors,
+		"Sites":               res.Sites,
+		"Collections":         res.Collections,
+		"Tags":                res.Tags,
+		"Total":               res.Counts.Articles,
+		"Page":                res.Page,
+		"TotalPages":          res.TotalPages,
+		"Limit":               res.Limit,
+		"HasPrev":             res.HasPrev,
+		"HasMore":             res.HasMore,
+		"PageItems":           pageItems,
+		"FirstPageURL":        buildPageURL(1),
+		"PrevPageURL":         buildPageURL(res.Page - 1),
+		"NextURL":             buildPageURL(res.Page + 1),
+		"LastPageURL":         buildPageURL(res.TotalPages),
+		"BackQuery":           buildPageURL(res.Page),
+	})
 }
 
 // sanitizeSnippetHTML strips everything except <mark> and </mark> from FTS5 snippets.

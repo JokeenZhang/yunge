@@ -1474,3 +1474,145 @@ func TestArticleRevisionsAPIAndHistoryUI(t *testing.T) {
 		t.Fatalf("expected 303 on UI triage delete, got %d", uiDelRec.Code)
 	}
 }
+
+func TestGlobalSearchAPIAndUI(t *testing.T) {
+	srv, metaDB, searchDB, vaultDir := newTestServer(t, "gs-token")
+	ctx := context.Background()
+
+	site, err := metaDB.UpsertSite(ctx, meta.Site{
+		SiteKey: "search.example.com",
+		Host:    "search.example.com",
+		Title:   "Rustacean Notes",
+		BaseURL: "https://search.example.com",
+		Mode:    "tracked",
+	})
+	if err != nil {
+		t.Fatalf("upsert site: %v", err)
+	}
+	col, err := metaDB.CreateCollection(ctx, "Rust Collection", "Async Rust articles", 0)
+	if err != nil {
+		t.Fatalf("create collection: %v", err)
+	}
+	relDir := vault.ArticleRelDir("tracked", site.SiteKey, "2026-01-01T00:00:00Z", "gs-srv-1", "Rust Async")
+	am := vault.ArticleMeta{
+		ID:            meta.NewID(),
+		SiteKey:       site.SiteKey,
+		SiteHost:      site.Host,
+		SiteMode:      "tracked",
+		OriginalURL:   "https://search.example.com/rust-async",
+		CanonicalURL:  "https://search.example.com/rust-async",
+		URLHash:       "gs-srv-1",
+		Title:         "Rust Async Guide",
+		Author:        "Ferris",
+		UserNote:      "super rustacean tip",
+		ArchiveStatus: "archived",
+	}
+	if _, err := vault.WriteArticleAtomic(vaultDir, "gs1", relDir, am, "---\ntitle: Rust Async Guide\n---\n\nRustacean async runtime details.\n", "<article><p>Rustacean</p></article>"); err != nil {
+		t.Fatalf("write article: %v", err)
+	}
+	art, err := metaDB.UpsertArticle(ctx, meta.Article{
+		ID:            am.ID,
+		SiteID:        site.ID,
+		OriginalURL:   am.OriginalURL,
+		CanonicalURL:  am.CanonicalURL,
+		URLHash:       am.URLHash,
+		Title:         am.Title,
+		Author:        am.Author,
+		UserNote:      am.UserNote,
+		ArchiveStatus: "archived",
+		VaultRelPath:  relDir,
+		FTSIndexed:    true,
+	})
+	if err != nil {
+		t.Fatalf("upsert article: %v", err)
+	}
+	_ = metaDB.SetArticleTags(ctx, art.ID, []string{"rustacean"})
+	_ = metaDB.AddArticleToCollection(ctx, col.ID, art.ID)
+	_ = searchDB.Upsert(ctx, search.Document{
+		ArticleID: art.ID,
+		SiteHost:  site.Host,
+		Title:     art.Title,
+		Author:    art.Author,
+		TagsText:  "rustacean",
+		BodyText:  vault.BuildSearchBody("Rustacean async runtime details.", art.UserNote),
+	})
+
+	// Unauthenticated call is rejected.
+	unauthRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(unauthRec, httptest.NewRequest(http.MethodGet, "/api/v1/global-search?q=rust", nil))
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", unauthRec.Code)
+	}
+
+	// Authorized global-search API call.
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/global-search?q=rustacean&scope=all", nil)
+	req.Header.Set("Authorization", "Bearer gs-token")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("global-search status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		Counts struct {
+			Articles    int `json:"articles"`
+			Sites       int `json:"sites"`
+			Collections int `json:"collections"`
+			Tags        int `json:"tags"`
+		} `json:"counts"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode global-search: %v", err)
+	}
+	if payload.Counts.Articles != 1 || payload.Counts.Sites != 1 || payload.Counts.Tags != 1 {
+		t.Fatalf("unexpected global-search counts: %+v body=%s", payload.Counts, rec.Body.String())
+	}
+
+	// Authors endpoint + /api/v1/articles?author=Ferris.
+	authReq := httptest.NewRequest(http.MethodGet, "/api/v1/authors?q=fer", nil)
+	authReq.Header.Set("Authorization", "Bearer gs-token")
+	authRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(authRec, authReq)
+	if authRec.Code != http.StatusOK || !strings.Contains(authRec.Body.String(), "Ferris") {
+		t.Fatalf("authors status=%d body=%s", authRec.Code, authRec.Body.String())
+	}
+
+	listReq := httptest.NewRequest(http.MethodGet, "/api/v1/articles?author=Ferris", nil)
+	listReq.Header.Set("Authorization", "Bearer gs-token")
+	listRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(listRec, listReq)
+	if listRec.Code != http.StatusOK || !strings.Contains(listRec.Body.String(), art.ID) {
+		t.Fatalf("articles by author status=%d body=%s", listRec.Code, listRec.Body.String())
+	}
+
+	// UI /search page renders modal, sidebar trigger, entities, and article hit.
+	cookie := &http.Cookie{Name: sessionCookieName, Value: srv.sessionCookieValue()}
+	searchUIReq := httptest.NewRequest(http.MethodGet, "/search?q=rustacean", nil)
+	searchUIReq.AddCookie(cookie)
+	searchUIRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(searchUIRec, searchUIReq)
+	if searchUIRec.Code != http.StatusOK {
+		t.Fatalf("/search status=%d body=%s", searchUIRec.Code, searchUIRec.Body.String())
+	}
+	body := searchUIRec.Body.String()
+	for _, want := range []string{"global-search-modal", "data-open-search", "Rustacean Notes", "Rust Async Guide"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("/search missing %q", want)
+		}
+	}
+
+	// UI /?author=Ferris and clickable author link on /articles/{id}.
+	authorUIReq := httptest.NewRequest(http.MethodGet, "/?author=Ferris", nil)
+	authorUIReq.AddCookie(cookie)
+	authorUIRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(authorUIRec, authorUIReq)
+	if authorUIRec.Code != http.StatusOK || !strings.Contains(authorUIRec.Body.String(), "作者：Ferris") {
+		t.Fatalf("/?author=Ferris unexpected status=%d", authorUIRec.Code)
+	}
+	artUIReq := httptest.NewRequest(http.MethodGet, "/articles/"+art.ID, nil)
+	artUIReq.AddCookie(cookie)
+	artUIRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(artUIRec, artUIReq)
+	if artUIRec.Code != http.StatusOK || !strings.Contains(artUIRec.Body.String(), `href="/?author=Ferris"`) {
+		t.Fatalf("article page missing clickable author link: status=%d", artUIRec.Code)
+	}
+}
