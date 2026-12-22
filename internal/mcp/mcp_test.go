@@ -13,6 +13,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/yunge-org/yunge/internal/buildinfo"
 	"github.com/yunge-org/yunge/internal/capture"
 	"github.com/yunge-org/yunge/internal/db/meta"
 	"github.com/yunge-org/yunge/internal/db/search"
@@ -223,6 +224,9 @@ func TestMCPProtocolReadToolsAndResources(t *testing.T) {
 	initJSON, _ := json.Marshal(initResp.Result)
 	if !strings.Contains(string(initJSON), `"2024-11-05"`) {
 		t.Fatalf("expected negotiated protocolVersion 2024-11-05, got %s", initJSON)
+	}
+	if !strings.Contains(string(initJSON), `"version":"`+buildinfo.Version+`"`) {
+		t.Fatalf("expected serverInfo.version %q, got %s", buildinfo.Version, initJSON)
 	}
 
 	// Notification produces no response.

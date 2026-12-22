@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/yunge-org/yunge/internal/buildinfo"
 	"github.com/yunge-org/yunge/internal/capture"
 	"github.com/yunge-org/yunge/internal/db/meta"
 	"github.com/yunge-org/yunge/internal/db/search"
@@ -66,6 +67,9 @@ func TestAuthHealthzAndAPI(t *testing.T) {
 	}
 	if !strings.Contains(hRec.Body.String(), "heap_inuse_bytes") {
 		t.Fatalf("healthz missing memory metrics: %s", hRec.Body.String())
+	}
+	if !strings.Contains(hRec.Body.String(), `"version":"`+buildinfo.Version+`"`) || !strings.Contains(hRec.Body.String(), `"commit":"`+buildinfo.Commit+`"`) {
+		t.Fatalf("healthz missing expected version/commit metadata (%s/%s): %s", buildinfo.Version, buildinfo.Commit, hRec.Body.String())
 	}
 
 	// API rejects unauthenticated call.

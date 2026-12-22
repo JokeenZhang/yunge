@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/yunge-org/yunge/internal/buildinfo"
 	"github.com/yunge-org/yunge/internal/capture"
 	"github.com/yunge-org/yunge/internal/db/meta"
 	"github.com/yunge-org/yunge/internal/db/search"
@@ -26,7 +27,6 @@ const (
 	// DefaultProtocolVersion is negotiated when the client omits or requests an unknown version.
 	DefaultProtocolVersion = "2025-03-26"
 	serverName             = "yunge"
-	serverVersion          = "1.0.0"
 
 	errCodeParseError       = -32700
 	errCodeInvalidRequest   = -32600
@@ -245,7 +245,7 @@ func (s *Server) handleInitialize(id json.RawMessage, rawParams json.RawMessage)
 		},
 		"serverInfo": map[string]any{
 			"name":    serverName,
-			"version": serverVersion,
+			"version": buildinfo.Version,
 		},
 	})
 }

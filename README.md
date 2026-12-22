@@ -40,6 +40,9 @@ YUNGE_API_TOKEN=change-me ./yunge serve
 # 以 stdio 模式运行 MCP Server（日志仅走 stderr，stdout 为纯净 JSON-RPC）
 ./yunge mcp
 ./yunge mcp -read-only
+
+# 查看构建版本号与提交短哈希
+./yunge version
 ```
 
 ## MCP 接入
@@ -93,10 +96,13 @@ mkdir -p /volume1/ssd-docker/yunge/db /volume2/archives/yunge/vault
 # 容器以非 root UID/GID 1000:1000 运行，首次空库部署前确保两个目录均可写
 chown -R 1000:1000 /volume1/ssd-docker/yunge/db /volume2/archives/yunge/vault
 
-# 在 NAS 上构建并启动（全新空库自动初始化）
-docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d --build
+# 默认直接拉取 GHCR 多架构镜像（可在 deploy/.env 中通过 YUNGE_IMAGE 锁定版本，如 :0.1.0）
+docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d
 
-# 按需启用 L2 浏览器渲染容器（同时在 .env 中设置 YUNGE_RENDERER_URL=http://yunge-renderer:3000）
+# 如需在本地从源码自行构建主镜像（无需远程仓库）
+docker build -f deploy/Dockerfile -t yunge:local .
+
+# 按需启用 L2 浏览器渲染容器（首次未推送 renderer 镜像时需保留 --build，并在 .env 设置 YUNGE_RENDERER_URL=http://yunge-renderer:3000）
 docker compose -f deploy/docker-compose.yml --env-file deploy/.env --profile browser up -d --build
 ```
 

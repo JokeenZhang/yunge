@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/yunge-org/yunge/internal/buildinfo"
 	"github.com/yunge-org/yunge/internal/capture"
 	"github.com/yunge-org/yunge/internal/config"
 	"github.com/yunge-org/yunge/internal/connectors"
@@ -57,6 +58,9 @@ func main() {
 		err = runMCP(args)
 	case "healthcheck":
 		err = runHealthcheck(args)
+	case "version", "-v", "--version":
+		fmt.Printf("yunge %s (commit %s)\n", buildinfo.Version, buildinfo.Commit)
+		return
 	case "-h", "--help", "help":
 		printUsage()
 		return
@@ -84,6 +88,7 @@ func printUsage() {
 	fmt.Println("  import-bookmarks   Enqueue URLs from a Netscape bookmarks.html file")
 	fmt.Println("  mcp                Run MCP server over stdio (JSON-RPC 2.0 on stdin/stdout)")
 	fmt.Println("  healthcheck        Probe local /healthz endpoint (for Docker healthcheck)")
+	fmt.Println("  version            Print build version and commit")
 }
 
 func loadRuntime(configFile string) (config.Config, *slog.Logger, io.Closer, error) {
@@ -112,7 +117,7 @@ func runServe(args []string) error {
 		defer func() { _ = closer.Close() }()
 	}
 
-	logger.Info("starting yunge", "config", cfg.Redacted())
+	logger.Info("starting yunge", "version", buildinfo.Version, "commit", buildinfo.Commit, "config", cfg.Redacted())
 
 	if err := vault.Init(cfg.DataDir); err != nil {
 		return fmt.Errorf("init vault: %w", err)
@@ -586,6 +591,6 @@ func runMCP(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	logger.Info("yunge mcp stdio started", "read_only", mcpSrv.ReadOnly())
+	logger.Info("yunge mcp stdio started", "version", buildinfo.Version, "commit", buildinfo.Commit, "read_only", mcpSrv.ReadOnly())
 	return mcpSrv.ServeStdio(ctx, os.Stdin, os.Stdout)
 }

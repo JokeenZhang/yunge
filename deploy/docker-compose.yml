@@ -1,10 +1,8 @@
 services:
   yunge:
-    # Build locally on NAS (linux/amd64 or arm64); avoids requiring a remote registry.
-    build:
-      context: ..
-      dockerfile: deploy/Dockerfile
-    image: yunge:local
+    # Pull prebuilt multi-arch GHCR image; set YUNGE_IMAGE in .env to pin a version (e.g. :0.1.0),
+    # or build locally with: docker build -f deploy/Dockerfile -t yunge:local .
+    image: ${YUNGE_IMAGE:-ghcr.io/jokeenzhang/yunge:latest}
     container_name: yunge
     restart: unless-stopped
     user: "1000:1000"
@@ -50,7 +48,7 @@ services:
     build:
       context: ../renderer
       dockerfile: Dockerfile
-    image: yunge-renderer:local
+    image: ${YUNGE_RENDERER_IMAGE:-ghcr.io/jokeenzhang/yunge-renderer:latest}
     container_name: yunge-renderer
     # Disabled by default; start with: docker compose --profile browser up -d --build
     profiles:

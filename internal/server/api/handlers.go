@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/yunge-org/yunge/internal/buildinfo"
 	"github.com/yunge-org/yunge/internal/capture"
 	"github.com/yunge-org/yunge/internal/connectors"
 	"github.com/yunge-org/yunge/internal/db/meta"
@@ -101,6 +102,8 @@ func (h *Handler) Healthz(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":         "ok",
+		"version":        buildinfo.Version,
+		"commit":         buildinfo.Commit,
 		"uptime_seconds": int64(time.Since(h.startedAt).Seconds()),
 		"memory": map[string]any{
 			"heap_alloc_bytes": ms.HeapAlloc,
