@@ -588,15 +588,21 @@ func (h *Handler) SiteHomePage(w http.ResponseWriter, r *http.Request) {
 		f.IsStarred = &b
 	} else if filter == "low_value" {
 		f.TriageStatus = "low_value"
+	} else if filter == "new_origin" {
+		f.OnlyNewOrigin = true
 	} else if filter == "unread" {
 		filter = ""
 	}
 
 	var page meta.ArticleListPage
 	if q != "" && utf8.RuneCountInString(q) >= 3 {
-		// Fetch FTS hit IDs scoped by host without snippets, then let meta.ListArticles enforce
-		// exact site_id, year, filter, and published_at DESC ordering (prevents cross-repo leaks on github.com).
-		hits, sErr := h.searchDB.QueryIDs(ctx, q, site.Host, 1000)
+		// When a site has migrated domains, query FTS across hosts so legacy rows keep appearing
+		// while meta.ListArticles below enforces the exact site_id boundary.
+		ftsHost := site.Host
+		if len(site.PreviousHosts) > 0 {
+			ftsHost = ""
+		}
+		hits, sErr := h.searchDB.QueryIDs(ctx, q, ftsHost, 1000)
 		if sErr != nil {
 			http.Error(w, "search error", http.StatusInternalServerError)
 			return
@@ -732,9 +738,10 @@ func (h *Handler) SiteHomePage(w http.ResponseWriter, r *http.Request) {
 		"YearCounts":       yearCounts,
 		"YearTabs":         yearTabs,
 		"YearURLAll":       buildSiteFilterURL(filter, ""),
-		"FilterURLAll":      buildSiteFilterURL("", year),
-		"FilterURLStarred":  buildSiteFilterURL("starred", year),
-		"FilterURLLowValue": buildSiteFilterURL("low_value", year),
+		"FilterURLAll":       buildSiteFilterURL("", year),
+		"FilterURLStarred":   buildSiteFilterURL("starred", year),
+		"FilterURLNewOrigin": buildSiteFilterURL("new_origin", year),
+		"FilterURLLowValue":  buildSiteFilterURL("low_value", year),
 		"LowValueCount":     lowValueCount,
 		"ActiveYear":        year,
 		"Total":          page.Total,
@@ -1954,6 +1961,76 @@ func (h *Handler) UpdateSiteSubmit(w http.ResponseWriter, r *http.Request) {
 		ret = "/manage"
 	}
 	http.Redirect(w, r, ret+"?msg="+urlQueryEscape("已更新博主设置"), http.StatusSeeOther)
+}
+
+// MigrateSiteSubmit handles POST /manage/sites/{id}/migrate.
+func (h *Handler) MigrateSiteSubmit(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := r.ParseForm(); err != nil {
+		h.logger.Warn("ui parse migrate site form failed", "site_id", id, "err", err)
+		http.Redirect(w, r, "/manage?err="+urlQueryEscape("请求参数无效"), http.StatusSeeOther)
+		return
+	}
+	returnTo := strings.TrimSpace(r.FormValue("return_to"))
+	if returnTo == "" || !strings.HasPrefix(returnTo, "/") || strings.HasPrefix(returnTo, "//") || strings.HasPrefix(returnTo, "/\\") {
+		returnTo = "/manage"
+	}
+	redirectWith := func(key, val string) {
+		sep := "?"
+		if strings.Contains(returnTo, "?") {
+			sep = "&"
+		}
+		http.Redirect(w, r, returnTo+sep+key+"="+urlQueryEscape(val), http.StatusSeeOther)
+	}
+	var contentSel, sitemapURL, rssURL *string
+	if v := r.Form["content_selector"]; len(v) > 0 && strings.TrimSpace(v[0]) != "" {
+		s := strings.TrimSpace(v[0])
+		contentSel = &s
+	}
+	if v := r.Form["sitemap_url"]; len(v) > 0 && strings.TrimSpace(v[0]) != "" {
+		s := strings.TrimSpace(v[0])
+		sitemapURL = &s
+	}
+	if v := r.Form["rss_url"]; len(v) > 0 && strings.TrimSpace(v[0]) != "" {
+		s := strings.TrimSpace(v[0])
+		rssURL = &s
+	}
+	updated, err := h.metaDB.MigrateSiteOrigin(r.Context(), id, meta.SiteMigration{
+		NewBaseURL:      r.FormValue("new_base_url"),
+		ContentSelector: contentSel,
+		SitemapURL:      sitemapURL,
+		RSSURL:          rssURL,
+	})
+	if err != nil {
+		h.logger.Warn("ui migrate site origin failed", "site_id", id, "err", err)
+		redirectWith("err", "迁移站点失败："+err.Error())
+		return
+	}
+	gName, gIcon := "", ""
+	if updated.GroupID != "" {
+		if g, gErr := h.metaDB.GetSiteGroup(r.Context(), updated.GroupID); gErr == nil {
+			gName, gIcon = g.Name, g.Icon
+		} else {
+			h.logger.Warn("ui load site group for site.json sync failed", "site_id", updated.ID, "group_id", updated.GroupID, "err", gErr)
+		}
+	}
+	if err := vault.SyncSiteMeta(h.vaultDir, updated, gName, gIcon); err != nil {
+		h.logger.Error("ui sync site.json after migration failed", "site_id", updated.ID, "err", err)
+		redirectWith("err", "站点已更新，但同步 site.json 失败")
+		return
+	}
+	msg := "已迁移至 " + updated.BaseURL + "（原归档路径保持不变，后续新文章将标记「新地址」）"
+	if r.FormValue("trigger_sync") == "1" && h.scheduler != nil {
+		if _, jErr := h.scheduler.Enqueue(r.Context(), "discover_site", updated.BaseURL, updated.ID, "", queue.PrioritySiteHarvest); jErr != nil {
+			h.logger.Warn("ui enqueue post-migration sync failed", "site_id", updated.ID, "err", jErr)
+		} else {
+			if h.runner != nil {
+				h.runner.NotifyJob()
+			}
+			msg += "，已加入增量抓取队列"
+		}
+	}
+	redirectWith("msg", msg)
 }
 
 // CreateTriageRuleSubmit handles POST /manage/triage/rules.

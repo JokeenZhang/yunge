@@ -353,6 +353,77 @@ func (h *Handler) SyncSite(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, job)
 }
 
+// MigrateSite handles POST /api/v1/sites/{id}/migrate moving a tracked blogger to a new domain
+// or site structure while keeping site_id and vault paths stable.
+func (h *Handler) MigrateSite(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		NewBaseURL         string  `json:"new_base_url"`
+		ContentSelector    *string `json:"content_selector"`
+		SitemapURL         *string `json:"sitemap_url"`
+		RSSURL             *string `json:"rss_url"`
+		SyncEnabled        *bool   `json:"sync_enabled"`
+		WatchEnabled       *bool   `json:"watch_enabled"`
+		WatchIntervalHours *int    `json:"watch_interval_hours"`
+		TriggerSync        bool    `json:"trigger_sync"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	updated, err := h.metaDB.MigrateSiteOrigin(r.Context(), r.PathValue("id"), meta.SiteMigration{
+		NewBaseURL:         req.NewBaseURL,
+		ContentSelector:    req.ContentSelector,
+		SitemapURL:         req.SitemapURL,
+		RSSURL:             req.RSSURL,
+		SyncEnabled:        req.SyncEnabled,
+		WatchEnabled:       req.WatchEnabled,
+		WatchIntervalHours: req.WatchIntervalHours,
+	})
+	if errors.Is(err, meta.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "site not found")
+		return
+	}
+	if err != nil {
+		if strings.HasPrefix(err.Error(), "invalid ") || strings.HasPrefix(err.Error(), "watch_interval_hours ") {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		h.logger.Error("migrate site origin failed", "site_id", r.PathValue("id"), "err", err)
+		writeError(w, http.StatusInternalServerError, "failed migrating site")
+		return
+	}
+	gName, gIcon := "", ""
+	if updated.GroupID != "" {
+		if g, gErr := h.metaDB.GetSiteGroup(r.Context(), updated.GroupID); gErr == nil {
+			gName, gIcon = g.Name, g.Icon
+		} else {
+			h.logger.Warn("load site group for site.json sync failed", "site_id", updated.ID, "group_id", updated.GroupID, "err", gErr)
+		}
+	}
+	if err := vault.SyncSiteMeta(h.vaultDir, updated, gName, gIcon); err != nil {
+		h.logger.Error("sync site.json after migration failed", "site_id", updated.ID, "err", err)
+		writeError(w, http.StatusInternalServerError, "site migrated in database but failed syncing site.json")
+		return
+	}
+	var syncJob *meta.CrawlJob
+	if req.TriggerSync && h.scheduler != nil {
+		job, jErr := h.scheduler.Enqueue(r.Context(), "discover_site", updated.BaseURL, updated.ID, "", queue.PrioritySiteHarvest)
+		if jErr != nil {
+			h.logger.Warn("enqueue post-migration sync failed", "site_id", updated.ID, "err", jErr)
+		} else {
+			syncJob = &job
+			if h.runner != nil {
+				h.runner.NotifyJob()
+			}
+		}
+	}
+	h.logger.Info("site origin migrated", "site_id", updated.ID, "new_host", updated.Host, "previous_hosts", updated.PreviousHosts)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"site":     updated,
+		"sync_job": syncJob,
+	})
+}
+
 // TestSelector handles POST /api/v1/sites/test-selector or /api/v1/sites/{id}/test-selector.
 func (h *Handler) TestSelector(w http.ResponseWriter, r *http.Request) {
 	if h.pipeline == nil {

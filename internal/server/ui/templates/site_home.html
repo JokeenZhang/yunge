@@ -14,6 +14,7 @@
         <div class="muted" style="font-size:12px;">
           <a href="{{.Site.BaseURL}}" target="_blank" rel="noopener noreferrer" style="text-decoration:underline;">{{.Site.BaseURL}}</a>
           · 已归档 {{.Site.ArticleCount}} 篇
+          {{if .Site.PreviousHosts}}· 曾用域名：{{joinCSV .Site.PreviousHosts}}{{end}}
           {{if .Site.LastDiscoveredAt}}· 上次发现 {{shortDate .Site.LastDiscoveredAt}}{{end}}
         </div>
       </div>
@@ -37,6 +38,9 @@
     {{end}}
     <a class="btn btn-sm {{if eq .Filter ""}}active{{end}}" href="{{.FilterURLAll}}">全部</a>
     <a class="btn btn-sm {{if eq .Filter "starred"}}active{{end}}" href="{{.FilterURLStarred}}">仅看星标</a>
+    {{if or (gt .Site.NewOriginCount 0) (eq .Filter "new_origin") .Site.MigratedAt}}
+    <a class="btn btn-sm {{if eq .Filter "new_origin"}}active{{end}}" href="{{.FilterURLNewOrigin}}">新地址 ({{.Site.NewOriginCount}})</a>
+    {{end}}
     {{if or (gt .LowValueCount 0) (eq .Filter "low_value")}}
     <a class="btn btn-sm {{if eq .Filter "low_value"}}active{{end}}" href="{{.FilterURLLowValue}}">不重要 ({{.LowValueCount}})</a>
     {{end}}
@@ -54,6 +58,35 @@
     {{end}}
   </div>
   {{end}}
+  <details style="margin-top:10px; border-top:1px solid var(--border); padding-top:8px;">
+    <summary class="muted" style="cursor:pointer; font-size:12px;">更换域名 / 迁移结构（保留历史文章与目录）</summary>
+    <form method="post" action="/manage/sites/{{.Site.ID}}/migrate" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:8px; margin-top:8px; align-items:end;">
+      <input type="hidden" name="return_to" value="/sites/{{.Site.ID}}">
+      <div>
+        <div class="nav-label" style="padding:0 0 3px;">新站点根地址</div>
+        <input type="url" name="new_base_url" value="{{.Site.BaseURL}}" placeholder="https://new-blog.example.com" required>
+      </div>
+      <div>
+        <div class="nav-label" style="padding:0 0 3px;">新正文选择器（可选）</div>
+        <input type="text" name="content_selector" value="{{.Site.Config.ContentSelector}}" placeholder="留空保持不变">
+      </div>
+      <div>
+        <div class="nav-label" style="padding:0 0 3px;">新 Sitemap（可选）</div>
+        <input type="url" name="sitemap_url" value="{{.Site.Config.SitemapURL}}" placeholder="留空保持不变">
+      </div>
+      <div>
+        <div class="nav-label" style="padding:0 0 3px;">新 RSS（可选）</div>
+        <input type="url" name="rss_url" value="{{.Site.Config.RSSURL}}" placeholder="留空保持不变">
+      </div>
+      <label class="toggle-row" style="height:34px; font-size:12px;">
+        <input type="checkbox" name="trigger_sync" value="1" checked>
+        <span>迁移后立即检查新文章</span>
+      </label>
+      <div>
+        <button type="submit" class="btn btn-sm btn-primary">确认迁移</button>
+      </div>
+    </form>
+  </details>
 </div>
 
 {{range .Years}}
@@ -80,6 +113,9 @@
             <span>{{.WordCount}} 字</span>
             {{if or (eq .OriginStatus "dead_404") (eq .OriginStatus "dead_dns")}}
             <span class="badge badge-danger">原站已失联</span>
+            {{end}}
+            {{if .IsNewOrigin}}
+            <span class="badge badge-ok" title="迁移后来源域名：{{.SourceHost}}">新地址</span>
             {{end}}
             {{if eq .TriageStatus "low_value"}}
             <span class="badge badge-muted">{{if .TriageReason}}{{triageLabel .TriageReason}}{{else}}不重要{{end}}</span>

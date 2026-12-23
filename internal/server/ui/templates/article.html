@@ -79,6 +79,9 @@
         <span>{{.Article.WordCount}} 字</span>
         <span class="badge" title="{{archiveDesc .Article.ArchiveStatus}}">{{archiveLabel .Article.ArchiveStatus}}</span>
         <span class="badge">{{originLabel .Article.OriginStatus}}</span>
+        {{if .Article.IsNewOrigin}}
+        <span class="badge badge-ok" title="迁移后来源域名：{{.Article.SourceHost}}">新地址</span>
+        {{end}}
         {{if eq .Article.TriageStatus "low_value"}}
         <span class="badge badge-muted js-triage-badge">不重要{{if .Article.TriageReason}} · {{triageLabel .Article.TriageReason}}{{end}}</span>
         {{end}}

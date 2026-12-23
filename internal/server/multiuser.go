@@ -195,6 +195,7 @@ func NewMultiUser(
 	mux.Handle("PATCH /api/v1/sites/{id}", s.requireUserAPI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.API.UpdateSite(w, r) }))
 	mux.Handle("DELETE /api/v1/sites/{id}", s.requireUserAPI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.API.DeleteSite(w, r) }))
 	mux.Handle("POST /api/v1/sites/{id}/sync", s.requireUserAPI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.API.SyncSite(w, r) }))
+	mux.Handle("POST /api/v1/sites/{id}/migrate", s.requireUserAPI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.API.MigrateSite(w, r) }))
 	mux.Handle("POST /api/v1/sites/{id}/test-selector", s.requireUserAPI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.API.TestSelector(w, r) }))
 	mux.HandleFunc("GET /api/v1/sites/{id}/{action}", func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
@@ -291,6 +292,7 @@ func NewMultiUser(
 	mux.Handle("POST /manage/collections/{id}/update", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.UpdateCollectionSubmit(w, r) }))
 	mux.Handle("POST /manage/collections/{id}/delete", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.DeleteCollectionSubmit(w, r) }))
 	mux.Handle("POST /manage/sites/{id}", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.UpdateSiteSubmit(w, r) }))
+	mux.Handle("POST /manage/sites/{id}/migrate", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.MigrateSiteSubmit(w, r) }))
 	mux.Handle("POST /manage/sites/{id}/delete", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.DeleteSiteSubmit(w, r) }))
 	mux.Handle("POST /manage/triage/rules", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.CreateTriageRuleSubmit(w, r) }))
 	mux.Handle("POST /manage/triage/rules/{id}/toggle", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.ToggleTriageRuleSubmit(w, r) }))

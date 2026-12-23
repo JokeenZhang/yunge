@@ -374,4 +374,16 @@ CREATE TABLE IF NOT EXISTS ad_clean_rules (
 );
 `,
 	},
+	{
+		version: 12,
+		sql: `
+-- Blogger domain/structure migration history and new-origin article tracking.
+ALTER TABLE sites ADD COLUMN previous_hosts_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE sites ADD COLUMN migrated_at TEXT NOT NULL DEFAULT '';
+ALTER TABLE articles ADD COLUMN source_host TEXT NOT NULL DEFAULT '';
+ALTER TABLE articles ADD COLUMN is_new_origin INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS idx_articles_new_origin
+	ON articles(site_id, is_new_origin) WHERE is_new_origin = 1;
+`,
+	},
 }

@@ -265,7 +265,7 @@
       <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px; flex-wrap:wrap;">
         <div>
           <a href="/sites/{{.ID}}" style="font-weight:600; color:var(--accent);">{{.Title}}</a>
-          <span class="muted" style="font-size:12px; margin-left:6px;">{{.Host}} · {{.TotalArticleCount}} 篇</span>
+          <span class="muted" style="font-size:12px; margin-left:6px;">{{.Host}}{{if .PreviousHosts}}（曾用：{{joinCSV .PreviousHosts}}）{{end}} · {{.TotalArticleCount}} 篇</span>
         </div>
         <div style="display:flex; gap:6px; align-items:center;">
           <a class="btn btn-sm" href="/sites/{{.ID}}">查看文章</a>
@@ -316,6 +316,35 @@
           <button type="submit" class="btn btn-primary btn-sm">保存设置</button>
         </div>
       </form>
+      <details style="margin-top:8px; border-top:1px solid var(--border); padding-top:8px;">
+        <summary class="muted" style="cursor:pointer; font-size:12px;">更换域名 / 迁移结构</summary>
+        <form method="post" action="/manage/sites/{{.ID}}/migrate" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(170px, 1fr)); gap:8px; margin-top:8px; align-items:end;">
+          <input type="hidden" name="return_to" value="/manage">
+          <div>
+            <div class="nav-label" style="padding:0 0 3px;">新站点根地址</div>
+            <input type="url" name="new_base_url" value="{{.BaseURL}}" placeholder="https://new-blog.example.com" required>
+          </div>
+          <div>
+            <div class="nav-label" style="padding:0 0 3px;">新正文选择器（可选）</div>
+            <input type="text" name="content_selector" placeholder="留空保持不变">
+          </div>
+          <div>
+            <div class="nav-label" style="padding:0 0 3px;">新 Sitemap（可选）</div>
+            <input type="url" name="sitemap_url" placeholder="留空保持不变">
+          </div>
+          <div>
+            <div class="nav-label" style="padding:0 0 3px;">新 RSS（可选）</div>
+            <input type="url" name="rss_url" placeholder="留空保持不变">
+          </div>
+          <label class="toggle-row" style="height:34px; font-size:12px;">
+            <input type="checkbox" name="trigger_sync" value="1">
+            <span>立即检查新文章</span>
+          </label>
+          <div>
+            <button type="submit" class="btn btn-sm btn-primary">确认迁移</button>
+          </div>
+        </form>
+      </details>
     </div>
     {{else}}
     <div class="empty-state">暂无站点记录</div>

@@ -44,6 +44,8 @@ type SiteMeta struct {
 	SyncEnabled        bool            `json:"sync_enabled"`
 	WatchEnabled       bool            `json:"watch_enabled,omitempty"`
 	WatchIntervalHours int             `json:"watch_interval_hours,omitempty"`
+	PreviousHosts      []string        `json:"previous_hosts,omitempty"`
+	MigratedAt         string          `json:"migrated_at,omitempty"`
 	CreatedAt          string          `json:"created_at"`
 	UpdatedAt         string          `json:"updated_at"`
 }
@@ -94,6 +96,8 @@ type ArticleMeta struct {
 	LastChangedAt   string      `json:"last_changed_at,omitempty"`
 	WatchEnabled    bool        `json:"watch_enabled,omitempty"`
 	AdCleanDisabled bool        `json:"ad_clean_disabled,omitempty"`
+	SourceHost      string      `json:"source_host,omitempty"`
+	IsNewOrigin     bool        `json:"is_new_origin,omitempty"`
 	Blobs         []BlobEntry `json:"blobs,omitempty"`
 	ArchivedAt    string      `json:"archived_at,omitempty"`
 	CreatedAt     string      `json:"created_at"`
@@ -404,7 +408,7 @@ func SyncArticleMeta(vaultDir string, a meta.Article) error {
 func SyncSiteMeta(vaultDir string, s meta.Site, groupName, groupIcon string) error {
 	siteDir := filepath.Join(vaultDir, "sites", SanitizeSiteKey(s.SiteKey))
 	siteJSON := filepath.Join(siteDir, "site.json")
-	if s.Mode != "tracked" && !s.WatchEnabled {
+	if s.Mode != "tracked" && !s.WatchEnabled && s.MigratedAt == "" && len(s.PreviousHosts) == 0 {
 		if err := os.Remove(siteJSON); err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("remove stale site.json: %w", err)
 		}
@@ -432,6 +436,8 @@ func SyncSiteMeta(vaultDir string, s meta.Site, groupName, groupIcon string) err
 		SyncEnabled:        s.SyncEnabled,
 		WatchEnabled:       s.WatchEnabled,
 		WatchIntervalHours: s.WatchIntervalHours,
+		PreviousHosts:      s.PreviousHosts,
+		MigratedAt:         s.MigratedAt,
 		CreatedAt:          s.CreatedAt,
 		UpdatedAt:         s.UpdatedAt,
 	}

@@ -198,7 +198,7 @@ func (d *DB) ListDueWatchedArticles(ctx context.Context, now time.Time, limit in
 	var due []Article
 	for rows.Next() {
 		var a Article
-		var starredInt, ftsInt, watchInt, adCleanInt, intervalHours int
+		var starredInt, ftsInt, watchInt, adCleanInt, newOriginInt, intervalHours int
 		if err := rows.Scan(
 			&a.ID, &a.SiteID, &a.SiteKey, &a.SiteHost, &a.SiteTitle,
 			&a.OriginalURL, &a.CanonicalURL, &a.URLHash, &a.Title, &a.Author, &a.Excerpt,
@@ -210,7 +210,7 @@ func (d *DB) ListDueWatchedArticles(ctx context.Context, now time.Time, limit in
 			&a.ContentSHA256, &a.TotalSizeBytes, &ftsInt,
 			&a.RevisionCount, &a.LastChangedAt,
 			&watchInt, &a.WatchETag, &a.WatchLastModified, &a.WatchLastCheckedAt,
-			&adCleanInt,
+			&adCleanInt, &a.SourceHost, &newOriginInt,
 			&a.ArchivedAt, &a.CreatedAt, &a.UpdatedAt,
 			&intervalHours,
 		); err != nil {
@@ -220,6 +220,7 @@ func (d *DB) ListDueWatchedArticles(ctx context.Context, now time.Time, limit in
 		a.FTSIndexed = ftsInt != 0
 		a.WatchEnabled = watchInt != 0
 		a.AdCleanEnabled = adCleanInt != 0
+		a.IsNewOrigin = newOriginInt != 0
 		if intervalHours <= 0 {
 			intervalHours = 24
 		}

@@ -65,6 +65,8 @@ type SiteEntry struct {
 	SyncEnabled        bool            `json:"sync_enabled"`
 	WatchEnabled       bool            `json:"watch_enabled"`
 	WatchIntervalHours int             `json:"watch_interval_hours"`
+	PreviousHosts      []string        `json:"previous_hosts,omitempty"`
+	MigratedAt         string          `json:"migrated_at,omitempty"`
 }
 
 // CollectionEntry represents one cross-site topic collection in yunge-user-data.json.
@@ -336,6 +338,8 @@ func ExportUserData(ctx context.Context, metaDB *meta.DB) (UserDataBundle, error
 			SyncEnabled:        s.SyncEnabled,
 			WatchEnabled:       s.WatchEnabled,
 			WatchIntervalHours: s.WatchIntervalHours,
+			PreviousHosts:      s.PreviousHosts,
+			MigratedAt:         s.MigratedAt,
 		})
 	}
 
@@ -518,6 +522,8 @@ func ImportUserData(ctx context.Context, metaDB *meta.DB, vaultDir string, b Use
 			SyncEnabled:        se.SyncEnabled,
 			WatchEnabled:       se.WatchEnabled,
 			WatchIntervalHours: interval,
+			PreviousHosts:      se.PreviousHosts,
+			MigratedAt:         se.MigratedAt,
 		})
 		if uErr != nil {
 			return report, fmt.Errorf("upsert site %q: %w", key, uErr)
@@ -541,6 +547,20 @@ func ImportUserData(ctx context.Context, metaDB *meta.DB, vaultDir string, b Use
 			SyncEnabled:        &syncOn,
 			WatchEnabled:       &watchOn,
 			WatchIntervalHours: &interval,
+		}
+		if h := strings.ToLower(strings.TrimSpace(se.Host)); h != "" {
+			patch.Host = &h
+		}
+		if bu := strings.TrimSpace(se.BaseURL); bu != "" {
+			patch.BaseURL = &bu
+		}
+		// Preserve existing migration history when importing backups without migration fields.
+		if len(se.PreviousHosts) > 0 {
+			ph := append([]string(nil), se.PreviousHosts...)
+			patch.PreviousHosts = &ph
+		}
+		if ma := strings.TrimSpace(se.MigratedAt); ma != "" {
+			patch.MigratedAt = &ma
 		}
 		updated, uErr := metaDB.UpdateSite(ctx, site.ID, patch)
 		if uErr != nil {

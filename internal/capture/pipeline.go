@@ -229,15 +229,21 @@ func (p *Pipeline) processAndStore(
 	defer unlockArticle()
 
 	siteKey := SiteKeyForURL(canonURL)
-	site, err := p.metaDB.UpsertSite(ctx, meta.Site{
-		SiteKey: siteKey,
-		Host:    host,
-		Title:   siteTitleForKey(siteKey, host),
-		BaseURL: siteBaseURLForURL(canonURL, host),
-		Mode:    "adhoc",
-	})
+	site, err := p.metaDB.GetSiteByKey(ctx, siteKey)
+	if errors.Is(err, meta.ErrNotFound) {
+		site, err = p.metaDB.FindSiteByHostOrAlias(ctx, host)
+	}
+	if errors.Is(err, meta.ErrNotFound) {
+		site, err = p.metaDB.UpsertSite(ctx, meta.Site{
+			SiteKey: siteKey,
+			Host:    host,
+			Title:   siteTitleForKey(siteKey, host),
+			BaseURL: siteBaseURLForURL(canonURL, host),
+			Mode:    "adhoc",
+		})
+	}
 	if err != nil {
-		return CaptureResult{HTTPStatus: status}, fmt.Errorf("upsert site: %w", err)
+		return CaptureResult{HTTPStatus: status}, fmt.Errorf("resolve site: %w", err)
 	}
 
 	pre, err := PreprocessHTML(rawHTML, finalURL)
@@ -307,11 +313,15 @@ func (p *Pipeline) processAndStore(
 				}
 				existing.OriginStatus = "alive"
 				existing.OriginLastCheckedAt = now
-				return CaptureResult{
-					Article:    existing,
-					HTTPStatus: status,
-					Unchanged:  true,
-				}, nil
+				// If a previously archived article was fetched from the migrated new host, still continue to update origin flags.
+				switchedToNewHost := site.MigratedAt != "" && len(site.PreviousHosts) > 0 && strings.EqualFold(host, site.Host) && !strings.EqualFold(existing.SourceHost, site.Host)
+				if !switchedToNewHost {
+					return CaptureResult{
+						Article:    existing,
+						HTTPStatus: status,
+						Unchanged:  true,
+					}, nil
+				}
 			}
 			// Always migrate existing cold revisions whenever promoting a cold article back to hot storage,
 			// even if the body/title did not change (e.g. partial/needs_manual cold recapture).
@@ -403,6 +413,19 @@ func (p *Pipeline) processAndStore(
 		}
 	}
 
+	isNewOrigin := existing.IsNewOrigin
+	if site.MigratedAt != "" {
+		if len(site.PreviousHosts) > 0 {
+			if strings.EqualFold(host, site.Host) && (existing.ID == "" || !strings.EqualFold(existing.SourceHost, site.Host)) {
+				isNewOrigin = true
+			}
+		} else if existing.ID == "" {
+			// Same-host structure migration: flag newly captured articles created after migration.
+			isNewOrigin = true
+		}
+	}
+	sourceHost := strings.ToLower(strings.TrimSpace(host))
+
 	am := vault.ArticleMeta{
 		ID:            artID,
 		SiteKey:       site.SiteKey,
@@ -435,6 +458,8 @@ func (p *Pipeline) processAndStore(
 		LastChangedAt:   existing.LastChangedAt,
 		WatchEnabled:    existing.WatchEnabled,
 		AdCleanDisabled: existing.ID != "" && !existing.AdCleanEnabled,
+		SourceHost:      sourceHost,
+		IsNewOrigin:     isNewOrigin,
 		Blobs:           ext.Blobs,
 		ArchivedAt:    now,
 		CreatedAt:     firstNonEmpty(existing.CreatedAt, now),
@@ -510,6 +535,8 @@ func (p *Pipeline) processAndStore(
 		RevisionCount:       existing.RevisionCount,
 		LastChangedAt:       existing.LastChangedAt,
 		WatchEnabled:        existing.WatchEnabled,
+		SourceHost:          sourceHost,
+		IsNewOrigin:         isNewOrigin,
 		ArchivedAt:          now,
 		CreatedAt:           am.CreatedAt,
 		UpdatedAt:           now,
@@ -846,6 +873,8 @@ func (p *Pipeline) RestoreRevision(ctx context.Context, articleID string, revNo 
 		LastChangedAt:   now,
 		WatchEnabled:    art.WatchEnabled,
 		AdCleanDisabled: !art.AdCleanEnabled,
+		SourceHost:      art.SourceHost,
+		IsNewOrigin:     art.IsNewOrigin,
 		Blobs:           targetSnap.Blobs,
 		ArchivedAt:    art.ArchivedAt,
 		CreatedAt:     art.CreatedAt,

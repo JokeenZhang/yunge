@@ -100,6 +100,9 @@
             {{if or (eq .Article.OriginStatus "dead_404") (eq .Article.OriginStatus "dead_dns")}}
             <span class="badge badge-danger">原站已失联</span>
             {{end}}
+            {{if .Article.IsNewOrigin}}
+            <span class="badge badge-ok" title="迁移后来源域名：{{.Article.SourceHost}}">新地址</span>
+            {{end}}
             {{if eq .Article.TriageStatus "low_value"}}
             <span class="badge badge-muted">{{if .Article.TriageReason}}{{triageLabel .Article.TriageReason}}{{else}}不重要{{end}}</span>
             {{end}}

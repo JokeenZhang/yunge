@@ -159,6 +159,9 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 	}
 
 	site, err := e.metaDB.GetSiteByKey(ctx, siteKey)
+	if errors.Is(err, meta.ErrNotFound) {
+		site, err = e.metaDB.FindSiteByHostOrAlias(ctx, host)
+	}
 	if err != nil {
 		if !errors.Is(err, meta.ErrNotFound) {
 			return meta.DiscoveryBatchView{}, fmt.Errorf("lookup site: %w", err)

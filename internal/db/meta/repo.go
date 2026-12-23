@@ -3,8 +3,10 @@ package meta
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 )
@@ -181,12 +183,14 @@ func (d *DB) UpsertSite(ctx context.Context, s Site) (Site, error) {
 			id, site_key, host, group_id, title, description, base_url,
 			favicon_blob_sha256, mode, sort_order, config_json, sync_enabled,
 			watch_enabled, watch_interval_hours,
+			previous_hosts_json, migrated_at,
 			last_discovered_at, sitemap_etag, sitemap_last_modified, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(site_key) DO NOTHING`,
 		s.ID, s.SiteKey, strings.ToLower(s.Host), nullIfEmpty(s.GroupID), s.Title, s.Description, s.BaseURL,
 		s.FaviconBlobSHA256, s.Mode, s.SortOrder, s.ConfigJSON, boolToInt(s.SyncEnabled),
 		boolToInt(s.WatchEnabled), s.WatchIntervalHours,
+		encodeHostList(s.PreviousHosts), s.MigratedAt,
 		nullIfEmpty(s.LastDiscoveredAt), nullIfEmpty(s.SitemapETag), nullIfEmpty(s.SitemapLastModified),
 		s.CreatedAt, s.UpdatedAt,
 	)
@@ -227,8 +231,9 @@ func (d *DB) ForceUpsertSite(ctx context.Context, s Site) error {
 			id, site_key, host, group_id, title, description, base_url,
 			favicon_blob_sha256, mode, sort_order, config_json, sync_enabled,
 			watch_enabled, watch_interval_hours,
+			previous_hosts_json, migrated_at,
 			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(site_key) DO UPDATE SET
 			host = excluded.host,
 			group_id = excluded.group_id,
@@ -242,10 +247,13 @@ func (d *DB) ForceUpsertSite(ctx context.Context, s Site) error {
 			sync_enabled = excluded.sync_enabled,
 			watch_enabled = excluded.watch_enabled,
 			watch_interval_hours = excluded.watch_interval_hours,
+			previous_hosts_json = excluded.previous_hosts_json,
+			migrated_at = excluded.migrated_at,
 			updated_at = excluded.updated_at`,
 		s.ID, s.SiteKey, strings.ToLower(s.Host), nullIfEmpty(s.GroupID), s.Title, s.Description, s.BaseURL,
 		s.FaviconBlobSHA256, s.Mode, s.SortOrder, s.ConfigJSON, boolToInt(s.SyncEnabled),
 		boolToInt(s.WatchEnabled), s.WatchIntervalHours,
+		encodeHostList(s.PreviousHosts), s.MigratedAt,
 		s.CreatedAt, s.UpdatedAt,
 	)
 	return err
@@ -263,56 +271,208 @@ const articleSelectColumns = `
 	a.content_sha256, a.total_size_bytes, a.fts_indexed,
 	a.revision_count, COALESCE(a.last_changed_at, ''),
 	a.watch_enabled, a.watch_etag, a.watch_last_modified, COALESCE(a.watch_last_checked_at, ''),
-	a.ad_clean_enabled,
+	a.ad_clean_enabled, a.source_host, a.is_new_origin,
 	COALESCE(a.archived_at, ''), a.created_at, a.updated_at`
 
-// GetSite fetches a site by ID along with visible (normal) and total article counts.
-func (d *DB) GetSite(ctx context.Context, id string) (Site, error) {
-	const q = `
+const siteSelectQuery = `
 SELECT
 	s.id, s.site_key, s.host, COALESCE(s.group_id, ''), s.title, s.description,
 	s.base_url, s.favicon_blob_sha256, s.mode, s.sort_order, s.config_json,
 	s.sync_enabled, s.watch_enabled, s.watch_interval_hours,
+	s.previous_hosts_json, s.migrated_at,
 	COALESCE(s.last_discovered_at, ''), COALESCE(s.sitemap_etag, ''),
 	COALESCE(s.sitemap_last_modified, ''), s.created_at, s.updated_at,
 	(SELECT COUNT(*) FROM articles a WHERE a.site_id = s.id AND a.triage_status = 'normal') AS article_count,
 	(SELECT COUNT(*) FROM articles a WHERE a.site_id = s.id) AS total_article_count,
-	(SELECT COUNT(*) FROM articles a WHERE a.site_id = s.id AND a.triage_status = 'normal' AND a.origin_status IN ('dead_404', 'dead_dns')) AS dead_count
-FROM sites s
-WHERE s.id = ?`
+	(SELECT COUNT(*) FROM articles a WHERE a.site_id = s.id AND a.triage_status = 'normal' AND a.origin_status IN ('dead_404', 'dead_dns')) AS dead_count,
+	(SELECT COUNT(*) FROM articles a WHERE a.site_id = s.id AND a.triage_status = 'normal' AND a.is_new_origin = 1) AS new_origin_count
+FROM sites s`
+
+// GetSite fetches a site by ID along with visible (normal) and total article counts.
+func (d *DB) GetSite(ctx context.Context, id string) (Site, error) {
+	const q = siteSelectQuery + ` WHERE s.id = ?`
 	return scanSiteRow(d.read.QueryRowContext(ctx, q, id))
 }
 
 // GetSiteByKey fetches a site by its directory key.
 func (d *DB) GetSiteByKey(ctx context.Context, siteKey string) (Site, error) {
-	const q = `
-SELECT
-	s.id, s.site_key, s.host, COALESCE(s.group_id, ''), s.title, s.description,
-	s.base_url, s.favicon_blob_sha256, s.mode, s.sort_order, s.config_json,
-	s.sync_enabled, s.watch_enabled, s.watch_interval_hours,
-	COALESCE(s.last_discovered_at, ''), COALESCE(s.sitemap_etag, ''),
-	COALESCE(s.sitemap_last_modified, ''), s.created_at, s.updated_at,
-	(SELECT COUNT(*) FROM articles a WHERE a.site_id = s.id AND a.triage_status = 'normal') AS article_count,
-	(SELECT COUNT(*) FROM articles a WHERE a.site_id = s.id) AS total_article_count,
-	(SELECT COUNT(*) FROM articles a WHERE a.site_id = s.id AND a.triage_status = 'normal' AND a.origin_status IN ('dead_404', 'dead_dns')) AS dead_count
-FROM sites s
-WHERE s.site_key = ?`
+	const q = siteSelectQuery + ` WHERE s.site_key = ?`
 	return scanSiteRow(d.read.QueryRowContext(ctx, q, siteKey))
+}
+
+// FindSiteByHostOrAlias resolves a site whose current host or recorded previous_hosts matches host.
+func (d *DB) FindSiteByHostOrAlias(ctx context.Context, host string) (Site, error) {
+	norm := strings.ToLower(strings.TrimSpace(host))
+	if norm == "" {
+		return Site{}, ErrNotFound
+	}
+	s, err := scanSiteRow(d.read.QueryRowContext(ctx, siteSelectQuery+` WHERE LOWER(s.host) = ? ORDER BY CASE WHEN s.mode = 'tracked' THEN 0 ELSE 1 END, s.created_at ASC LIMIT 1`, norm))
+	if err == nil {
+		return s, nil
+	}
+	if !errors.Is(err, ErrNotFound) {
+		return Site{}, err
+	}
+	sites, err := d.ListSites(ctx, "")
+	if err != nil {
+		return Site{}, err
+	}
+	// Rank tracked sites ahead of adhoc sites when matching previous_hosts aliases.
+	var fallback *Site
+	for i := range sites {
+		cand := sites[i]
+		for _, prev := range cand.PreviousHosts {
+			if strings.EqualFold(prev, norm) {
+				if cand.Mode == "tracked" {
+					return cand, nil
+				}
+				if fallback == nil {
+					cCopy := cand
+					fallback = &cCopy
+				}
+				break
+			}
+		}
+	}
+	if fallback != nil {
+		return *fallback, nil
+	}
+	return Site{}, ErrNotFound
+}
+
+// SiteMigration holds parameters for migrating a blogger to a new domain or site structure
+// while keeping site.ID and site.SiteKey stable so existing vault paths never break.
+type SiteMigration struct {
+	NewBaseURL         string
+	ContentSelector    *string
+	SitemapURL         *string
+	RSSURL             *string
+	SyncEnabled        *bool
+	WatchEnabled       *bool
+	WatchIntervalHours *int
+}
+
+// MigrateSiteOrigin updates a site's base URL/host (appending the old host to previous_hosts)
+// and optional extraction/discovery selectors without changing site.ID or site.SiteKey.
+func (d *DB) MigrateSiteOrigin(ctx context.Context, siteID string, req SiteMigration) (Site, error) {
+	tx, err := d.write.BeginTx(ctx, nil)
+	if err != nil {
+		return Site{}, fmt.Errorf("begin migrate site tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var curHost, curBaseURL, curCfgJSON, curPrevJSON string
+	var curSync, curWatch, curInterval int
+	if err := tx.QueryRowContext(
+		ctx,
+		`SELECT host, base_url, config_json, previous_hosts_json, sync_enabled, watch_enabled, watch_interval_hours
+		 FROM sites WHERE id = ?`,
+		siteID,
+	).Scan(&curHost, &curBaseURL, &curCfgJSON, &curPrevJSON, &curSync, &curWatch, &curInterval); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Site{}, ErrNotFound
+		}
+		return Site{}, fmt.Errorf("load site for migration: %w", err)
+	}
+
+	rawBase := strings.TrimRight(strings.TrimSpace(req.NewBaseURL), "/")
+	if rawBase == "" {
+		rawBase = curBaseURL
+	}
+	u, err := url.Parse(rawBase)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return Site{}, fmt.Errorf("invalid new_base_url %q: must be an http/https URL", req.NewBaseURL)
+	}
+	newHost := strings.ToLower(u.Hostname())
+	prevHosts := decodeHostList(curPrevJSON)
+	// Remove newHost on rollback migrations (e.g. a -> b -> a) so active host is never listed as previous.
+	filtered := make([]string, 0, len(prevHosts)+1)
+	for _, h := range prevHosts {
+		if !strings.EqualFold(h, newHost) {
+			filtered = append(filtered, h)
+		}
+	}
+	if oldHost := strings.ToLower(strings.TrimSpace(curHost)); oldHost != "" && oldHost != newHost {
+		exists := false
+		for _, h := range filtered {
+			if strings.EqualFold(h, oldHost) {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			filtered = append(filtered, oldHost)
+		}
+	}
+	prevHosts = filtered
+
+	cfg := ParseSiteConfig(curCfgJSON)
+	if req.ContentSelector != nil {
+		cfg.ContentSelector = strings.TrimSpace(*req.ContentSelector)
+	}
+	if req.SitemapURL != nil {
+		sm := strings.TrimSpace(*req.SitemapURL)
+		if sm != "" {
+			if su, pErr := url.Parse(sm); pErr != nil || (su.Scheme != "http" && su.Scheme != "https") || su.Hostname() == "" {
+				return Site{}, fmt.Errorf("invalid sitemap_url %q: must be an http/https URL", sm)
+			}
+		}
+		cfg.SitemapURL = sm
+	}
+	if req.RSSURL != nil {
+		rs := strings.TrimSpace(*req.RSSURL)
+		if rs != "" {
+			if ru, pErr := url.Parse(rs); pErr != nil || (ru.Scheme != "http" && ru.Scheme != "https") || ru.Hostname() == "" {
+				return Site{}, fmt.Errorf("invalid rss_url %q: must be an http/https URL", rs)
+			}
+		}
+		cfg.RSSURL = rs
+	}
+	encodedCfg, err := EncodeSiteConfig(cfg)
+	if err != nil {
+		return Site{}, err
+	}
+	syncVal := curSync
+	if req.SyncEnabled != nil {
+		syncVal = boolToInt(*req.SyncEnabled)
+	}
+	watchVal := curWatch
+	if req.WatchEnabled != nil {
+		watchVal = boolToInt(*req.WatchEnabled)
+	}
+	interval := curInterval
+	if req.WatchIntervalHours != nil {
+		if *req.WatchIntervalHours < 1 || *req.WatchIntervalHours > 720 {
+			return Site{}, fmt.Errorf("watch_interval_hours must be between 1 and 720")
+		}
+		interval = *req.WatchIntervalHours
+	}
+	if interval <= 0 {
+		interval = 24
+	}
+	now := NowRFC3339()
+	if _, err := tx.ExecContext(
+		ctx,
+		`UPDATE sites
+		 SET host = ?, base_url = ?, previous_hosts_json = ?, migrated_at = ?,
+		     config_json = ?, sync_enabled = ?, watch_enabled = ?, watch_interval_hours = ?,
+		     sitemap_etag = NULL, sitemap_last_modified = NULL, updated_at = ?
+		 WHERE id = ?`,
+		newHost, rawBase, encodeHostList(prevHosts), now,
+		encodedCfg, syncVal, watchVal, interval,
+		now, siteID,
+	); err != nil {
+		return Site{}, fmt.Errorf("migrate site origin: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return Site{}, fmt.Errorf("commit migrate site tx: %w", err)
+	}
+	return d.GetSite(ctx, siteID)
 }
 
 // ListSites returns all sites ordered by sort_order then title.
 func (d *DB) ListSites(ctx context.Context, modeFilter string) ([]Site, error) {
-	base := `
-SELECT
-	s.id, s.site_key, s.host, COALESCE(s.group_id, ''), s.title, s.description,
-	s.base_url, s.favicon_blob_sha256, s.mode, s.sort_order, s.config_json,
-	s.sync_enabled, s.watch_enabled, s.watch_interval_hours,
-	COALESCE(s.last_discovered_at, ''), COALESCE(s.sitemap_etag, ''),
-	COALESCE(s.sitemap_last_modified, ''), s.created_at, s.updated_at,
-	(SELECT COUNT(*) FROM articles a WHERE a.site_id = s.id AND a.triage_status = 'normal') AS article_count,
-	(SELECT COUNT(*) FROM articles a WHERE a.site_id = s.id) AS total_article_count,
-	(SELECT COUNT(*) FROM articles a WHERE a.site_id = s.id AND a.triage_status = 'normal' AND a.origin_status IN ('dead_404', 'dead_dns')) AS dead_count
-FROM sites s`
+	base := siteSelectQuery
 	var args []any
 	if modeFilter != "" {
 		base += ` WHERE s.mode = ?`
@@ -339,6 +499,8 @@ FROM sites s`
 
 // SitePatch holds optional updates to a site record.
 type SitePatch struct {
+	Host               *string
+	BaseURL            *string
 	GroupID            *string
 	Title              *string
 	Description        *string
@@ -348,6 +510,8 @@ type SitePatch struct {
 	SyncEnabled        *bool
 	WatchEnabled       *bool
 	WatchIntervalHours *int
+	PreviousHosts      *[]string
+	MigratedAt         *string
 }
 
 // UpdateSite applies partial updates to a site record.
@@ -355,6 +519,12 @@ func (d *DB) UpdateSite(ctx context.Context, id string, patch SitePatch) (Site, 
 	s, err := d.GetSite(ctx, id)
 	if err != nil {
 		return s, err
+	}
+	if patch.Host != nil && strings.TrimSpace(*patch.Host) != "" {
+		s.Host = strings.ToLower(strings.TrimSpace(*patch.Host))
+	}
+	if patch.BaseURL != nil && strings.TrimSpace(*patch.BaseURL) != "" {
+		s.BaseURL = strings.TrimRight(strings.TrimSpace(*patch.BaseURL), "/")
 	}
 	if patch.GroupID != nil {
 		s.GroupID = strings.TrimSpace(*patch.GroupID)
@@ -394,6 +564,12 @@ func (d *DB) UpdateSite(ctx context.Context, id string, patch SitePatch) (Site, 
 		}
 		s.WatchIntervalHours = *patch.WatchIntervalHours
 	}
+	if patch.PreviousHosts != nil {
+		s.PreviousHosts = *patch.PreviousHosts
+	}
+	if patch.MigratedAt != nil {
+		s.MigratedAt = strings.TrimSpace(*patch.MigratedAt)
+	}
 	if s.WatchIntervalHours <= 0 {
 		s.WatchIntervalHours = 24
 	}
@@ -402,11 +578,13 @@ func (d *DB) UpdateSite(ctx context.Context, id string, patch SitePatch) (Site, 
 	_, err = d.write.ExecContext(
 		ctx,
 		`UPDATE sites
-		 SET group_id = ?, title = ?, description = ?, mode = ?, sort_order = ?,
-		     config_json = ?, sync_enabled = ?, watch_enabled = ?, watch_interval_hours = ?, updated_at = ?
+		 SET host = ?, base_url = ?, group_id = ?, title = ?, description = ?, mode = ?, sort_order = ?,
+		     config_json = ?, sync_enabled = ?, watch_enabled = ?, watch_interval_hours = ?,
+		     previous_hosts_json = ?, migrated_at = ?, updated_at = ?
 		 WHERE id = ?`,
-		nullIfEmpty(s.GroupID), s.Title, s.Description, s.Mode, s.SortOrder,
-		s.ConfigJSON, boolToInt(s.SyncEnabled), boolToInt(s.WatchEnabled), s.WatchIntervalHours, s.UpdatedAt, s.ID,
+		s.Host, s.BaseURL, nullIfEmpty(s.GroupID), s.Title, s.Description, s.Mode, s.SortOrder,
+		s.ConfigJSON, boolToInt(s.SyncEnabled), boolToInt(s.WatchEnabled), s.WatchIntervalHours,
+		encodeHostList(s.PreviousHosts), s.MigratedAt, s.UpdatedAt, s.ID,
 	)
 	if err != nil {
 		return s, fmt.Errorf("update site: %w", err)
@@ -457,15 +635,43 @@ func (d *DB) DeleteEmptySite(ctx context.Context, id string) error {
 	return tx.Commit()
 }
 
+func encodeHostList(hosts []string) string {
+	seen := make(map[string]bool, len(hosts))
+	out := make([]string, 0, len(hosts))
+	for _, h := range hosts {
+		norm := strings.ToLower(strings.TrimSpace(h))
+		if norm == "" || seen[norm] {
+			continue
+		}
+		seen[norm] = true
+		out = append(out, norm)
+	}
+	b, _ := json.Marshal(out)
+	return string(b)
+}
+
+func decodeHostList(raw string) []string {
+	if strings.TrimSpace(raw) == "" || raw == "[]" {
+		return nil
+	}
+	var out []string
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil
+	}
+	return out
+}
+
 func scanSiteRow(row *sql.Row) (Site, error) {
 	var s Site
 	var syncInt, watchInt int
+	var prevHostsJSON string
 	err := row.Scan(
 		&s.ID, &s.SiteKey, &s.Host, &s.GroupID, &s.Title, &s.Description,
 		&s.BaseURL, &s.FaviconBlobSHA256, &s.Mode, &s.SortOrder, &s.ConfigJSON,
 		&syncInt, &watchInt, &s.WatchIntervalHours,
+		&prevHostsJSON, &s.MigratedAt,
 		&s.LastDiscoveredAt, &s.SitemapETag, &s.SitemapLastModified,
-		&s.CreatedAt, &s.UpdatedAt, &s.ArticleCount, &s.TotalArticleCount, &s.OriginDeadCount,
+		&s.CreatedAt, &s.UpdatedAt, &s.ArticleCount, &s.TotalArticleCount, &s.OriginDeadCount, &s.NewOriginCount,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return s, ErrNotFound
@@ -475,6 +681,7 @@ func scanSiteRow(row *sql.Row) (Site, error) {
 	}
 	s.SyncEnabled = syncInt != 0
 	s.WatchEnabled = watchInt != 0
+	s.PreviousHosts = decodeHostList(prevHostsJSON)
 	if s.WatchIntervalHours <= 0 {
 		s.WatchIntervalHours = 24
 	}
@@ -485,18 +692,21 @@ func scanSiteRow(row *sql.Row) (Site, error) {
 func scanSiteRows(rows *sql.Rows) (Site, error) {
 	var s Site
 	var syncInt, watchInt int
+	var prevHostsJSON string
 	err := rows.Scan(
 		&s.ID, &s.SiteKey, &s.Host, &s.GroupID, &s.Title, &s.Description,
 		&s.BaseURL, &s.FaviconBlobSHA256, &s.Mode, &s.SortOrder, &s.ConfigJSON,
 		&syncInt, &watchInt, &s.WatchIntervalHours,
+		&prevHostsJSON, &s.MigratedAt,
 		&s.LastDiscoveredAt, &s.SitemapETag, &s.SitemapLastModified,
-		&s.CreatedAt, &s.UpdatedAt, &s.ArticleCount, &s.TotalArticleCount, &s.OriginDeadCount,
+		&s.CreatedAt, &s.UpdatedAt, &s.ArticleCount, &s.TotalArticleCount, &s.OriginDeadCount, &s.NewOriginCount,
 	)
 	if err != nil {
 		return s, err
 	}
 	s.SyncEnabled = syncInt != 0
 	s.WatchEnabled = watchInt != 0
+	s.PreviousHosts = decodeHostList(prevHostsJSON)
 	if s.WatchIntervalHours <= 0 {
 		s.WatchIntervalHours = 24
 	}
@@ -548,9 +758,9 @@ func (d *DB) UpsertArticle(ctx context.Context, a Article) (Article, error) {
 			storage_tier, vault_rel_path, content_sha256, total_size_bytes,
 			fts_indexed, revision_count, last_changed_at,
 			watch_enabled, watch_etag, watch_last_modified, watch_last_checked_at,
-			ad_clean_enabled,
+			ad_clean_enabled, source_host, is_new_origin,
 			archived_at, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(url_hash) DO UPDATE SET
 			title = excluded.title,
 			author = excluded.author,
@@ -573,6 +783,8 @@ func (d *DB) UpsertArticle(ctx context.Context, a Article) (Article, error) {
 			watch_etag = CASE WHEN excluded.watch_etag != '' THEN excluded.watch_etag ELSE articles.watch_etag END,
 			watch_last_modified = CASE WHEN excluded.watch_last_modified != '' THEN excluded.watch_last_modified ELSE articles.watch_last_modified END,
 			watch_last_checked_at = COALESCE(excluded.watch_last_checked_at, articles.watch_last_checked_at),
+			source_host = CASE WHEN excluded.source_host != '' THEN excluded.source_host ELSE articles.source_host END,
+			is_new_origin = CASE WHEN excluded.is_new_origin = 1 THEN 1 ELSE articles.is_new_origin END,
 			archived_at = COALESCE(excluded.archived_at, articles.archived_at),
 			updated_at = excluded.updated_at`,
 		a.ID, a.SiteID, a.OriginalURL, a.CanonicalURL, a.URLHash, a.Title, a.Author, a.Excerpt,
@@ -583,7 +795,7 @@ func (d *DB) UpsertArticle(ctx context.Context, a Article) (Article, error) {
 		a.StorageTier, a.VaultRelPath, a.ContentSHA256, a.TotalSizeBytes,
 		boolToInt(a.FTSIndexed), a.RevisionCount, nullIfEmpty(a.LastChangedAt),
 		boolToInt(a.WatchEnabled), a.WatchETag, a.WatchLastModified, nullIfEmpty(a.WatchLastCheckedAt),
-		1,
+		1, strings.ToLower(strings.TrimSpace(a.SourceHost)), boolToInt(a.IsNewOrigin),
 		nullIfEmpty(a.ArchivedAt), a.CreatedAt, a.UpdatedAt,
 	)
 	if err != nil {
@@ -860,6 +1072,9 @@ func (d *DB) ListArticles(ctx context.Context, f ArticleFilter) (ArticleListPage
 		where = append(where, "a.origin_status = ?")
 		args = append(args, f.OriginStatus)
 	}
+	if f.OnlyNewOrigin {
+		where = append(where, "a.is_new_origin = 1")
+	}
 	if f.NeedsManual {
 		where = append(where, "a.archive_status IN ('needs_manual', 'failed')")
 	} else if f.ArchiveStatus != "" {
@@ -934,7 +1149,7 @@ func (d *DB) ListArticles(ctx context.Context, f ArticleFilter) (ArticleListPage
 		var items []Article
 		for rows.Next() {
 			var a Article
-			var starredInt, ftsInt, watchInt, adCleanInt int
+			var starredInt, ftsInt, watchInt, adCleanInt, newOriginInt int
 			var sortTime string
 			if err := rows.Scan(
 				&a.ID, &a.SiteID, &a.SiteKey, &a.SiteHost, &a.SiteTitle,
@@ -947,7 +1162,7 @@ func (d *DB) ListArticles(ctx context.Context, f ArticleFilter) (ArticleListPage
 				&a.ContentSHA256, &a.TotalSizeBytes, &ftsInt,
 				&a.RevisionCount, &a.LastChangedAt,
 				&watchInt, &a.WatchETag, &a.WatchLastModified, &a.WatchLastCheckedAt,
-				&adCleanInt,
+				&adCleanInt, &a.SourceHost, &newOriginInt,
 				&a.ArchivedAt, &a.CreatedAt, &a.UpdatedAt, &sortTime,
 			); err != nil {
 				return ArticleListPage{}, fmt.Errorf("scan article: %w", err)
@@ -956,6 +1171,7 @@ func (d *DB) ListArticles(ctx context.Context, f ArticleFilter) (ArticleListPage
 			a.FTSIndexed = ftsInt != 0
 			a.WatchEnabled = watchInt != 0
 			a.AdCleanEnabled = adCleanInt != 0
+			a.IsNewOrigin = newOriginInt != 0
 			items = append(items, a)
 		}
 		if err := rows.Err(); err != nil {
@@ -993,7 +1209,7 @@ func (d *DB) ListArticles(ctx context.Context, f ArticleFilter) (ArticleListPage
 	var lastSortTime string
 	for rows.Next() {
 		var a Article
-		var starredInt, ftsInt, watchInt, adCleanInt int
+		var starredInt, ftsInt, watchInt, adCleanInt, newOriginInt int
 		var sortTime string
 		err := rows.Scan(
 			&a.ID, &a.SiteID, &a.SiteKey, &a.SiteHost, &a.SiteTitle,
@@ -1006,7 +1222,7 @@ func (d *DB) ListArticles(ctx context.Context, f ArticleFilter) (ArticleListPage
 			&a.ContentSHA256, &a.TotalSizeBytes, &ftsInt,
 			&a.RevisionCount, &a.LastChangedAt,
 			&watchInt, &a.WatchETag, &a.WatchLastModified, &a.WatchLastCheckedAt,
-			&adCleanInt,
+			&adCleanInt, &a.SourceHost, &newOriginInt,
 			&a.ArchivedAt, &a.CreatedAt, &a.UpdatedAt, &sortTime,
 		)
 		if err != nil {
@@ -1016,6 +1232,7 @@ func (d *DB) ListArticles(ctx context.Context, f ArticleFilter) (ArticleListPage
 		a.FTSIndexed = ftsInt != 0
 		a.WatchEnabled = watchInt != 0
 		a.AdCleanEnabled = adCleanInt != 0
+		a.IsNewOrigin = newOriginInt != 0
 		items = append(items, a)
 		lastSortTime = sortTime
 	}
@@ -1488,23 +1705,13 @@ func (d *DB) SearchSites(ctx context.Context, query string, limit int) ([]Site, 
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	q := `
-SELECT
-	s.id, s.site_key, s.host, COALESCE(s.group_id, ''), s.title, s.description,
-	s.base_url, s.favicon_blob_sha256, s.mode, s.sort_order, s.config_json,
-	s.sync_enabled, s.watch_enabled, s.watch_interval_hours,
-	COALESCE(s.last_discovered_at, ''), COALESCE(s.sitemap_etag, ''),
-	COALESCE(s.sitemap_last_modified, ''), s.created_at, s.updated_at,
-	(SELECT COUNT(*) FROM articles a WHERE a.site_id = s.id AND a.triage_status = 'normal') AS article_count,
-	(SELECT COUNT(*) FROM articles a WHERE a.site_id = s.id) AS total_article_count,
-	(SELECT COUNT(*) FROM articles a WHERE a.site_id = s.id AND a.triage_status = 'normal' AND a.origin_status IN ('dead_404', 'dead_dns')) AS dead_count
-FROM sites s`
+	q := siteSelectQuery
 	var where []string
 	var args []any
 	for _, tok := range strings.Fields(strings.TrimSpace(query)) {
 		pat := "%" + escapeLike(tok) + "%"
-		where = append(where, `(s.title LIKE ? ESCAPE '\' OR s.host LIKE ? ESCAPE '\' OR s.description LIKE ? ESCAPE '\' OR s.site_key LIKE ? ESCAPE '\')`)
-		args = append(args, pat, pat, pat, pat)
+		where = append(where, `(s.title LIKE ? ESCAPE '\' OR s.host LIKE ? ESCAPE '\' OR s.description LIKE ? ESCAPE '\' OR s.site_key LIKE ? ESCAPE '\' OR s.previous_hosts_json LIKE ? ESCAPE '\')`)
+		args = append(args, pat, pat, pat, pat, pat)
 	}
 	if len(where) > 0 {
 		q += " WHERE " + strings.Join(where, " AND ")
@@ -2040,7 +2247,7 @@ func (d *DB) GetViewCounts(ctx context.Context) (ViewCounts, error) {
 
 func scanArticleRow(row *sql.Row) (Article, error) {
 	var a Article
-	var starredInt, ftsInt, watchInt, adCleanInt int
+	var starredInt, ftsInt, watchInt, adCleanInt, newOriginInt int
 	err := row.Scan(
 		&a.ID, &a.SiteID, &a.SiteKey, &a.SiteHost, &a.SiteTitle,
 		&a.OriginalURL, &a.CanonicalURL, &a.URLHash, &a.Title, &a.Author, &a.Excerpt,
@@ -2052,7 +2259,7 @@ func scanArticleRow(row *sql.Row) (Article, error) {
 		&a.ContentSHA256, &a.TotalSizeBytes, &ftsInt,
 		&a.RevisionCount, &a.LastChangedAt,
 		&watchInt, &a.WatchETag, &a.WatchLastModified, &a.WatchLastCheckedAt,
-		&adCleanInt,
+		&adCleanInt, &a.SourceHost, &newOriginInt,
 		&a.ArchivedAt, &a.CreatedAt, &a.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -2065,12 +2272,13 @@ func scanArticleRow(row *sql.Row) (Article, error) {
 	a.FTSIndexed = ftsInt != 0
 	a.WatchEnabled = watchInt != 0
 	a.AdCleanEnabled = adCleanInt != 0
+	a.IsNewOrigin = newOriginInt != 0
 	return a, nil
 }
 
 func scanArticleRows(rows *sql.Rows) (Article, error) {
 	var a Article
-	var starredInt, ftsInt, watchInt, adCleanInt int
+	var starredInt, ftsInt, watchInt, adCleanInt, newOriginInt int
 	err := rows.Scan(
 		&a.ID, &a.SiteID, &a.SiteKey, &a.SiteHost, &a.SiteTitle,
 		&a.OriginalURL, &a.CanonicalURL, &a.URLHash, &a.Title, &a.Author, &a.Excerpt,
@@ -2082,7 +2290,7 @@ func scanArticleRows(rows *sql.Rows) (Article, error) {
 		&a.ContentSHA256, &a.TotalSizeBytes, &ftsInt,
 		&a.RevisionCount, &a.LastChangedAt,
 		&watchInt, &a.WatchETag, &a.WatchLastModified, &a.WatchLastCheckedAt,
-		&adCleanInt,
+		&adCleanInt, &a.SourceHost, &newOriginInt,
 		&a.ArchivedAt, &a.CreatedAt, &a.UpdatedAt,
 	)
 	if err != nil {
@@ -2092,6 +2300,7 @@ func scanArticleRows(rows *sql.Rows) (Article, error) {
 	a.FTSIndexed = ftsInt != 0
 	a.WatchEnabled = watchInt != 0
 	a.AdCleanEnabled = adCleanInt != 0
+	a.IsNewOrigin = newOriginInt != 0
 	return a, nil
 }
 

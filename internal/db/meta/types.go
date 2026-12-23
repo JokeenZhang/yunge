@@ -76,12 +76,15 @@ type Site struct {
 	SyncEnabled         bool       `json:"sync_enabled"`
 	WatchEnabled        bool       `json:"watch_enabled"`
 	WatchIntervalHours  int        `json:"watch_interval_hours"`
+	PreviousHosts       []string   `json:"previous_hosts,omitempty"`
+	MigratedAt          string     `json:"migrated_at,omitempty"`
 	LastDiscoveredAt    string     `json:"last_discovered_at,omitempty"`
 	SitemapETag         string     `json:"sitemap_etag,omitempty"`
 	SitemapLastModified string     `json:"sitemap_last_modified,omitempty"`
 	ArticleCount        int        `json:"article_count,omitempty"`
 	TotalArticleCount   int        `json:"total_article_count,omitempty"`
 	OriginDeadCount     int        `json:"origin_dead_count,omitempty"`
+	NewOriginCount      int        `json:"new_origin_count,omitempty"`
 	CreatedAt           string     `json:"created_at"`
 	UpdatedAt           string     `json:"updated_at"`
 }
@@ -119,6 +122,8 @@ type Article struct {
 	FTSIndexed          bool     `json:"fts_indexed"`
 	RevisionCount       int      `json:"revision_count"`
 	AdCleanEnabled      bool     `json:"ad_clean_enabled"`
+	SourceHost          string   `json:"source_host,omitempty"`
+	IsNewOrigin         bool     `json:"is_new_origin,omitempty"`
 	LastChangedAt       string   `json:"last_changed_at,omitempty"`
 	WatchEnabled        bool     `json:"watch_enabled"`
 	WatchETag           string   `json:"-"`
@@ -145,8 +150,9 @@ type ArticleFilter struct {
 	TriageStatus    string
 	IncludeLowValue bool
 	OriginStatus    string
-	OriginDead    bool
-	ArchiveStatus string
+	OriginDead      bool
+	OnlyNewOrigin   bool
+	ArchiveStatus   string
 	NeedsManual   bool
 	// ArticleIDs restricts results to the specified IDs when non-nil (an empty non-nil slice matches zero rows).
 	ArticleIDs    []string

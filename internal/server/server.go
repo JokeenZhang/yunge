@@ -171,6 +171,7 @@ func New(
 	mux.Handle("PATCH /api/v1/sites/{id}", s.requireAPIAuth(http.HandlerFunc(apiH.UpdateSite)))
 	mux.Handle("DELETE /api/v1/sites/{id}", s.requireAPIAuth(http.HandlerFunc(apiH.DeleteSite)))
 	mux.Handle("POST /api/v1/sites/{id}/sync", s.requireAPIAuth(http.HandlerFunc(apiH.SyncSite)))
+	mux.Handle("POST /api/v1/sites/{id}/migrate", s.requireAPIAuth(http.HandlerFunc(apiH.MigrateSite)))
 	mux.Handle("POST /api/v1/sites/{id}/test-selector", s.requireAPIAuth(http.HandlerFunc(apiH.TestSelector)))
 	// Dispatch /api/v1/sites/{id}/{action} to avoid Go ServeMux ambiguity between
 	// /sites/discover/{batch_id} and /sites/{id}/favicon or /sites/{id}/export.
@@ -268,6 +269,7 @@ func New(
 	mux.Handle("POST /manage/collections/{id}/update", s.requireUIAuth(http.HandlerFunc(uiH.UpdateCollectionSubmit)))
 	mux.Handle("POST /manage/collections/{id}/delete", s.requireUIAuth(http.HandlerFunc(uiH.DeleteCollectionSubmit)))
 	mux.Handle("POST /manage/sites/{id}", s.requireUIAuth(http.HandlerFunc(uiH.UpdateSiteSubmit)))
+	mux.Handle("POST /manage/sites/{id}/migrate", s.requireUIAuth(http.HandlerFunc(uiH.MigrateSiteSubmit)))
 	mux.Handle("POST /manage/sites/{id}/delete", s.requireUIAuth(http.HandlerFunc(uiH.DeleteSiteSubmit)))
 	mux.Handle("POST /manage/triage/rules", s.requireUIAuth(http.HandlerFunc(uiH.CreateTriageRuleSubmit)))
 	mux.Handle("POST /manage/triage/rules/{id}/toggle", s.requireUIAuth(http.HandlerFunc(uiH.ToggleTriageRuleSubmit)))
