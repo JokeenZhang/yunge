@@ -70,6 +70,13 @@ func RebuildIndex(ctx context.Context, vaultDir string, metaDB *meta.DB, searchD
 	if err := metaDB.EnsureBuiltinAdCleanRules(ctx); err != nil {
 		return stats, fmt.Errorf("rebuild builtin ad_clean rules: %w", err)
 	}
+	if rawPrefs, ok, rErr := ReadUIPrefsRaw(vaultDir); rErr != nil {
+		logger.Warn("rebuild: read ui_prefs.json failed", "err", rErr)
+	} else if ok {
+		if err := metaDB.SetSetting(ctx, "ui_prefs_json", rawPrefs); err != nil {
+			return stats, fmt.Errorf("rebuild ui_prefs_json: %w", err)
+		}
+	}
 
 	// Step 1: Restore tracked sites and blogger groups from sites/*/site.json.
 	sitesDir := filepath.Join(vaultDir, "sites")

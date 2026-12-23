@@ -322,9 +322,11 @@
         if (isDark) {
           root.removeAttribute("data-theme");
           try { localStorage.setItem("yunge_theme", "light"); } catch (e) {}
+          scheduleUIPrefsSync();
         } else {
           root.setAttribute("data-theme", "dark");
           try { localStorage.setItem("yunge_theme", "dark"); } catch (e) {}
+          scheduleUIPrefsSync();
         }
       });
     });
@@ -604,6 +606,7 @@
       document.documentElement.style.setProperty("--sidebar-width", clamped + "px");
       if (persist) {
         safeStorageSet("yunge_sidebar_width", String(clamped));
+        scheduleUIPrefsSync();
       }
     }
 
@@ -645,6 +648,7 @@
     resizer.addEventListener("dblclick", function () {
       document.documentElement.style.setProperty("--sidebar-width", DEFAULT_W + "px");
       try { localStorage.removeItem("yunge_sidebar_width"); } catch (e) {}
+      scheduleUIPrefsSync({ sidebar_width: DEFAULT_W });
     });
   }
 
@@ -823,7 +827,7 @@
     if (!body || btns.length === 0) {
       return;
     }
-    function apply(size) {
+    function apply(size, fromInit) {
       if (size !== "sm" && size !== "md" && size !== "lg") {
         size = "md";
       }
@@ -833,13 +837,16 @@
         b.classList.toggle("active", b.getAttribute("data-font-size") === size);
       });
       try { localStorage.setItem("yunge_font_size", size); } catch (e) {}
+      if (!fromInit) {
+        scheduleUIPrefsSync();
+      }
     }
     var saved = "md";
     try { saved = localStorage.getItem("yunge_font_size") || "md"; } catch (e) {}
-    apply(saved);
+    apply(saved, true);
     btns.forEach(function (b) {
       b.addEventListener("click", function () {
-        apply(b.getAttribute("data-font-size"));
+        apply(b.getAttribute("data-font-size"), false);
       });
     });
   }
@@ -872,18 +879,21 @@
       }
       return "list";
     }
-    function apply(mode) {
+    function apply(mode, fromInit) {
       var next = normalize(mode);
       document.documentElement.setAttribute("data-list-view", next);
       btns.forEach(function (b) {
         b.classList.toggle("active", b.getAttribute("data-list-view-btn") === next);
       });
       safeStorageSet("yunge_list_view", next);
+      if (!fromInit) {
+        scheduleUIPrefsSync();
+      }
     }
-    apply(safeStorageGet("yunge_list_view", "list"));
+    apply(safeStorageGet("yunge_list_view", "list"), true);
     btns.forEach(function (b) {
       b.addEventListener("click", function () {
-        apply(b.getAttribute("data-list-view-btn"));
+        apply(b.getAttribute("data-list-view-btn"), false);
       });
     });
   }
@@ -895,7 +905,7 @@
       return;
     }
     var links = Array.from(document.querySelectorAll('#mode-md-panel .reader-body a[data-internal-link="1"]'));
-    function apply(enabled) {
+    function apply(enabled, fromInit) {
       toggle.checked = enabled;
       article.setAttribute("data-internal-links", enabled ? "on" : "off");
       links.forEach(function (a) {
@@ -923,11 +933,136 @@
         }
       });
       safeStorageSet("yunge_rewrite_internal_links", enabled ? "1" : "0");
+      if (!fromInit) {
+        scheduleUIPrefsSync();
+      }
     }
-    apply(safeStorageGet("yunge_rewrite_internal_links", "1") !== "0");
+    apply(safeStorageGet("yunge_rewrite_internal_links", "1") !== "0", true);
     toggle.addEventListener("change", function () {
-      apply(!!toggle.checked);
+      apply(!!toggle.checked, false);
     });
+  }
+
+  var uiPrefsTimer = null;
+
+  function collectLocalWebUIPrefs(override) {
+    var web = {};
+    var theme = safeStorageGet("yunge_theme", "");
+    if (theme === "light" || theme === "dark") {
+      web.theme = theme;
+    }
+    var sw = parseInt(safeStorageGet("yunge_sidebar_width", ""), 10);
+    if (sw >= 200 && sw <= 480) {
+      web.sidebar_width = sw;
+    }
+    var fs = safeStorageGet("yunge_font_size", "");
+    if (fs === "sm" || fs === "md" || fs === "lg") {
+      web.font_size = fs;
+    }
+    var lv = safeStorageGet("yunge_list_view", "");
+    if (lv === "list" || lv === "compact" || lv === "card") {
+      web.list_view = lv;
+    }
+    var il = safeStorageGet("yunge_rewrite_internal_links", "");
+    if (il === "1" || il === "0") {
+      web.rewrite_internal_links = il === "1";
+    }
+    if (override && typeof override === "object") {
+      Object.keys(override).forEach(function (k) { web[k] = override[k]; });
+    }
+    return web;
+  }
+
+  function pushLocalUIPrefsNow(override) {
+    var web = collectLocalWebUIPrefs(override);
+    return fetch("/api/v1/preferences/ui", {
+      method: "PUT",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode: "merge", web: web })
+    }).then(function (r) {
+      if (!r.ok) {
+        throw new Error("HTTP " + r.status);
+      }
+      return r.json();
+    });
+  }
+
+  function scheduleUIPrefsSync(override) {
+    if (uiPrefsTimer) {
+      clearTimeout(uiPrefsTimer);
+    }
+    uiPrefsTimer = setTimeout(function () {
+      uiPrefsTimer = null;
+      pushLocalUIPrefsNow(override).catch(function (err) {
+        if (window.console && typeof window.console.warn === "function") {
+          window.console.warn("sync ui prefs failed:", err);
+        }
+      });
+    }, 350);
+  }
+
+  function applyServerWebUIPrefs(web) {
+    if (!web || typeof web !== "object") {
+      return;
+    }
+    if (web.theme === "dark") {
+      document.documentElement.setAttribute("data-theme", "dark");
+      safeStorageSet("yunge_theme", "dark");
+    } else if (web.theme === "light") {
+      document.documentElement.removeAttribute("data-theme");
+      safeStorageSet("yunge_theme", "light");
+    }
+    if (typeof web.sidebar_width === "number" && web.sidebar_width >= 200 && web.sidebar_width <= 480) {
+      document.documentElement.style.setProperty("--sidebar-width", Math.round(web.sidebar_width) + "px");
+      safeStorageSet("yunge_sidebar_width", String(Math.round(web.sidebar_width)));
+    }
+    if (web.font_size === "sm" || web.font_size === "md" || web.font_size === "lg") {
+      safeStorageSet("yunge_font_size", web.font_size);
+    }
+    if (web.list_view === "list" || web.list_view === "compact" || web.list_view === "card") {
+      document.documentElement.setAttribute("data-list-view", web.list_view);
+      safeStorageSet("yunge_list_view", web.list_view);
+    }
+    if (typeof web.rewrite_internal_links === "boolean") {
+      safeStorageSet("yunge_rewrite_internal_links", web.rewrite_internal_links ? "1" : "0");
+    }
+  }
+
+  function setupBackupUIPrefsButtons() {
+    var pushBtn = document.getElementById("ui-prefs-push-btn");
+    var pullBtn = document.getElementById("ui-prefs-pull-btn");
+    if (pushBtn) {
+      pushBtn.addEventListener("click", function () {
+        setButtonLoading(pushBtn, "同步中…");
+        pushLocalUIPrefsNow()
+          .then(function () {
+            location.href = "/backup?msg=" + encodeURIComponent("已将当前浏览器界面偏好同步到服务端");
+          })
+          .catch(function (err) {
+            resetButtonLoading(pushBtn);
+            showInlineError("同步界面偏好失败：" + (err && err.message ? err.message : "网络错误"));
+          });
+      });
+    }
+    if (pullBtn) {
+      pullBtn.addEventListener("click", function () {
+        setButtonLoading(pullBtn, "应用中…");
+        fetch("/api/v1/preferences/ui", { credentials: "same-origin" })
+          .then(function (r) {
+            if (!r.ok) throw new Error("HTTP " + r.status);
+            return r.json();
+          })
+          .then(function (data) {
+            applyServerWebUIPrefs(data && data.web ? data.web : {});
+            location.href = "/backup?msg=" + encodeURIComponent("已将服务端界面偏好应用到当前浏览器");
+          })
+          .catch(function (err) {
+            resetButtonLoading(pullBtn);
+            showInlineError("读取界面偏好失败：" + (err && err.message ? err.message : "网络错误"));
+          });
+      });
+    }
   }
 
   document.addEventListener("DOMContentLoaded", function () {
@@ -950,6 +1085,7 @@
     setupFontSizeControl();
     setupListViewSwitch();
     setupInternalLinkToggle();
+    setupBackupUIPrefsButtons();
     setupTriageDryRun();
     setupDiffWorkbench();
     setupGlobalSearchModal();

@@ -129,3 +129,7 @@ CGO_ENABLED=0 go build ./cmd/yunge
 go vet ./...
 go test -race ./...
 ```
+
+## 延伸文档
+
+- [WebDAV 配置备份与恢复指南](docs/webdav-backup.md)（`yunge-user-data.json` 与 `yunge-ui-prefs.json` 双文件分离、Web / Desktop 命名空间隔离及 `merge` / `overwrite` 规则）

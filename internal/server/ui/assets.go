@@ -134,7 +134,7 @@ func LoadSharedAssets(logger *slog.Logger) (*SharedAssets, error) {
 	userPages := []string{
 		"list.html", "search.html", "article.html", "history.html",
 		"jobs.html", "sites.html", "site_home.html", "discover.html",
-		"import.html", "account.html",
+		"import.html", "backup.html", "account.html",
 	}
 	standalonePages := []string{"login.html", "setup.html"}
 	adminPages := []string{

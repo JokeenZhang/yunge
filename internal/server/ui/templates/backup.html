@@ -1,0 +1,159 @@
+{{define "content"}}
+<div class="topbar">
+  <h2 style="margin:0; font-size:18px;">配置备份 (WebDAV)</h2>
+  <span class="muted" style="font-size:12px;">用户数据与界面偏好分文件存储，导入/覆盖均不会删除已归档文章与媒体文件</span>
+</div>
+
+{{if .Flash}}
+<div class="flash">{{.Flash}}</div>
+{{end}}
+{{if .FlashError}}
+<div class="flash flash-err">{{.FlashError}}</div>
+{{end}}
+
+<div class="card" style="margin-bottom:16px;">
+  <h3 style="margin:0 0 8px; font-size:15px;">WebDAV 连接配置</h3>
+  <p class="muted" style="margin:0 0 12px; font-size:13px;">
+    支持坚果云、Nextcloud、Alist、群晖/威联通 NAS 等标准 WebDAV 服务。密码仅在 HTTPS 下加密传输（内网 HTTP 仅建议在受信局域网使用），不在页面回显，也不会写入备份文件。
+  </p>
+  <form method="post" action="/backup/webdav/config" style="display:flex; flex-direction:column; gap:10px; max-width:640px;">
+    <label style="display:flex; flex-direction:column; gap:4px; font-size:13px;">
+      <span>WebDAV 服务地址</span>
+      <input type="url" name="endpoint" value="{{.WebDAV.Endpoint}}" placeholder="https://dav.example.com/dav" required>
+    </label>
+    <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
+      <label style="display:flex; flex-direction:column; gap:4px; font-size:13px;">
+        <span>用户名</span>
+        <input type="text" name="username" value="{{.WebDAV.Username}}" placeholder="user@example.com" autocomplete="username">
+      </label>
+      <label style="display:flex; flex-direction:column; gap:4px; font-size:13px;">
+        <span>密码 / 应用专用密码 {{if .WebDAV.HasPassword}}<span class="badge">已保存</span>{{end}}</span>
+        <input type="password" name="password" placeholder="{{if .WebDAV.HasPassword}}留空保持现有密码{{else}}输入密码{{end}}" autocomplete="new-password">
+      </label>
+    </div>
+    <label style="display:flex; flex-direction:column; gap:4px; font-size:13px;">
+      <span>远程目录</span>
+      <input type="text" name="remote_dir" value="{{.WebDAV.RemoteDir}}" placeholder="/yunge">
+    </label>
+    <div style="display:flex; gap:16px; flex-wrap:wrap; font-size:13px;">
+      <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
+        <input type="checkbox" name="allow_private_lan" value="1" {{if .WebDAV.AllowPrivateLAN}}checked{{end}}>
+        <span>允许访问局域网 / NAS 内网地址（仍拦截云元数据与链路本地地址）</span>
+      </label>
+      {{if .WebDAV.HasPassword}}
+      <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
+        <input type="checkbox" name="clear_password" value="1">
+        <span>清除已保存密码</span>
+      </label>
+      {{end}}
+    </div>
+    <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+      <button type="submit" class="btn btn-primary">保存配置</button>
+      <span class="muted" style="font-size:12px;">
+        {{if .WebDAV.LastExportAt}}上次导出：{{shortDateTime .WebDAV.LastExportAt}}{{end}}
+        {{if .WebDAV.LastImportAt}} · 上次导入：{{shortDateTime .WebDAV.LastImportAt}}{{end}}
+      </span>
+    </div>
+    {{if .WebDAV.LastError}}
+    <div class="muted" style="font-size:12px; color:var(--danger, #cf222e);">最近错误：{{.WebDAV.LastError}}</div>
+    {{end}}
+  </form>
+  <form method="post" action="/backup/webdav/test" style="margin-top:10px;">
+    <button type="submit" class="btn">测试 WebDAV 连接</button>
+  </form>
+</div>
+
+<div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(320px, 1fr)); gap:16px; margin-bottom:16px;">
+  <div class="card">
+    <h3 style="margin:0 0 8px; font-size:15px;">① 用户数据备份（<code>yunge-user-data.json</code>）</h3>
+    <p class="muted" style="margin:0 0 12px; font-size:13px;">
+      包含：博主分组、追踪站点与提取规则、巡检周期/更新监测开关、专题合集、分拣规则、广告净化全局开关与规则。不包含密码、API 密钥与文章正文。
+    </p>
+    <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px;">
+      <form method="post" action="/backup/webdav/export">
+        <input type="hidden" name="scope" value="user_data">
+        <button type="submit" class="btn btn-primary">导出到 WebDAV</button>
+      </form>
+      <a class="btn" href="/api/v1/backup/export/user-data">下载 JSON</a>
+    </div>
+    <form method="post" action="/backup/webdav/import" style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:12px;">
+      <input type="hidden" name="scope" value="user_data">
+      <select name="mode" aria-label="用户数据 WebDAV 导入模式">
+        <option value="merge">合并导入（保留本地已有项）</option>
+        <option value="overwrite">覆盖导入（移除多余分组/合集/自定义规则，不删文章）</option>
+      </select>
+      <button type="submit" class="btn">从 WebDAV 导入</button>
+    </form>
+    <form method="post" action="/backup/import/user-data" enctype="multipart/form-data" style="display:flex; flex-direction:column; gap:8px; padding-top:10px; border-top:1px solid var(--border);">
+      <div style="font-size:12px;" class="muted">本地文件上传导入</div>
+      <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+        <input type="file" name="file" accept=".json" required>
+        <select name="mode" aria-label="用户数据本地导入模式">
+          <option value="merge">合并</option>
+          <option value="overwrite">覆盖</option>
+        </select>
+        <button type="submit" class="btn">上传导入</button>
+      </div>
+    </form>
+  </div>
+
+  <div class="card">
+    <h3 style="margin:0 0 8px; font-size:15px;">② 界面偏好备份（<code>yunge-ui-prefs.json</code>）</h3>
+    <p class="muted" style="margin:0 0 12px; font-size:13px;">
+      Web 与未来桌面端偏好分开命名空间记录（<code>web</code> / <code>desktop</code>），互不覆盖。
+      当前浏览器变更主题、侧栏宽度、字号、列表视图、内链开关时会自动同步到服务端。
+    </p>
+    <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px;">
+      <form method="post" action="/backup/webdav/export">
+        <input type="hidden" name="scope" value="ui_prefs">
+        <button type="submit" class="btn btn-primary">导出到 WebDAV</button>
+      </form>
+      <a class="btn" href="/api/v1/backup/export/ui-prefs">下载 JSON</a>
+    </div>
+    <form method="post" action="/backup/webdav/import" style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:12px;">
+      <input type="hidden" name="scope" value="ui_prefs">
+      <select name="mode" aria-label="界面偏好 WebDAV 导入模式">
+        <option value="merge">合并导入</option>
+        <option value="overwrite">覆盖导入</option>
+      </select>
+      <button type="submit" class="btn">从 WebDAV 导入</button>
+    </form>
+    <form method="post" action="/backup/import/ui-prefs" enctype="multipart/form-data" style="display:flex; flex-direction:column; gap:8px; padding-top:10px; border-top:1px solid var(--border); margin-bottom:12px;">
+      <div style="font-size:12px;" class="muted">本地文件上传导入</div>
+      <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+        <input type="file" name="file" accept=".json" required>
+        <select name="mode" aria-label="界面偏好本地导入模式">
+          <option value="merge">合并</option>
+          <option value="overwrite">覆盖</option>
+        </select>
+        <button type="submit" class="btn">上传导入</button>
+      </div>
+    </form>
+    <div style="display:flex; gap:8px; flex-wrap:wrap; padding-top:10px; border-top:1px solid var(--border);">
+      <button type="button" class="btn" id="ui-prefs-push-btn">将当前浏览器偏好推送到服务端</button>
+      <button type="button" class="btn" id="ui-prefs-pull-btn">从服务端应用到当前浏览器</button>
+    </div>
+  </div>
+</div>
+
+<div class="card">
+  <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; margin-bottom:8px;">
+    <h3 style="margin:0; font-size:15px;">一键全量同步（双文件独立写入）</h3>
+    <div style="display:flex; gap:8px; flex-wrap:wrap;">
+      <form method="post" action="/backup/webdav/export">
+        <input type="hidden" name="scope" value="all">
+        <button type="submit" class="btn btn-primary">一键导出全部到 WebDAV</button>
+      </form>
+      <form method="post" action="/backup/webdav/import">
+        <input type="hidden" name="scope" value="all">
+        <input type="hidden" name="mode" value="merge">
+        <button type="submit" class="btn">一键合并导入</button>
+      </form>
+    </div>
+  </div>
+  <details style="margin-top:8px;">
+    <summary class="muted" style="cursor:pointer; font-size:13px;">查看当前服务端界面偏好 JSON（含 web / desktop 命名空间）</summary>
+    <pre style="margin:8px 0 0; padding:10px; background:var(--surface-alt, #f6f8fa); border-radius:6px; overflow:auto; font-size:12px;"><code>{{.UIPrefsRaw}}</code></pre>
+  </details>
+</div>
+{{end}}

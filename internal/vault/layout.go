@@ -638,6 +638,31 @@ func ReadAdCleanState(vaultDir string) (AdCleanState, bool, error) {
 	return AdCleanState{DefaultEnabled: true, Rules: rules}, true, nil
 }
 
+// SyncUIPrefs atomically persists separated Web and Desktop UI preferences to vault/ui_prefs.json.
+func SyncUIPrefs(vaultDir string, prefs any) error {
+	if err := Init(vaultDir); err != nil {
+		return err
+	}
+	dst := filepath.Join(vaultDir, "ui_prefs.json")
+	return writeJSONAtomic(vaultDir, dst, prefs)
+}
+
+// ReadUIPrefsRaw reads vault/ui_prefs.json verbatim for Storage-First rebuild (nil if absent).
+func ReadUIPrefsRaw(vaultDir string) (string, bool, error) {
+	path := filepath.Join(vaultDir, "ui_prefs.json")
+	raw, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("read ui_prefs.json: %w", err)
+	}
+	if !json.Valid(raw) {
+		return "", false, fmt.Errorf("invalid json in ui_prefs.json")
+	}
+	return string(raw), true, nil
+}
+
 func writeJSONAtomic(vaultDir, dstPath string, v any) error {
 	b, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
