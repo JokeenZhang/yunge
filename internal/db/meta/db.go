@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -28,32 +29,42 @@ type DB struct {
 // Open initializes meta.sqlite with WAL mode, foreign keys, busy timeout,
 // bounded page cache, and runs idempotent schema migrations.
 func Open(path string) (*DB, error) {
-	return OpenWithMaxReadConns(path, 4)
+	return OpenWithPool(path, 4, 16000)
 }
 
-// OpenWithMaxReadConns initializes meta.sqlite with a caller-specified reader pool size.
+// OpenWithMaxReadConns initializes meta.sqlite with a caller-specified reader pool size
+// and a lean multi-tenant page cache (~8 MB/conn).
 func OpenWithMaxReadConns(path string, maxRead int) (*DB, error) {
+	return OpenWithPool(path, maxRead, 8000)
+}
+
+// OpenWithPool initializes meta.sqlite with explicit reader pool size and page cache cap (KB).
+func OpenWithPool(path string, maxRead, cacheKB int) (*DB, error) {
 	if maxRead < 1 {
 		maxRead = 1
+	}
+	if cacheKB < 500 {
+		cacheKB = 2000
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, fmt.Errorf("create meta db dir: %w", err)
 	}
 
-	writeDB, err := sql.Open("sqlite", buildDSN(path, true))
+	writeDB, err := sql.Open("sqlite", buildDSN(path, true, cacheKB))
 	if err != nil {
 		return nil, fmt.Errorf("open meta write db: %w", err)
 	}
 	writeDB.SetMaxOpenConns(1)
 	writeDB.SetMaxIdleConns(1)
 
-	readDB, err := sql.Open("sqlite", buildDSN(path, false))
+	readDB, err := sql.Open("sqlite", buildDSN(path, false, cacheKB))
 	if err != nil {
 		_ = writeDB.Close()
 		return nil, fmt.Errorf("open meta read db: %w", err)
 	}
 	readDB.SetMaxOpenConns(maxRead)
 	readDB.SetMaxIdleConns(maxRead)
+	readDB.SetConnMaxIdleTime(5 * time.Minute)
 
 	d := &DB{
 		path:  path,
@@ -80,18 +91,28 @@ func OpenWithMaxReadConns(path string, maxRead int) (*DB, error) {
 }
 
 // OpenReadOnly opens an existing meta.sqlite strictly read-only without running migrations
-// or opening a writer pool (used for admin metadata inspection and OPML export).
+// or opening a writer pool (used for admin metadata inspection, OPML export, and maintenance scans).
 func OpenReadOnly(path string) (*DB, error) {
-	readDB, err := sql.Open("sqlite", buildDSN(path, false))
+	readDB, err := sql.Open("sqlite", buildDSN(path, false, 2000))
 	if err != nil {
 		return nil, fmt.Errorf("open meta read-only db: %w", err)
 	}
 	readDB.SetMaxOpenConns(1)
 	readDB.SetMaxIdleConns(1)
+	readDB.SetConnMaxIdleTime(2 * time.Minute)
 	return &DB{
 		path: path,
 		read: readDB,
 	}, nil
+}
+
+// CheckpointPassive runs a non-blocking WAL checkpoint to keep WAL files compact during long runs.
+func (d *DB) CheckpointPassive(ctx context.Context) error {
+	if d.write == nil {
+		return nil
+	}
+	_, err := d.write.ExecContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`)
+	return err
 }
 
 // Close closes both read and write pools.
@@ -116,7 +137,7 @@ func (d *DB) WritePool() *sql.DB { return d.write }
 // ReadPool exposes the reader pool for tests and inspection.
 func (d *DB) ReadPool() *sql.DB { return d.read }
 
-func buildDSN(path string, writable bool) string {
+func buildDSN(path string, writable bool, cacheKB int) string {
 	params := url.Values{}
 	if writable {
 		params.Add("_pragma", "journal_mode(WAL)")
@@ -127,8 +148,7 @@ func buildDSN(path string, writable bool) string {
 	}
 	params.Add("_pragma", "foreign_keys(ON)")
 	params.Add("_pragma", "busy_timeout(5000)")
-	// Cap SQLite page cache to ~16 MB per database to stay within memory budget.
-	params.Add("_pragma", "cache_size(-16000)")
+	params.Add("_pragma", fmt.Sprintf("cache_size(-%d)", cacheKB))
 	params.Add("_pragma", "temp_store(MEMORY)")
 	return "file:" + filepath.ToSlash(path) + "?" + params.Encode()
 }

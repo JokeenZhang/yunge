@@ -47,6 +47,53 @@ func TestPragmasAndForeignKeys(t *testing.T) {
 	}
 }
 
+func TestOpenWithMaxReadConnsCheckpointAndLookupArticlePublicIDs(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "multi.sqlite")
+	db, err := OpenWithMaxReadConns(path, 2)
+	if err != nil {
+		t.Fatalf("OpenWithMaxReadConns: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	ctx := context.Background()
+
+	var cacheSize int
+	if err := db.WritePool().QueryRowContext(ctx, `PRAGMA cache_size`).Scan(&cacheSize); err != nil {
+		t.Fatalf("read cache_size: %v", err)
+	}
+	if cacheSize != -8000 {
+		t.Fatalf("expected multi-tenant cache_size=-8000, got %d", cacheSize)
+	}
+	if err := db.CheckpointPassive(ctx); err != nil {
+		t.Fatalf("CheckpointPassive: %v", err)
+	}
+
+	empty, err := db.LookupArticlePublicIDs(ctx, nil)
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("expected empty LookupArticlePublicIDs result, got %v err=%v", empty, err)
+	}
+	site, err := db.UpsertSite(ctx, Site{SiteKey: "pub.example.com", Host: "pub.example.com", Title: "Pub", BaseURL: "https://pub.example.com", Mode: "tracked"})
+	if err != nil {
+		t.Fatalf("upsert site: %v", err)
+	}
+	art, err := db.UpsertArticle(ctx, Article{
+		SiteID: site.ID, OriginalURL: "https://pub.example.com/1", CanonicalURL: "https://pub.example.com/1",
+		URLHash: "pubhash1", Title: "Pub 1", ArchiveStatus: "archived",
+	})
+	if err != nil {
+		t.Fatalf("upsert article: %v", err)
+	}
+	resolved, err := db.LookupArticlePublicIDs(ctx, []string{art.ID, art.ID, "missing-id"})
+	if err != nil {
+		t.Fatalf("LookupArticlePublicIDs: %v", err)
+	}
+	if resolved[art.ID] != art.PublicID() {
+		t.Fatalf("expected %q -> %q, got %q", art.ID, art.PublicID(), resolved[art.ID])
+	}
+	if _, exists := resolved["missing-id"]; exists {
+		t.Fatalf("did not expect missing-id in result: %v", resolved)
+	}
+}
+
 func TestKeysetPaginationAndLikeFallback(t *testing.T) {
 	db := openTestDB(t)
 	ctx := context.Background()

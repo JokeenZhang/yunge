@@ -1385,6 +1385,52 @@ type ArticleTriageStub struct {
 	TriageStatus string
 }
 
+// LookupArticlePublicIDs resolves internal article ULIDs to their canonical short_id (or ULID when empty) in batched queries.
+func (d *DB) LookupArticlePublicIDs(ctx context.Context, ids []string) (map[string]string, error) {
+	out := make(map[string]string, len(ids))
+	unique := dedupeNonEmpty(ids)
+	if len(unique) == 0 {
+		return out, nil
+	}
+	const chunkSize = 500
+	for start := 0; start < len(unique); start += chunkSize {
+		end := start + chunkSize
+		if end > len(unique) {
+			end = len(unique)
+		}
+		chunk := unique[start:end]
+		placeholders := strings.Repeat("?,", len(chunk))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		q := fmt.Sprintf(`SELECT id, short_id FROM articles WHERE id IN (%s)`, placeholders)
+		rows, err := d.read.QueryContext(ctx, q, args...)
+		if err != nil {
+			return nil, fmt.Errorf("lookup article public ids: %w", err)
+		}
+		for rows.Next() {
+			var id, shortID string
+			if err := rows.Scan(&id, &shortID); err != nil {
+				_ = rows.Close()
+				return nil, fmt.Errorf("scan article public id: %w", err)
+			}
+			if shortID != "" {
+				out[id] = shortID
+			} else {
+				out[id] = id
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("iterate article public ids: %w", err)
+		}
+		_ = rows.Close()
+	}
+	return out, nil
+}
+
 // LookupArticleTriageStatuses returns triage_status keyed by article ID in batched chunks.
 func (d *DB) LookupArticleTriageStatuses(ctx context.Context, ids []string) (map[string]string, error) {
 	out := make(map[string]string, len(ids))

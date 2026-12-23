@@ -1441,18 +1441,19 @@ func (h *Handler) JobsPage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	articlePublicIDs := make(map[string]string)
+	doneIDs := make([]string, 0, len(page.Items))
 	for _, j := range page.Items {
-		if j.Status != "done" || j.ArticleID == "" {
-			continue
+		if j.Status == "done" && j.ArticleID != "" {
+			doneIDs = append(doneIDs, j.ArticleID)
 		}
-		if _, exists := articlePublicIDs[j.ArticleID]; exists {
-			continue
-		}
-		if art, aErr := h.metaDB.GetArticle(ctx, j.ArticleID); aErr == nil {
-			articlePublicIDs[j.ArticleID] = art.PublicID()
+	}
+	articlePublicIDs := make(map[string]string, len(doneIDs))
+	if len(doneIDs) > 0 {
+		resolved, pErr := h.metaDB.LookupArticlePublicIDs(ctx, doneIDs)
+		if pErr != nil {
+			h.logger.Warn("jobs page batch lookup article public ids failed", "count", len(doneIDs), "err", pErr)
 		} else {
-			articlePublicIDs[j.ArticleID] = j.ArticleID
+			articlePublicIDs = resolved
 		}
 	}
 

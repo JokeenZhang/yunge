@@ -5,12 +5,53 @@ import { chromium } from "playwright";
 
 const PORT = Number(process.env.PORT || 3000);
 const RESTART_AFTER_TASKS = Number(process.env.RESTART_AFTER_TASKS || 50);
+const IDLE_CLOSE_MS = Number(process.env.IDLE_CLOSE_MS || 600000);
 const DEFAULT_MAX_ASSET_BYTES = 15728640;
 const DEFAULT_MAX_TOTAL_BYTES = 52428800;
 
 let browser = null;
 let tasksSinceLaunch = 0;
+let inFlight = 0;
+let idleTimer = null;
 let activeLock = Promise.resolve();
+
+function clearIdleTimer() {
+  if (idleTimer) {
+    clearTimeout(idleTimer);
+    idleTimer = null;
+  }
+}
+
+function scheduleIdleClose() {
+  clearIdleTimer();
+  if (inFlight > 0 || !browser || !(IDLE_CLOSE_MS > 0)) {
+    return;
+  }
+  idleTimer = setTimeout(() => {
+    idleTimer = null;
+    if (inFlight > 0 || !browser) {
+      return;
+    }
+    const closing = activeLock.then(async () => {
+      if (inFlight > 0 || !browser) {
+        return;
+      }
+      const inst = browser;
+      browser = null;
+      tasksSinceLaunch = 0;
+      try {
+        await inst.close();
+        console.log("[yunge-renderer] closed idle chromium browser");
+      } catch (err) {
+        console.warn("[yunge-renderer] close idle chromium failed:", err instanceof Error ? err.message : String(err));
+      }
+    });
+    activeLock = closing.catch(() => {});
+  }, IDLE_CLOSE_MS);
+  if (typeof idleTimer.unref === "function") {
+    idleTimer.unref();
+  }
+}
 
 function isBlockedIPv4(octets) {
   const [a, b] = octets;
@@ -115,13 +156,23 @@ async function renderPage(reqBody) {
   const maxTotalBytes = Math.min(Number(reqBody.max_total_bytes || DEFAULT_MAX_TOTAL_BYTES), DEFAULT_MAX_TOTAL_BYTES);
   const shouldScroll = reqBody.scroll_to_bottom !== false;
 
-  const instance = await ensureBrowser();
-  tasksSinceLaunch += 1;
+  inFlight += 1;
+  clearIdleTimer();
+  let instance;
+  let context;
+  try {
+    instance = await ensureBrowser();
+    tasksSinceLaunch += 1;
 
-  const context = await instance.newContext({
-    ignoreHTTPSErrors: false,
-    userAgent: "YungeRenderer/1.0 (+https://github.com/yunge-org/yunge)"
-  });
+    context = await instance.newContext({
+      ignoreHTTPSErrors: false,
+      userAgent: "YungeRenderer/1.0 (+https://github.com/yunge-org/yunge)"
+    });
+  } catch (err) {
+    inFlight -= 1;
+    scheduleIdleClose();
+    throw err;
+  }
 
   const interceptedAssets = [];
   let totalAssetBytes = 0;
@@ -204,7 +255,14 @@ async function renderPage(reqBody) {
       intercepted_assets: interceptedAssets
     };
   } finally {
-    await context.close();
+    try {
+      await context.close();
+    } catch (err) {
+      console.warn("[yunge-renderer] context close failed:", err instanceof Error ? err.message : String(err));
+    } finally {
+      inFlight -= 1;
+      scheduleIdleClose();
+    }
   }
 }
 
@@ -221,7 +279,8 @@ const server = http.createServer(async (req, res) => {
   if (req.method === "GET" && req.url === "/healthz") {
     return sendJSON(res, 200, {
       status: "ok",
-      tasks_since_launch: tasksSinceLaunch
+      tasks_since_launch: tasksSinceLaunch,
+      browser_running: Boolean(browser)
     });
   }
   if (req.method !== "POST" || req.url !== "/render") {
@@ -263,3 +322,34 @@ const server = http.createServer(async (req, res) => {
 server.listen(PORT, "0.0.0.0", () => {
   console.log(`yunge-renderer listening on :${PORT}`);
 });
+
+let shuttingDown = false;
+
+async function shutdown(signal) {
+  if (shuttingDown) {
+    return;
+  }
+  shuttingDown = true;
+  clearIdleTimer();
+  console.log(`[yunge-renderer] shutting down on ${signal}`);
+  const serverClosed = new Promise((resolve) => server.close(() => resolve()));
+  try {
+    await activeLock;
+  } catch {
+    // Active task errors are already handled by request handler.
+  }
+  if (browser) {
+    const inst = browser;
+    browser = null;
+    try {
+      await inst.close();
+    } catch (err) {
+      console.warn("[yunge-renderer] shutdown browser close failed:", err instanceof Error ? err.message : String(err));
+    }
+  }
+  await serverClosed;
+  process.exit(0);
+}
+
+process.on("SIGTERM", () => { void shutdown("SIGTERM"); });
+process.on("SIGINT", () => { void shutdown("SIGINT"); });

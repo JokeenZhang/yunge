@@ -83,6 +83,56 @@ func TestTenantConcurrencyAndLRUEviction(t *testing.T) {
 	if _, _, err := mgr.Acquire(ctx, u1.ID); err == nil {
 		t.Fatalf("expected error acquiring disabled user workspace")
 	}
+
+	// EvictIdle closes expired cached entries without requiring another Acquire.
+	ws2, rel2, err := mgr.Acquire(ctx, u2.ID)
+	if err != nil {
+		t.Fatalf("acquire u2: %v", err)
+	}
+	if ws2 == nil {
+		t.Fatalf("expected non-nil u2 workspace")
+	}
+	rel2()
+	oldTime := time.Now().Add(-2 * mgr.idleTTL)
+	mgr.mu.Lock()
+	mgr.entries[u2.ID].lastUsed = oldTime
+	mgr.mu.Unlock()
+	// CheckpointOpenIdle must NOT refresh lastUsed, otherwise EvictIdle can never expire idle tenants.
+	mgr.CheckpointOpenIdle(ctx)
+	mgr.mu.Lock()
+	afterCP := mgr.entries[u2.ID].lastUsed
+	mgr.mu.Unlock()
+	if !afterCP.Equal(oldTime) {
+		t.Fatalf("CheckpointOpenIdle refreshed lastUsed: got %v, want %v", afterCP, oldTime)
+	}
+	if evicted := mgr.EvictIdle(); evicted < 1 {
+		t.Fatalf("expected EvictIdle to close expired u2 workspace, got %d", evicted)
+	}
+	mgr.mu.Lock()
+	_, u2StillCached := mgr.entries[u2.ID]
+	mgr.mu.Unlock()
+	if u2StillCached {
+		t.Fatalf("expected u2 evicted from cache after EvictIdle")
+	}
+
+	// QueueAdapter.AcquireReadOnlyMeta reads meta.sqlite without cold-opening u2 into m.entries.
+	adapter := QueueAdapter{Manager: mgr}
+	roDB, roRelease, err := adapter.AcquireReadOnlyMeta(ctx, u2.ID)
+	if err != nil {
+		t.Fatalf("AcquireReadOnlyMeta(u2): %v", err)
+	}
+	var one int
+	if err := roDB.ReadPool().QueryRowContext(ctx, `SELECT 1`).Scan(&one); err != nil {
+		roRelease()
+		t.Fatalf("read-only meta query failed: %v", err)
+	}
+	roRelease()
+	mgr.mu.Lock()
+	_, u2ColdOpened := mgr.entries[u2.ID]
+	mgr.mu.Unlock()
+	if u2ColdOpened {
+		t.Fatalf("expected AcquireReadOnlyMeta not to cold-open full workspace into cache")
+	}
 }
 
 func TestLegacyDetectionAndAtomicMigration(t *testing.T) {

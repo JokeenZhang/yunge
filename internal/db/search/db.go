@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	_ "modernc.org/sqlite"
@@ -47,19 +48,28 @@ type DB struct {
 
 // Open initializes search.sqlite with WAL mode, bounded cache size, and FTS5 schema.
 func Open(path string) (*DB, error) {
-	return OpenWithMaxReadConns(path, 4)
+	return OpenWithPool(path, 4, 16000)
 }
 
-// OpenWithMaxReadConns initializes search.sqlite with a caller-specified reader pool size.
+// OpenWithMaxReadConns initializes search.sqlite with a caller-specified reader pool size
+// and a lean multi-tenant page cache (~4 MB/conn).
 func OpenWithMaxReadConns(path string, maxRead int) (*DB, error) {
+	return OpenWithPool(path, maxRead, 4000)
+}
+
+// OpenWithPool initializes search.sqlite with explicit reader pool size and page cache cap (KB).
+func OpenWithPool(path string, maxRead, cacheKB int) (*DB, error) {
 	if maxRead < 1 {
 		maxRead = 1
+	}
+	if cacheKB < 500 {
+		cacheKB = 2000
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, fmt.Errorf("create search db dir: %w", err)
 	}
 
-	writeDSN := buildDSN(path, true)
+	writeDSN := buildDSN(path, true, cacheKB)
 	writeDB, err := sql.Open("sqlite", writeDSN)
 	if err != nil {
 		return nil, fmt.Errorf("open search write db: %w", err)
@@ -67,7 +77,7 @@ func OpenWithMaxReadConns(path string, maxRead int) (*DB, error) {
 	writeDB.SetMaxOpenConns(1)
 	writeDB.SetMaxIdleConns(1)
 
-	readDSN := buildDSN(path, false)
+	readDSN := buildDSN(path, false, cacheKB)
 	readDB, err := sql.Open("sqlite", readDSN)
 	if err != nil {
 		_ = writeDB.Close()
@@ -75,6 +85,7 @@ func OpenWithMaxReadConns(path string, maxRead int) (*DB, error) {
 	}
 	readDB.SetMaxOpenConns(maxRead)
 	readDB.SetMaxIdleConns(maxRead)
+	readDB.SetConnMaxIdleTime(5 * time.Minute)
 
 	d := &DB{
 		path:  path,
@@ -104,13 +115,22 @@ func (d *DB) Close() error {
 	return firstErr
 }
 
+// CheckpointPassive runs a non-blocking WAL checkpoint to keep WAL files compact during long runs.
+func (d *DB) CheckpointPassive(ctx context.Context) error {
+	if d.write == nil {
+		return nil
+	}
+	_, err := d.write.ExecContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`)
+	return err
+}
+
 // WritePool exposes the single-writer pool (used for tests and pragma checks).
 func (d *DB) WritePool() *sql.DB { return d.write }
 
 // ReadPool exposes the reader pool (used for tests and pragma checks).
 func (d *DB) ReadPool() *sql.DB { return d.read }
 
-func buildDSN(path string, writable bool) string {
+func buildDSN(path string, writable bool, cacheKB int) string {
 	params := url.Values{}
 	if writable {
 		params.Add("_pragma", "journal_mode(WAL)")
@@ -120,8 +140,7 @@ func buildDSN(path string, writable bool) string {
 		params.Add("mode", "ro")
 	}
 	params.Add("_pragma", "busy_timeout(5000)")
-	// Cap SQLite page cache to ~16 MB to keep resident memory well below budget.
-	params.Add("_pragma", "cache_size(-16000)")
+	params.Add("_pragma", fmt.Sprintf("cache_size(-%d)", cacheKB))
 	params.Add("_pragma", "temp_store(MEMORY)")
 	return "file:" + filepath.ToSlash(path) + "?" + params.Encode()
 }

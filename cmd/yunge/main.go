@@ -175,6 +175,13 @@ func runServe(args []string) error {
 			logger.Info("pruned expired sessions", "count", pruned)
 		}
 	})
+	runner.SetIdleMaintenanceHook(func(iCtx context.Context) {
+		tenantMgr.EvictIdle()
+		tenantMgr.CheckpointOpenIdle(iCtx)
+		if cpErr := sysDB.CheckpointPassive(iCtx); cpErr != nil {
+			logger.Warn("system passive wal checkpoint failed", "err", cpErr)
+		}
+	})
 	tenantMgr.SetRunner(runner)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

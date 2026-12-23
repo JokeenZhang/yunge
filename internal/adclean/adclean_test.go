@@ -2,6 +2,7 @@ package adclean
 
 import (
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -103,5 +104,60 @@ func TestCleanHTMLProtectsCodeAncestorsLongCSSAndMixedBlocks(t *testing.T) {
 	}
 	if err := ValidateRule(MatchTypeCSS, "div"); err != nil {
 		t.Fatalf("expected valid css selector, got %v", err)
+	}
+}
+
+func TestCompileCachedRegexReuseAndInvalid(t *testing.T) {
+	pat := `CACHED_AD_PATTERN_\d+`
+	r1, err := compileCachedRegex(pat)
+	if err != nil {
+		t.Fatalf("first compile: %v", err)
+	}
+	r2, err := compileCachedRegex(pat)
+	if err != nil {
+		t.Fatalf("second compile: %v", err)
+	}
+	if r1 != r2 {
+		t.Fatalf("expected identical cached *regexp.Regexp pointer on repeat lookup")
+	}
+	if _, err := compileCachedRegex(`[invalid`); err == nil {
+		t.Fatalf("expected invalid regex error")
+	}
+	// Concurrent cold misses must strictly respect maxCompiledRegexCache.
+	var wg sync.WaitGroup
+	for i := 0; i < 60; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for j := 0; j < 10; j++ {
+				_, _ = compileCachedRegex(`CONC_CAP_` + strings.Repeat("a", idx%20) + `_` + string(rune('0'+j)))
+			}
+		}(i)
+	}
+	wg.Wait()
+	compiledRegexMu.RLock()
+	size := len(compiledRegexCache)
+	compiledRegexMu.RUnlock()
+	if size > maxCompiledRegexCache {
+		t.Fatalf("regex cache exceeded hard cap: got %d, max %d", size, maxCompiledRegexCache)
+	}
+}
+
+func BenchmarkCleanHTML(b *testing.B) {
+	rules := []Rule{
+		{ID: "css1", Name: "ad", Enabled: true, MatchType: MatchTypeCSS, Pattern: `.ad-box`},
+		{ID: "re1", Name: "promo1", Enabled: true, MatchType: MatchTypeBlockRegex, Pattern: `扫码关注公众号`},
+		{ID: "re2", Name: "promo2", Enabled: true, MatchType: MatchTypeBlockRegex, Pattern: `回复关键词.*领取资料`},
+		{ID: "re3", Name: "promo3", Enabled: true, MatchType: MatchTypeBlockRegex, Pattern: `限时优惠.*点击购买`},
+	}
+	src := `<article><p>正常技术文章段落内容，用于评估广告净化正则缓存效果。</p>` +
+		`<div class="ad-box"><p>广告</p></div>` +
+		`<p>扫码关注公众号获取更多文章。</p>` +
+		strings.Repeat("<p>这是一段不包含广告关键词的常规技术分析正文。</p>", 10) +
+		`</article>`
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = CleanHTML(src, "example.com", rules, nil)
 	}
 }

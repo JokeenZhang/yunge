@@ -35,6 +35,12 @@ type TenantResolver interface {
 	ListActiveUserIDs(ctx context.Context) ([]string, error)
 }
 
+// ReadOnlyMetaResolver is an optional extension allowing maintenance scans to inspect meta.sqlite
+// without cold-opening search.sqlite or HTTP/MCP handlers for idle tenants.
+type ReadOnlyMetaResolver interface {
+	AcquireReadOnlyMeta(ctx context.Context, userID string) (*meta.DB, func(), error)
+}
+
 // Runner coordinates background capture workers, lease recovery, pruning, origin checks, and async FTS5 indexing.
 type Runner struct {
 	scheduler  *Scheduler
@@ -47,6 +53,7 @@ type Runner struct {
 	logger     *slog.Logger
 	discoverFn DiscoverFunc
 	pruneHook  func(ctx context.Context)
+	idleHook   func(ctx context.Context)
 
 	jobWake chan struct{}
 	ftsWake chan struct{}
@@ -63,6 +70,11 @@ func (r *Runner) SetDiscoverFunc(fn DiscoverFunc) {
 // SetPruneHook registers an optional periodic maintenance hook (e.g. expired session pruning).
 func (r *Runner) SetPruneHook(fn func(ctx context.Context)) {
 	r.pruneHook = fn
+}
+
+// SetIdleMaintenanceHook registers an optional 5-minute maintenance hook (e.g. idle tenant eviction and WAL checkpoints).
+func (r *Runner) SetIdleMaintenanceHook(fn func(ctx context.Context)) {
+	r.idleHook = fn
 }
 
 // NewRunner creates a Runner with bounded worker concurrency for single-user mode.
@@ -591,12 +603,25 @@ func (r *Runner) enqueueDueWatchedFor(ctx context.Context, userID string, metaDB
 	return enqueued, nil
 }
 
+func (r *Runner) acquireMetaForScan(ctx context.Context, userID string) (*meta.DB, func(), error) {
+	if ro, ok := r.resolver.(ReadOnlyMetaResolver); ok {
+		return ro.AcquireReadOnlyMeta(ctx, userID)
+	}
+	h, release, err := r.resolver.Acquire(ctx, userID)
+	if err != nil {
+		return nil, nil, err
+	}
+	return h.MetaDB, release, nil
+}
+
 func (r *Runner) maintenanceLoop(ctx context.Context) {
 	leaseTicker := time.NewTicker(30 * time.Second)
+	idleTicker := time.NewTicker(5 * time.Minute)
 	pruneTicker := time.NewTicker(6 * time.Hour)
 	watchTicker := time.NewTicker(1 * time.Hour)
 	originTicker := time.NewTicker(12 * time.Hour)
 	defer leaseTicker.Stop()
+	defer idleTicker.Stop()
 	defer pruneTicker.Stop()
 	defer watchTicker.Stop()
 	defer originTicker.Stop()
@@ -605,6 +630,10 @@ func (r *Runner) maintenanceLoop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-idleTicker.C:
+			if r.idleHook != nil {
+				r.idleHook(ctx)
+			}
 		case <-leaseTicker.C:
 			if n, err := r.scheduler.RecoverStaleLeases(ctx); err != nil {
 				r.logger.Warn("periodic stale lease recovery failed", "err", err)
@@ -630,12 +659,12 @@ func (r *Runner) maintenanceLoop(ctx context.Context) {
 				}
 				total := 0
 				for _, uid := range uids {
-					h, release, err := r.resolver.Acquire(ctx, uid)
+					mdb, release, err := r.acquireMetaForScan(ctx, uid)
 					if err != nil {
 						r.logger.Warn("watch maintenance: skip unavailable tenant", "user_id", uid, "err", err)
 						continue
 					}
-					n, wErr := r.enqueueDueWatchedFor(ctx, uid, h.MetaDB, 20)
+					n, wErr := r.enqueueDueWatchedFor(ctx, uid, mdb, 20)
 					release()
 					if wErr != nil {
 						r.logger.Warn("enqueue due watched articles failed", "user_id", uid, "err", wErr)
@@ -665,12 +694,12 @@ func (r *Runner) maintenanceLoop(ctx context.Context) {
 				}
 				total := 0
 				for _, uid := range uids {
-					h, release, err := r.resolver.Acquire(ctx, uid)
+					mdb, release, err := r.acquireMetaForScan(ctx, uid)
 					if err != nil {
 						r.logger.Warn("origin maintenance: skip unavailable tenant", "user_id", uid, "err", err)
 						continue
 					}
-					stale, sErr := h.MetaDB.ListStaleOriginArticles(ctx, cutoff, 20)
+					stale, sErr := mdb.ListStaleOriginArticles(ctx, cutoff, 20)
 					release()
 					if sErr != nil {
 						r.logger.Warn("list stale origin articles failed", "user_id", uid, "err", sErr)

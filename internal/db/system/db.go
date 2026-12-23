@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -50,8 +51,9 @@ func Open(path string) (*DB, error) {
 		_ = writeDB.Close()
 		return nil, fmt.Errorf("open system read db: %w", err)
 	}
-	readDB.SetMaxOpenConns(4)
-	readDB.SetMaxIdleConns(4)
+	readDB.SetMaxOpenConns(2)
+	readDB.SetMaxIdleConns(2)
+	readDB.SetConnMaxIdleTime(5 * time.Minute)
 
 	d := &DB{path: path, write: writeDB, read: readDB}
 	if err := d.migrate(context.Background()); err != nil {
@@ -77,6 +79,15 @@ func (d *DB) Close() error {
 	return firstErr
 }
 
+// CheckpointPassive runs a non-blocking WAL checkpoint to keep WAL files compact during long runs.
+func (d *DB) CheckpointPassive(ctx context.Context) error {
+	if d.write == nil {
+		return nil
+	}
+	_, err := d.write.ExecContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`)
+	return err
+}
+
 // WritePool exposes the single-writer pool (also satisfies queue.JobDB).
 func (d *DB) WritePool() *sql.DB { return d.write }
 
@@ -94,8 +105,8 @@ func buildDSN(path string, writable bool) string {
 	}
 	params.Add("_pragma", "foreign_keys(ON)")
 	params.Add("_pragma", "busy_timeout(5000)")
-	// Keep global control DB page cache lean (~8 MB).
-	params.Add("_pragma", "cache_size(-8000)")
+	// Keep global control DB page cache lean (~4 MB per connection).
+	params.Add("_pragma", "cache_size(-4000)")
 	params.Add("_pragma", "temp_store(MEMORY)")
 	return "file:" + filepath.ToSlash(path) + "?" + params.Encode()
 }

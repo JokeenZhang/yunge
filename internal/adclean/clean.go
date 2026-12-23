@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"regexp"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/PuerkitoBio/goquery"
@@ -45,7 +46,38 @@ func ValidateRule(matchType, pattern string) error {
 	return nil
 }
 
-const maxPromoBlockRunes = 400
+const (
+	maxPromoBlockRunes    = 400
+	maxCompiledRegexCache = 512
+)
+
+var (
+	compiledRegexMu    sync.RWMutex
+	compiledRegexCache = make(map[string]*regexp.Regexp)
+)
+
+func compileCachedRegex(pat string) (*regexp.Regexp, error) {
+	compiledRegexMu.RLock()
+	re, ok := compiledRegexCache[pat]
+	compiledRegexMu.RUnlock()
+	if ok {
+		return re, nil
+	}
+	re, err := regexp.Compile(pat)
+	if err != nil {
+		return nil, err
+	}
+	compiledRegexMu.Lock()
+	if existing, exists := compiledRegexCache[pat]; exists {
+		compiledRegexMu.Unlock()
+		return existing, nil
+	}
+	if len(compiledRegexCache) < maxCompiledRegexCache {
+		compiledRegexCache[pat] = re
+	}
+	compiledRegexMu.Unlock()
+	return re, nil
+}
 
 // Result summarizes a non-destructive body ad-cleaning pass.
 type Result struct {
@@ -74,7 +106,7 @@ func CleanHTML(htmlStr, siteHost string, rules []Rule, logger *slog.Logger) Resu
 		case MatchTypeCSS:
 			cssRules = append(cssRules, r)
 		case MatchTypeBlockRegex:
-			re, err := regexp.Compile(pat)
+			re, err := compileCachedRegex(pat)
 			if err != nil {
 				if logger != nil {
 					logger.Warn("adclean: skipping invalid regex rule", "rule_id", r.ID, "err", err)

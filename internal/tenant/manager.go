@@ -28,7 +28,7 @@ import (
 )
 
 const (
-	defaultMaxOpenTenants = 8
+	defaultMaxOpenTenants = 4
 	defaultIdleTTL        = 15 * time.Minute
 )
 
@@ -76,13 +76,26 @@ type Workspace struct {
 	UI           *ui.Handler
 	MCP          *mcp.Server
 	MCPReadOnly  *mcp.Server
+	logger       *slog.Logger
 }
 
 func (w *Workspace) close() {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	log := w.logger
+	if log == nil {
+		log = slog.Default()
+	}
 	if w.SearchDB != nil {
+		if err := w.SearchDB.CheckpointPassive(ctx); err != nil {
+			log.Warn("search passive wal checkpoint on close failed", "user_id", w.UserID, "err", err)
+		}
 		_ = w.SearchDB.Close()
 	}
 	if w.MetaDB != nil {
+		if err := w.MetaDB.CheckpointPassive(ctx); err != nil {
+			log.Warn("meta passive wal checkpoint on close failed", "user_id", w.UserID, "err", err)
+		}
 		_ = w.MetaDB.Close()
 	}
 }
@@ -304,13 +317,19 @@ func (m *Manager) Acquire(ctx context.Context, userID string) (*Workspace, func(
 }
 
 func (m *Manager) makeRelease(userID string, ent *tenantEntry) func() {
+	return m.makeReleaseWithTouch(userID, ent, true)
+}
+
+func (m *Manager) makeReleaseWithTouch(userID string, ent *tenantEntry, touchLastUsed bool) func() {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			var toClose []*Workspace
 			m.mu.Lock()
 			ent.refs--
-			ent.lastUsed = time.Now()
+			if touchLastUsed {
+				ent.lastUsed = time.Now()
+			}
 			m.activeRefs[userID]--
 			if m.activeRefs[userID] <= 0 {
 				delete(m.activeRefs, userID)
@@ -394,6 +413,49 @@ func (m *Manager) evictLocked(keepUserID string) []*Workspace {
 		toClose = append(toClose, oldest.ws)
 	}
 	return toClose
+}
+
+// EvictIdle closes cached workspaces that have exceeded IdleTTL or MaxOpen without waiting for a new Acquire.
+func (m *Manager) EvictIdle() int {
+	m.mu.Lock()
+	toClose := m.evictLocked("")
+	m.mu.Unlock()
+	for _, ws := range toClose {
+		ws.close()
+	}
+	if len(toClose) > 0 {
+		m.logger.Info("evicted idle tenant workspaces", "count", len(toClose))
+	}
+	return len(toClose)
+}
+
+// CheckpointOpenIdle runs non-blocking passive WAL checkpoints on currently idle cached workspaces.
+func (m *Manager) CheckpointOpenIdle(ctx context.Context) {
+	type idleRef struct {
+		ws      *Workspace
+		release func()
+	}
+	m.mu.Lock()
+	var targets []idleRef
+	for uid, ent := range m.entries {
+		if ent.refs != 0 {
+			continue
+		}
+		ent.refs++
+		m.activeRefs[uid]++
+		targets = append(targets, idleRef{ws: ent.ws, release: m.makeReleaseWithTouch(uid, ent, false)})
+	}
+	m.mu.Unlock()
+
+	for _, t := range targets {
+		if err := t.ws.MetaDB.CheckpointPassive(ctx); err != nil {
+			m.logger.Warn("meta passive wal checkpoint failed", "user_id", t.ws.UserID, "err", err)
+		}
+		if err := t.ws.SearchDB.CheckpointPassive(ctx); err != nil {
+			m.logger.Warn("search passive wal checkpoint failed", "user_id", t.ws.UserID, "err", err)
+		}
+		t.release()
+	}
 }
 
 // Evict removes userID's workspace from cache and closes its DB pools once all active references finish.
@@ -521,6 +583,7 @@ func (m *Manager) openWorkspace(userID string, runner *queue.Runner) (*Workspace
 		UI:           uiH,
 		MCP:          mcpFull,
 		MCPReadOnly:  mcpRO,
+		logger:       m.logger,
 	}, nil
 }
 
@@ -562,6 +625,15 @@ func (a QueueAdapter) Acquire(ctx context.Context, userID string) (queue.TenantH
 		VaultDir: ws.VaultDir,
 		Discover: discFn,
 	}, release, nil
+}
+
+// AcquireReadOnlyMeta returns a read-only meta.sqlite handle for maintenance scans without cold-opening search.sqlite.
+func (a QueueAdapter) AcquireReadOnlyMeta(ctx context.Context, userID string) (*meta.DB, func(), error) {
+	mdb, cleanup, ok := a.Manager.openReadOnlyCachedOrDisk(ctx, userID)
+	if !ok {
+		return nil, nil, ErrTenantUnavailable
+	}
+	return mdb, cleanup, nil
 }
 
 // ListActiveUserIDs returns all enabled normal user IDs for background watch/origin maintenance.
