@@ -55,6 +55,21 @@ func RebuildIndex(ctx context.Context, vaultDir string, metaDB *meta.DB, searchD
 	if err := metaDB.EnsureBuiltinTriageRules(ctx); err != nil {
 		return stats, fmt.Errorf("rebuild builtin triage rules: %w", err)
 	}
+	if adState, ok, rErr := ReadAdCleanState(vaultDir); rErr != nil {
+		logger.Warn("rebuild: read ad_clean_rules.json failed, falling back to builtins", "err", rErr)
+	} else if ok {
+		if err := metaDB.SetAdCleanDefaultEnabled(ctx, adState.DefaultEnabled); err != nil {
+			return stats, fmt.Errorf("rebuild ad_clean default toggle: %w", err)
+		}
+		for _, ar := range adState.Rules {
+			if err := metaDB.UpsertAdCleanRule(ctx, ar); err != nil {
+				return stats, fmt.Errorf("rebuild ad_clean rule %q: %w", ar.ID, err)
+			}
+		}
+	}
+	if err := metaDB.EnsureBuiltinAdCleanRules(ctx); err != nil {
+		return stats, fmt.Errorf("rebuild builtin ad_clean rules: %w", err)
+	}
 
 	// Step 1: Restore tracked sites and blogger groups from sites/*/site.json.
 	sitesDir := filepath.Join(vaultDir, "sites")
@@ -221,6 +236,7 @@ func RebuildIndex(ctx context.Context, vaultDir string, metaDB *meta.DB, searchD
 				ContentSHA256:  am.ContentSHA256,
 				TotalSizeBytes: am.TotalSize,
 				WatchEnabled:   am.WatchEnabled,
+				AdCleanEnabled: !am.AdCleanDisabled,
 				FTSIndexed:     false,
 				ArchivedAt:     am.ArchivedAt,
 				CreatedAt:      am.CreatedAt,
@@ -228,6 +244,11 @@ func RebuildIndex(ctx context.Context, vaultDir string, metaDB *meta.DB, searchD
 			})
 			if err != nil {
 				return fmt.Errorf("rebuild article %q: %w", relDir, err)
+			}
+			if am.AdCleanDisabled {
+				if err := metaDB.SetArticleAdCleanEnabled(ctx, art.ID, false); err != nil {
+					return fmt.Errorf("rebuild ad_clean_disabled for %s: %w", art.ID, err)
+				}
 			}
 
 			if len(am.Tags) > 0 {
@@ -405,6 +426,7 @@ func RebuildIndex(ctx context.Context, vaultDir string, metaDB *meta.DB, searchD
 					OriginStatus:   firstNonEmpty(am.OriginStatus, "unknown"),
 					StorageTier:    "cold",
 					VaultRelPath:   coldRef,
+					AdCleanEnabled: !am.AdCleanDisabled,
 					ContentSHA256:  am.ContentSHA256,
 					TotalSizeBytes: am.TotalSize,
 					WatchEnabled:   am.WatchEnabled,
@@ -415,6 +437,11 @@ func RebuildIndex(ctx context.Context, vaultDir string, metaDB *meta.DB, searchD
 				})
 				if err != nil {
 					return err
+				}
+				if am.AdCleanDisabled {
+					if err := metaDB.SetArticleAdCleanEnabled(ctx, art.ID, false); err != nil {
+						return fmt.Errorf("rebuild cold ad_clean_disabled for %s: %w", art.ID, err)
+					}
 				}
 				if len(am.Tags) > 0 {
 					if err := metaDB.SetArticleTags(ctx, art.ID, am.Tags); err != nil {

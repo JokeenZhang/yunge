@@ -118,6 +118,7 @@ type Article struct {
 	TotalSizeBytes      int64    `json:"total_size_bytes"`
 	FTSIndexed          bool     `json:"fts_indexed"`
 	RevisionCount       int      `json:"revision_count"`
+	AdCleanEnabled      bool     `json:"ad_clean_enabled"`
 	LastChangedAt       string   `json:"last_changed_at,omitempty"`
 	WatchEnabled        bool     `json:"watch_enabled"`
 	WatchETag           string   `json:"-"`

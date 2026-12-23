@@ -38,6 +38,12 @@
         <form method="post" action="/articles/{{.Article.ID}}/check-origin">
           <button type="submit" class="dropdown-item">检测原站存活</button>
         </form>
+        {{if .AdCleanGlobalEnabled}}
+        <form method="post" action="/articles/{{.Article.ID}}/update">
+          <input type="hidden" name="action" value="toggle_ad_clean">
+          <button type="submit" class="dropdown-item">{{if .Article.AdCleanEnabled}}关闭本篇广告净化{{else}}开启本篇广告净化{{end}}</button>
+        </form>
+        {{end}}
         <form method="post" action="/articles/{{.Article.ID}}/recapture">
           <button type="submit" class="dropdown-item">重新抓取</button>
         </form>
@@ -75,6 +81,19 @@
         <span class="badge">{{originLabel .Article.OriginStatus}}</span>
         {{if eq .Article.TriageStatus "low_value"}}
         <span class="badge badge-muted js-triage-badge">不重要{{if .Article.TriageReason}} · {{triageLabel .Article.TriageReason}}{{end}}</span>
+        {{end}}
+        {{if and .AdCleanGlobalEnabled (not .Article.AdCleanEnabled)}}
+        <span class="badge badge-muted">广告净化已关闭</span>
+        <form method="post" action="/articles/{{.Article.ID}}/update" style="display:inline; margin:0;">
+          <input type="hidden" name="action" value="toggle_ad_clean">
+          <button type="submit" class="btn btn-sm" style="padding:1px 8px; font-size:11.5px;">恢复净化</button>
+        </form>
+        {{else if and .AdCleanGlobalEnabled (gt .AdCleanRemoved 0)}}
+        <span class="badge badge-ok" title="无损过滤：磁盘原文完整保留，可随时切回">已净化 {{.AdCleanRemoved}} 处广告</span>
+        <form method="post" action="/articles/{{.Article.ID}}/update" style="display:inline; margin:0;">
+          <input type="hidden" name="action" value="toggle_ad_clean">
+          <button type="submit" class="btn btn-sm" style="padding:1px 8px; font-size:11.5px;">显示原文</button>
+        </form>
         {{end}}
       </div>
       <div class="reader-body">

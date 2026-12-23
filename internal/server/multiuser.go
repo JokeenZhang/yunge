@@ -174,6 +174,12 @@ func NewMultiUser(
 	mux.Handle("DELETE /api/v1/triage/rules/{id}", s.requireUserAPI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.API.DeleteTriageRule(w, r) }))
 	mux.Handle("POST /api/v1/triage/rescan", s.requireUserAPI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.API.RescanTriage(w, r) }))
 
+	mux.Handle("GET /api/v1/adclean/rules", s.requireUserAPI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.API.ListAdCleanRules(w, r) }))
+	mux.Handle("POST /api/v1/adclean/rules", s.requireUserAPI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.API.CreateAdCleanRule(w, r) }))
+	mux.Handle("PATCH /api/v1/adclean/rules/{id}", s.requireUserAPI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.API.UpdateAdCleanRule(w, r) }))
+	mux.Handle("DELETE /api/v1/adclean/rules/{id}", s.requireUserAPI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.API.DeleteAdCleanRule(w, r) }))
+	mux.Handle("POST /api/v1/adclean/default", s.requireUserAPI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.API.SetAdCleanDefault(w, r) }))
+
 	mux.Handle("POST /api/v1/sites/discover", s.requireUserAPI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.API.DiscoverSite(w, r) }))
 	mux.Handle("POST /api/v1/sites/discover/{batch_id}/commit", s.requireUserAPI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.API.CommitDiscoveryBatch(w, r) }))
 	mux.Handle("POST /api/v1/sites/test-selector", s.requireUserAPI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.API.TestSelector(w, r) }))
@@ -227,7 +233,7 @@ func NewMultiUser(
 		serveBlobFrom(ws.VaultDir, w, r)
 	}))
 	mux.Handle("GET /vault/clean/{id}/a/b/clean.html", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) {
-		serveCleanHTMLFrom(ws.VaultDir, ws.MetaDB, w, r)
+		serveCleanHTMLFrom(ws.VaultDir, ws.MetaDB, s.logger, w, r)
 	}))
 
 	// Normal user Web UI routes.
@@ -271,6 +277,10 @@ func NewMultiUser(
 	mux.Handle("POST /manage/triage/rules/{id}/toggle", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.ToggleTriageRuleSubmit(w, r) }))
 	mux.Handle("POST /manage/triage/rules/{id}/delete", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.DeleteTriageRuleSubmit(w, r) }))
 	mux.Handle("POST /manage/triage/rescan", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.RescanTriageSubmit(w, r) }))
+	mux.Handle("POST /manage/adclean/default", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.ToggleAdCleanDefaultSubmit(w, r) }))
+	mux.Handle("POST /manage/adclean/rules", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.CreateAdCleanRuleSubmit(w, r) }))
+	mux.Handle("POST /manage/adclean/rules/{id}/toggle", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.ToggleAdCleanRuleSubmit(w, r) }))
+	mux.Handle("POST /manage/adclean/rules/{id}/delete", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.DeleteAdCleanRuleSubmit(w, r) }))
 
 	s.handler = s.withMiddleware(mux)
 	return s, nil

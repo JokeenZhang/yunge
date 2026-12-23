@@ -680,28 +680,30 @@ func (h *Handler) GetArticle(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) UpdateArticle(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var req struct {
-		IsStarred     *bool     `json:"is_starred"`
-		ReadStatus    *string   `json:"read_status"`
-		TriageStatus  *string   `json:"triage_status"`
-		TriageReason  *string   `json:"triage_reason"`
-		WatchEnabled  *bool     `json:"watch_enabled"`
-		UserNote      *string   `json:"user_note"`
-		Tags          *[]string `json:"tags"`
-		CollectionIDs *[]string `json:"collection_ids"`
+		IsStarred      *bool     `json:"is_starred"`
+		ReadStatus     *string   `json:"read_status"`
+		TriageStatus   *string   `json:"triage_status"`
+		TriageReason   *string   `json:"triage_reason"`
+		WatchEnabled   *bool     `json:"watch_enabled"`
+		AdCleanEnabled *bool     `json:"ad_clean_enabled"`
+		UserNote       *string   `json:"user_note"`
+		Tags           *[]string `json:"tags"`
+		CollectionIDs  *[]string `json:"collection_ids"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	updated, err := h.metaDB.UpdateArticle(r.Context(), id, meta.ArticlePatch{
-		IsStarred:     req.IsStarred,
-		ReadStatus:    req.ReadStatus,
-		TriageStatus:  req.TriageStatus,
-		TriageReason:  req.TriageReason,
-		WatchEnabled:  req.WatchEnabled,
-		UserNote:      req.UserNote,
-		Tags:          req.Tags,
-		CollectionIDs: req.CollectionIDs,
+		IsStarred:      req.IsStarred,
+		ReadStatus:     req.ReadStatus,
+		TriageStatus:   req.TriageStatus,
+		TriageReason:   req.TriageReason,
+		WatchEnabled:   req.WatchEnabled,
+		AdCleanEnabled: req.AdCleanEnabled,
+		UserNote:       req.UserNote,
+		Tags:           req.Tags,
+		CollectionIDs:  req.CollectionIDs,
 	})
 	if errors.Is(err, meta.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "article not found")

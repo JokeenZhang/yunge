@@ -263,6 +263,7 @@ const articleSelectColumns = `
 	a.content_sha256, a.total_size_bytes, a.fts_indexed,
 	a.revision_count, COALESCE(a.last_changed_at, ''),
 	a.watch_enabled, a.watch_etag, a.watch_last_modified, COALESCE(a.watch_last_checked_at, ''),
+	a.ad_clean_enabled,
 	COALESCE(a.archived_at, ''), a.created_at, a.updated_at`
 
 // GetSite fetches a site by ID along with visible (normal) and total article counts.
@@ -527,6 +528,8 @@ func (d *DB) UpsertArticle(ctx context.Context, a Article) (Article, error) {
 	if a.StorageTier == "" {
 		a.StorageTier = "hot"
 	}
+	// Always default new inserts to ad_clean_enabled=1 and preserve user choice on conflict;
+	// rebuild-index explicitly sets false via SetArticleAdCleanEnabled when meta.json has ad_clean_disabled=true.
 	if a.CreatedAt == "" {
 		a.CreatedAt = now
 	}
@@ -545,8 +548,9 @@ func (d *DB) UpsertArticle(ctx context.Context, a Article) (Article, error) {
 			storage_tier, vault_rel_path, content_sha256, total_size_bytes,
 			fts_indexed, revision_count, last_changed_at,
 			watch_enabled, watch_etag, watch_last_modified, watch_last_checked_at,
+			ad_clean_enabled,
 			archived_at, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(url_hash) DO UPDATE SET
 			title = excluded.title,
 			author = excluded.author,
@@ -579,6 +583,7 @@ func (d *DB) UpsertArticle(ctx context.Context, a Article) (Article, error) {
 		a.StorageTier, a.VaultRelPath, a.ContentSHA256, a.TotalSizeBytes,
 		boolToInt(a.FTSIndexed), a.RevisionCount, nullIfEmpty(a.LastChangedAt),
 		boolToInt(a.WatchEnabled), a.WatchETag, a.WatchLastModified, nullIfEmpty(a.WatchLastCheckedAt),
+		1,
 		nullIfEmpty(a.ArchivedAt), a.CreatedAt, a.UpdatedAt,
 	)
 	if err != nil {
@@ -654,8 +659,9 @@ type ArticlePatch struct {
 	TriageStatus  *string
 	TriageReason  *string
 	TriageSource  *string
-	WatchEnabled  *bool
-	UserNote      *string
+	WatchEnabled   *bool
+	AdCleanEnabled *bool
+	UserNote       *string
 	Tags          *[]string
 	CollectionIDs *[]string
 }
@@ -722,6 +728,9 @@ func (d *DB) UpdateArticle(ctx context.Context, id string, patch ArticlePatch) (
 	if patch.WatchEnabled != nil {
 		art.WatchEnabled = *patch.WatchEnabled
 	}
+	if patch.AdCleanEnabled != nil {
+		art.AdCleanEnabled = *patch.AdCleanEnabled
+	}
 	now := NowRFC3339()
 
 	tx, err := d.write.BeginTx(ctx, nil)
@@ -734,10 +743,10 @@ func (d *DB) UpdateArticle(ctx context.Context, id string, patch ArticlePatch) (
 		ctx,
 		`UPDATE articles
 		 SET is_starred = ?, read_status = ?, triage_status = ?, triage_reason = ?, triage_source = ?,
-		     watch_enabled = ?, user_note = ?, fts_indexed = ?, updated_at = ?
+		     watch_enabled = ?, ad_clean_enabled = ?, user_note = ?, fts_indexed = ?, updated_at = ?
 		 WHERE id = ?`,
 		boolToInt(art.IsStarred), art.ReadStatus, art.TriageStatus, art.TriageReason, art.TriageSource,
-		boolToInt(art.WatchEnabled), art.UserNote,
+		boolToInt(art.WatchEnabled), boolToInt(art.AdCleanEnabled), art.UserNote,
 		boolToInt(art.FTSIndexed && patch.Tags == nil && patch.UserNote == nil), now, id,
 	); err != nil {
 		return art, fmt.Errorf("update article row: %w", err)
@@ -925,7 +934,7 @@ func (d *DB) ListArticles(ctx context.Context, f ArticleFilter) (ArticleListPage
 		var items []Article
 		for rows.Next() {
 			var a Article
-			var starredInt, ftsInt, watchInt int
+			var starredInt, ftsInt, watchInt, adCleanInt int
 			var sortTime string
 			if err := rows.Scan(
 				&a.ID, &a.SiteID, &a.SiteKey, &a.SiteHost, &a.SiteTitle,
@@ -938,6 +947,7 @@ func (d *DB) ListArticles(ctx context.Context, f ArticleFilter) (ArticleListPage
 				&a.ContentSHA256, &a.TotalSizeBytes, &ftsInt,
 				&a.RevisionCount, &a.LastChangedAt,
 				&watchInt, &a.WatchETag, &a.WatchLastModified, &a.WatchLastCheckedAt,
+				&adCleanInt,
 				&a.ArchivedAt, &a.CreatedAt, &a.UpdatedAt, &sortTime,
 			); err != nil {
 				return ArticleListPage{}, fmt.Errorf("scan article: %w", err)
@@ -945,6 +955,7 @@ func (d *DB) ListArticles(ctx context.Context, f ArticleFilter) (ArticleListPage
 			a.IsStarred = starredInt != 0
 			a.FTSIndexed = ftsInt != 0
 			a.WatchEnabled = watchInt != 0
+			a.AdCleanEnabled = adCleanInt != 0
 			items = append(items, a)
 		}
 		if err := rows.Err(); err != nil {
@@ -982,7 +993,7 @@ func (d *DB) ListArticles(ctx context.Context, f ArticleFilter) (ArticleListPage
 	var lastSortTime string
 	for rows.Next() {
 		var a Article
-		var starredInt, ftsInt, watchInt int
+		var starredInt, ftsInt, watchInt, adCleanInt int
 		var sortTime string
 		err := rows.Scan(
 			&a.ID, &a.SiteID, &a.SiteKey, &a.SiteHost, &a.SiteTitle,
@@ -995,6 +1006,7 @@ func (d *DB) ListArticles(ctx context.Context, f ArticleFilter) (ArticleListPage
 			&a.ContentSHA256, &a.TotalSizeBytes, &ftsInt,
 			&a.RevisionCount, &a.LastChangedAt,
 			&watchInt, &a.WatchETag, &a.WatchLastModified, &a.WatchLastCheckedAt,
+			&adCleanInt,
 			&a.ArchivedAt, &a.CreatedAt, &a.UpdatedAt, &sortTime,
 		)
 		if err != nil {
@@ -1003,6 +1015,7 @@ func (d *DB) ListArticles(ctx context.Context, f ArticleFilter) (ArticleListPage
 		a.IsStarred = starredInt != 0
 		a.FTSIndexed = ftsInt != 0
 		a.WatchEnabled = watchInt != 0
+		a.AdCleanEnabled = adCleanInt != 0
 		items = append(items, a)
 		lastSortTime = sortTime
 	}
@@ -2027,7 +2040,7 @@ func (d *DB) GetViewCounts(ctx context.Context) (ViewCounts, error) {
 
 func scanArticleRow(row *sql.Row) (Article, error) {
 	var a Article
-	var starredInt, ftsInt, watchInt int
+	var starredInt, ftsInt, watchInt, adCleanInt int
 	err := row.Scan(
 		&a.ID, &a.SiteID, &a.SiteKey, &a.SiteHost, &a.SiteTitle,
 		&a.OriginalURL, &a.CanonicalURL, &a.URLHash, &a.Title, &a.Author, &a.Excerpt,
@@ -2039,6 +2052,7 @@ func scanArticleRow(row *sql.Row) (Article, error) {
 		&a.ContentSHA256, &a.TotalSizeBytes, &ftsInt,
 		&a.RevisionCount, &a.LastChangedAt,
 		&watchInt, &a.WatchETag, &a.WatchLastModified, &a.WatchLastCheckedAt,
+		&adCleanInt,
 		&a.ArchivedAt, &a.CreatedAt, &a.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -2050,12 +2064,13 @@ func scanArticleRow(row *sql.Row) (Article, error) {
 	a.IsStarred = starredInt != 0
 	a.FTSIndexed = ftsInt != 0
 	a.WatchEnabled = watchInt != 0
+	a.AdCleanEnabled = adCleanInt != 0
 	return a, nil
 }
 
 func scanArticleRows(rows *sql.Rows) (Article, error) {
 	var a Article
-	var starredInt, ftsInt, watchInt int
+	var starredInt, ftsInt, watchInt, adCleanInt int
 	err := rows.Scan(
 		&a.ID, &a.SiteID, &a.SiteKey, &a.SiteHost, &a.SiteTitle,
 		&a.OriginalURL, &a.CanonicalURL, &a.URLHash, &a.Title, &a.Author, &a.Excerpt,
@@ -2067,6 +2082,7 @@ func scanArticleRows(rows *sql.Rows) (Article, error) {
 		&a.ContentSHA256, &a.TotalSizeBytes, &ftsInt,
 		&a.RevisionCount, &a.LastChangedAt,
 		&watchInt, &a.WatchETag, &a.WatchLastModified, &a.WatchLastCheckedAt,
+		&adCleanInt,
 		&a.ArchivedAt, &a.CreatedAt, &a.UpdatedAt,
 	)
 	if err != nil {
@@ -2075,6 +2091,7 @@ func scanArticleRows(rows *sql.Rows) (Article, error) {
 	a.IsStarred = starredInt != 0
 	a.FTSIndexed = ftsInt != 0
 	a.WatchEnabled = watchInt != 0
+	a.AdCleanEnabled = adCleanInt != 0
 	return a, nil
 }
 

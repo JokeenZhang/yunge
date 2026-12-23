@@ -68,6 +68,10 @@ func OpenWithMaxReadConns(path string, maxRead int) (*DB, error) {
 		_ = d.Close()
 		return nil, err
 	}
+	if err := d.EnsureBuiltinAdCleanRules(context.Background()); err != nil {
+		_ = d.Close()
+		return nil, err
+	}
 	return d, nil
 }
 
@@ -199,6 +203,7 @@ func (d *DB) ResetAll(ctx context.Context) error {
 		`DELETE FROM sites`,
 		`DELETE FROM site_groups`,
 		`DELETE FROM triage_rules`,
+		`DELETE FROM ad_clean_rules`,
 	}
 	for _, s := range stmts {
 		if _, err := tx.ExecContext(ctx, s); err != nil {

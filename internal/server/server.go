@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/yunge-org/yunge/internal/adclean"
 	"github.com/yunge-org/yunge/internal/auth"
 	"github.com/yunge-org/yunge/internal/capture"
 	"github.com/yunge-org/yunge/internal/db/meta"
@@ -150,6 +151,12 @@ func New(
 	mux.Handle("DELETE /api/v1/triage/rules/{id}", s.requireAPIAuth(http.HandlerFunc(apiH.DeleteTriageRule)))
 	mux.Handle("POST /api/v1/triage/rescan", s.requireAPIAuth(http.HandlerFunc(apiH.RescanTriage)))
 
+	mux.Handle("GET /api/v1/adclean/rules", s.requireAPIAuth(http.HandlerFunc(apiH.ListAdCleanRules)))
+	mux.Handle("POST /api/v1/adclean/rules", s.requireAPIAuth(http.HandlerFunc(apiH.CreateAdCleanRule)))
+	mux.Handle("PATCH /api/v1/adclean/rules/{id}", s.requireAPIAuth(http.HandlerFunc(apiH.UpdateAdCleanRule)))
+	mux.Handle("DELETE /api/v1/adclean/rules/{id}", s.requireAPIAuth(http.HandlerFunc(apiH.DeleteAdCleanRule)))
+	mux.Handle("POST /api/v1/adclean/default", s.requireAPIAuth(http.HandlerFunc(apiH.SetAdCleanDefault)))
+
 	mux.Handle("POST /api/v1/sites/discover", s.requireAPIAuth(http.HandlerFunc(apiH.DiscoverSite)))
 	mux.Handle("POST /api/v1/sites/discover/{batch_id}/commit", s.requireAPIAuth(http.HandlerFunc(apiH.CommitDiscoveryBatch)))
 	mux.Handle("POST /api/v1/sites/test-selector", s.requireAPIAuth(http.HandlerFunc(apiH.TestSelector)))
@@ -247,6 +254,10 @@ func New(
 	mux.Handle("POST /manage/triage/rules/{id}/toggle", s.requireUIAuth(http.HandlerFunc(uiH.ToggleTriageRuleSubmit)))
 	mux.Handle("POST /manage/triage/rules/{id}/delete", s.requireUIAuth(http.HandlerFunc(uiH.DeleteTriageRuleSubmit)))
 	mux.Handle("POST /manage/triage/rescan", s.requireUIAuth(http.HandlerFunc(uiH.RescanTriageSubmit)))
+	mux.Handle("POST /manage/adclean/default", s.requireUIAuth(http.HandlerFunc(uiH.ToggleAdCleanDefaultSubmit)))
+	mux.Handle("POST /manage/adclean/rules", s.requireUIAuth(http.HandlerFunc(uiH.CreateAdCleanRuleSubmit)))
+	mux.Handle("POST /manage/adclean/rules/{id}/toggle", s.requireUIAuth(http.HandlerFunc(uiH.ToggleAdCleanRuleSubmit)))
+	mux.Handle("POST /manage/adclean/rules/{id}/delete", s.requireUIAuth(http.HandlerFunc(uiH.DeleteAdCleanRuleSubmit)))
 
 	s.handler = s.withMiddleware(mux)
 	return s, nil
@@ -296,10 +307,13 @@ func serveBlobFrom(vaultDir string, w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) serveCleanHTML(w http.ResponseWriter, r *http.Request) {
-	serveCleanHTMLFrom(s.vaultDir, s.metaDB, w, r)
+	serveCleanHTMLFrom(s.vaultDir, s.metaDB, s.logger, w, r)
 }
 
-func serveCleanHTMLFrom(vaultDir string, metaDB *meta.DB, w http.ResponseWriter, r *http.Request) {
+func serveCleanHTMLFrom(vaultDir string, metaDB *meta.DB, logger *slog.Logger, w http.ResponseWriter, r *http.Request) {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	id := r.PathValue("id")
 	art, err := metaDB.GetArticle(r.Context(), id)
 	if err != nil {
@@ -310,6 +324,20 @@ func serveCleanHTMLFrom(vaultDir string, metaDB *meta.DB, w http.ResponseWriter,
 	if err != nil {
 		http.NotFound(w, r)
 		return
+	}
+	if art.AdCleanEnabled {
+		globalOn, gErr := metaDB.GetAdCleanDefaultEnabled(r.Context())
+		if gErr != nil {
+			logger.Warn("serveCleanHTML: read ad_clean_default_enabled failed; defaulting to enabled", "err", gErr)
+			globalOn = true
+		}
+		if globalOn {
+			if rules, rErr := metaDB.ListAdCleanRules(r.Context()); rErr != nil {
+				logger.Warn("serveCleanHTML: list ad_clean_rules failed", "err", rErr)
+			} else if cleaned := adclean.CleanHTML(string(cleanBytes), art.SiteHost, rules, logger); cleaned.RemovedCount > 0 {
+				cleanBytes = []byte(cleaned.HTML)
+			}
+		}
 	}
 	// Validate Host strictly before constructing CSP img-src so opaque sandboxed
 	// iframes can load local _blobs images without enabling CSP header injection.

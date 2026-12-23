@@ -90,9 +90,10 @@ type ArticleMeta struct {
 	OriginStatus  string      `json:"origin_status"`
 	ContentSHA256 string      `json:"content_sha256"`
 	TotalSize     int64       `json:"total_size_bytes"`
-	RevisionCount int         `json:"revision_count,omitempty"`
-	LastChangedAt string      `json:"last_changed_at,omitempty"`
-	WatchEnabled  bool        `json:"watch_enabled,omitempty"`
+	RevisionCount   int         `json:"revision_count,omitempty"`
+	LastChangedAt   string      `json:"last_changed_at,omitempty"`
+	WatchEnabled    bool        `json:"watch_enabled,omitempty"`
+	AdCleanDisabled bool        `json:"ad_clean_disabled,omitempty"`
 	Blobs         []BlobEntry `json:"blobs,omitempty"`
 	ArchivedAt    string      `json:"archived_at,omitempty"`
 	CreatedAt     string      `json:"created_at"`
@@ -392,6 +393,7 @@ func SyncArticleMeta(vaultDir string, a meta.Article) error {
 	am.RevisionCount = a.RevisionCount
 	am.LastChangedAt = a.LastChangedAt
 	am.WatchEnabled = a.WatchEnabled
+	am.AdCleanDisabled = !a.AdCleanEnabled
 	am.UpdatedAt = meta.NowRFC3339()
 
 	return writeJSONAtomic(vaultDir, metaPath, am)
@@ -578,6 +580,62 @@ func ReadTriageRules(vaultDir string) ([]meta.TriageRule, error) {
 		return nil, fmt.Errorf("parse triage_rules.json: %w", err)
 	}
 	return rules, nil
+}
+
+// AdCleanState persists both the global default toggle and all ad-cleaning rules in vault/ad_clean_rules.json.
+type AdCleanState struct {
+	DefaultEnabled bool               `json:"default_enabled"`
+	Rules          []meta.AdCleanRule `json:"rules"`
+}
+
+// SyncAdCleanRules atomically persists ad-cleaning rules (with default_enabled=true) to vault/ad_clean_rules.json.
+func SyncAdCleanRules(vaultDir string, rules []meta.AdCleanRule) error {
+	return SyncAdCleanState(vaultDir, true, rules)
+}
+
+// SyncAdCleanState atomically persists global ad-cleaning toggle and rules to vault/ad_clean_rules.json.
+func SyncAdCleanState(vaultDir string, defaultEnabled bool, rules []meta.AdCleanRule) error {
+	if err := Init(vaultDir); err != nil {
+		return err
+	}
+	if rules == nil {
+		rules = []meta.AdCleanRule{}
+	}
+	dst := filepath.Join(vaultDir, "ad_clean_rules.json")
+	return writeJSONAtomic(vaultDir, dst, AdCleanState{
+		DefaultEnabled: defaultEnabled,
+		Rules:          rules,
+	})
+}
+
+// ReadAdCleanRules loads persisted ad-cleaning rules from vault/ad_clean_rules.json (nil if absent).
+func ReadAdCleanRules(vaultDir string) ([]meta.AdCleanRule, error) {
+	st, ok, err := ReadAdCleanState(vaultDir)
+	if err != nil || !ok {
+		return nil, err
+	}
+	return st.Rules, nil
+}
+
+// ReadAdCleanState loads persisted global default toggle and rules (backward-compatible with bare rule arrays).
+func ReadAdCleanState(vaultDir string) (AdCleanState, bool, error) {
+	path := filepath.Join(vaultDir, "ad_clean_rules.json")
+	raw, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return AdCleanState{DefaultEnabled: true}, false, nil
+	}
+	if err != nil {
+		return AdCleanState{DefaultEnabled: true}, false, fmt.Errorf("read ad_clean_rules.json: %w", err)
+	}
+	var st AdCleanState
+	if err := json.Unmarshal(raw, &st); err == nil && st.Rules != nil {
+		return st, true, nil
+	}
+	var rules []meta.AdCleanRule
+	if err := json.Unmarshal(raw, &rules); err != nil {
+		return AdCleanState{DefaultEnabled: true}, false, fmt.Errorf("parse ad_clean_rules.json: %w", err)
+	}
+	return AdCleanState{DefaultEnabled: true, Rules: rules}, true, nil
 }
 
 func writeJSONAtomic(vaultDir, dstPath string, v any) error {

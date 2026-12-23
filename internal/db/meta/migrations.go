@@ -355,4 +355,23 @@ CREATE INDEX IF NOT EXISTS idx_jobs_user_status_id
 	ON crawl_jobs(user_id, status, id DESC);
 `,
 	},
+	{
+		version: 11,
+		sql: `
+-- Non-destructive body ad-cleaning toggle per article (default enabled) and rule table.
+ALTER TABLE articles ADD COLUMN ad_clean_enabled INTEGER NOT NULL DEFAULT 1;
+CREATE TABLE IF NOT EXISTS ad_clean_rules (
+	id         TEXT PRIMARY KEY,
+	name       TEXT NOT NULL,
+	enabled    INTEGER NOT NULL DEFAULT 1,
+	builtin    INTEGER NOT NULL DEFAULT 0,
+	priority   INTEGER NOT NULL DEFAULT 50,
+	scope_host TEXT NOT NULL DEFAULT '',
+	match_type TEXT NOT NULL CHECK (match_type IN ('css', 'block_regex')),
+	pattern    TEXT NOT NULL,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+`,
+	},
 }

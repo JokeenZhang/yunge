@@ -188,6 +188,74 @@
   </details>
 </div>
 
+<div class="card" style="margin-bottom:16px;">
+  <div class="topbar" style="margin-bottom:10px;">
+    <div>
+      <div class="nav-label" style="padding:0;">正文广告净化规则（无损过滤）</div>
+      <div class="muted" style="font-size:12px; margin-top:2px;">仅在阅读渲染时过滤命中的广告容器或推广短块，永不删改磁盘归档原文；可在单篇文章页随时关闭并持久化记住。</div>
+    </div>
+    <form method="post" action="/manage/adclean/default">
+      <input type="hidden" name="enabled" value="{{if .AdCleanDefault}}0{{else}}1{{end}}">
+      <button type="submit" class="btn btn-sm {{if .AdCleanDefault}}btn-primary{{end}}">{{if .AdCleanDefault}}全局已开启（点击关闭）{{else}}全局已关闭（点击开启）{{end}}</button>
+    </form>
+  </div>
+
+  <div style="display:flex; flex-direction:column; gap:8px; margin-bottom:12px;">
+    {{range .AdCleanRules}}
+    <div class="rule-row {{if not .Enabled}}disabled{{end}}">
+      <div style="min-width:0; flex:1;">
+        <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+          <strong style="font-size:13px;">{{.Name}}</strong>
+          {{if .Builtin}}<span class="badge">内置</span>{{else}}<span class="badge badge-ok">自定义</span>{{end}}
+          <span class="badge">{{if eq .MatchType "css"}}CSS 选择器{{else}}短块正则{{end}}</span>
+          {{if .ScopeHost}}<span class="badge">域名：{{.ScopeHost}}</span>{{else}}<span class="badge">全站</span>{{end}}
+          {{if not .Enabled}}<span class="badge badge-muted">已停用</span>{{end}}
+        </div>
+        <div class="muted" style="font-size:11.5px; margin-top:4px; word-break:break-all;"><code>{{.Pattern}}</code></div>
+      </div>
+      <div style="display:flex; gap:6px; flex-shrink:0;">
+        <form method="post" action="/manage/adclean/rules/{{.ID}}/toggle">
+          <button type="submit" class="btn btn-sm">{{if .Enabled}}停用{{else}}启用{{end}}</button>
+        </form>
+        {{if not .Builtin}}
+        <form method="post" action="/manage/adclean/rules/{{.ID}}/delete" onsubmit="return confirm('确认删除这条自定义广告净化规则？');">
+          <button type="submit" class="btn btn-sm btn-danger">删除</button>
+        </form>
+        {{end}}
+      </div>
+    </div>
+    {{end}}
+  </div>
+
+  <details style="border:1px solid var(--border); border-radius:8px; padding:10px 12px;">
+    <summary class="muted" style="cursor:pointer; font-size:13px; font-weight:600;">新增自定义广告净化规则</summary>
+    <form method="post" action="/manage/adclean/rules" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:8px; margin-top:10px; align-items:end;">
+      <div>
+        <div class="nav-label" style="padding:0 0 3px;">规则名称</div>
+        <input type="text" name="name" placeholder="如：文末广告条" required>
+      </div>
+      <div>
+        <div class="nav-label" style="padding:0 0 3px;">匹配类型</div>
+        <select name="match_type">
+          <option value="block_regex">短块正则 (block_regex)</option>
+          <option value="css">CSS 选择器 (css)</option>
+        </select>
+      </div>
+      <div>
+        <div class="nav-label" style="padding:0 0 3px;">限定域名（空=全站）</div>
+        <input type="text" name="scope_host" placeholder="如 example.com">
+      </div>
+      <div style="grid-column:1 / -1;">
+        <div class="nav-label" style="padding:0 0 3px;">匹配表达式</div>
+        <input type="text" name="pattern" placeholder="CSS 选择器如 .promo-box 或正则如 扫码关注公众号" required>
+      </div>
+      <div>
+        <button type="submit" class="btn btn-primary btn-sm">新增规则</button>
+      </div>
+    </form>
+  </details>
+</div>
+
 <div class="card">
   <div class="nav-label" style="padding:0 0 10px;">站点与抓取规则（共 {{len .Sites}} 个）</div>
   <div style="display:flex; flex-direction:column; gap:10px;">

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/yunge-org/yunge/internal/adclean"
 	"github.com/yunge-org/yunge/internal/auth"
 	"github.com/yunge-org/yunge/internal/capture"
 	"github.com/yunge-org/yunge/internal/connectors"
@@ -1150,11 +1151,29 @@ func (h *Handler) ArticlePage(w http.ResponseWriter, r *http.Request) {
 			noteHTML = renderedNote
 		}
 	}
+	adCleanGlobalEnabled, adGErr := h.metaDB.GetAdCleanDefaultEnabled(ctx)
+	if adGErr != nil {
+		h.logger.Warn("article page: read ad_clean_default_enabled failed", "err", adGErr)
+		adCleanGlobalEnabled = true
+	}
+	bodyHTML := renderRes.HTML
+	adCleanRemoved := 0
+	if adCleanGlobalEnabled && art.AdCleanEnabled {
+		if adRules, rErr := h.metaDB.ListAdCleanRules(ctx); rErr != nil {
+			h.logger.Warn("article page: list ad_clean_rules failed", "err", rErr)
+		} else {
+			cleaned := adclean.CleanHTML(string(bodyHTML), art.SiteHost, adRules, h.logger)
+			bodyHTML = template.HTML(cleaned.HTML)
+			adCleanRemoved = cleaned.RemovedCount
+		}
+	}
 	h.exec(w, "article.html", map[string]any{
-		"Title":             art.Title + " · 芸阁",
-		"Sidebar":           sidebar,
-		"Article":           art,
-		"BodyHTML":          renderRes.HTML,
+		"Title":                art.Title + " · 芸阁",
+		"Sidebar":              sidebar,
+		"Article":              art,
+		"BodyHTML":             bodyHTML,
+		"AdCleanGlobalEnabled": adCleanGlobalEnabled,
+		"AdCleanRemoved":       adCleanRemoved,
 		"NoteHTML":          noteHTML,
 		"TOC":               renderRes.TOC,
 		"InternalLinkCount": renderRes.InternalLinkCount,
@@ -1242,6 +1261,14 @@ func (h *Handler) ArticleUpdate(w http.ResponseWriter, r *http.Request) {
 		}
 		next := !art.IsStarred
 		patch.IsStarred = &next
+	case "toggle_ad_clean":
+		art, err := h.metaDB.GetArticle(r.Context(), id)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		next := !art.AdCleanEnabled
+		patch.AdCleanEnabled = &next
 	case "read_status":
 		rs := strings.TrimSpace(r.FormValue("read_status"))
 		patch.ReadStatus = &rs
@@ -1276,7 +1303,15 @@ func (h *Handler) ArticleUpdate(w http.ResponseWriter, r *http.Request) {
 	if patch.Tags != nil || patch.UserNote != nil {
 		h.notifyFTS()
 	}
-	http.Redirect(w, r, "/articles/"+id+"?msg="+urlQueryEscape("笔记已保存"), http.StatusSeeOther)
+	msg := "笔记已保存"
+	if action == "toggle_ad_clean" {
+		if updated.AdCleanEnabled {
+			msg = "已恢复本篇广告净化"
+		} else {
+			msg = "已关闭本篇广告净化并持久化记住"
+		}
+	}
+	http.Redirect(w, r, "/articles/"+id+"?msg="+urlQueryEscape(msg), http.StatusSeeOther)
 }
 
 // JobsPage displays host progress summaries, status-aware smart ordering, filters, and numbered pagination.
@@ -1584,13 +1619,24 @@ func (h *Handler) SitesPage(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		h.logger.Warn("list triage rules failed", "err", err)
 	}
+	adCleanDefault, err := h.metaDB.GetAdCleanDefaultEnabled(ctx)
+	if err != nil {
+		h.logger.Warn("read ad_clean_default_enabled failed", "err", err)
+		adCleanDefault = true
+	}
+	adCleanRules, err := h.metaDB.ListAdCleanRules(ctx)
+	if err != nil {
+		h.logger.Warn("list ad_clean rules failed", "err", err)
+	}
 	h.exec(w, "sites.html", map[string]any{
-		"Title":       "博主与合集管理 · 芸阁",
-		"Sidebar":     sidebar,
-		"Groups":      groups,
-		"Sites":       sites,
-		"Collections": cols,
-		"TriageRules": triageRules,
+		"Title":                "博主与合集管理 · 芸阁",
+		"Sidebar":              sidebar,
+		"Groups":               groups,
+		"Sites":                sites,
+		"Collections":          cols,
+		"TriageRules":          triageRules,
+		"AdCleanDefault":       adCleanDefault,
+		"AdCleanRules":         adCleanRules,
 		"Flash":       strings.TrimSpace(r.URL.Query().Get("msg")),
 		"FlashError":  strings.TrimSpace(r.URL.Query().Get("err")),
 	})
