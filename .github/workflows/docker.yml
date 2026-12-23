@@ -1,5 +1,6 @@
 name: Build & Push Docker Image
 
+# Push v* tags to build and push multi-arch GHCR images.
 on:
   push:
     tags: ["v*"]
