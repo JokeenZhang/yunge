@@ -55,6 +55,10 @@ func NewRunner(
 	if logger == nil {
 		logger = slog.Default()
 	}
+	wakeCap := workers
+	if wakeCap < 2 {
+		wakeCap = 2
+	}
 	return &Runner{
 		scheduler: scheduler,
 		pipeline:  pipeline,
@@ -63,7 +67,7 @@ func NewRunner(
 		vaultDir:  vaultDir,
 		workers:   workers,
 		logger:    logger,
-		jobWake:   make(chan struct{}, 1),
+		jobWake:   make(chan struct{}, wakeCap),
 		ftsWake:   make(chan struct{}, 1),
 	}
 }
@@ -76,6 +80,17 @@ func (r *Runner) NotifyJob() {
 	}
 }
 
+// NotifyAllJobs wakes all idle capture workers (e.g., after resuming the queue or batch enqueueing).
+func (r *Runner) NotifyAllJobs() {
+	for i := 0; i < r.workers; i++ {
+		select {
+		case r.jobWake <- struct{}{}:
+		default:
+			return
+		}
+	}
+}
+
 // NotifyFTS wakes the asynchronous FTS5 indexer immediately after archiving or editing tags.
 func (r *Runner) NotifyFTS() {
 	select {
@@ -84,12 +99,13 @@ func (r *Runner) NotifyFTS() {
 	}
 }
 
-// Start recovers any stale leases immediately and launches worker, maintenance, and FTS5 goroutines.
+// Start immediately recovers running jobs interrupted by a prior restart and launches
+// worker, maintenance, and FTS5 goroutines.
 func (r *Runner) Start(ctx context.Context) {
-	if recovered, err := r.scheduler.RecoverStaleLeases(ctx); err != nil {
-		r.logger.Warn("initial stale lease recovery failed", "err", err)
+	if recovered, err := r.scheduler.RecoverAllRunningOnStartup(ctx); err != nil {
+		r.logger.Warn("startup running job recovery failed", "err", err)
 	} else if recovered > 0 {
-		r.logger.Info("recovered stale crawl leases on startup", "count", recovered)
+		r.logger.Info("recovered interrupted crawl jobs on startup", "count", recovered)
 	}
 
 	for i := 0; i < r.workers; i++ {
@@ -127,15 +143,17 @@ func (r *Runner) workerLoop(ctx context.Context, workerID string) {
 		if ctx.Err() != nil {
 			return
 		}
-		job, err := r.scheduler.Claim(ctx, workerID)
-		if err != nil {
-			if ctx.Err() != nil {
-				return
+		if !r.scheduler.IsPaused() {
+			job, err := r.scheduler.Claim(ctx, workerID)
+			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				r.logger.Warn("claim job failed", "worker", workerID, "err", err)
+			} else if job != nil {
+				r.executeJob(ctx, workerID, *job)
+				continue
 			}
-			r.logger.Warn("claim job failed", "worker", workerID, "err", err)
-		} else if job != nil {
-			r.executeJob(ctx, workerID, *job)
-			continue
 		}
 
 		select {

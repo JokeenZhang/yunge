@@ -65,9 +65,25 @@
   {{end}}
 
   {{if not .Revisions}}
-  <div class="card empty-state">
-    <div style="font-size:15px; margin-bottom:6px;">暂无历史版本快照</div>
-    <div class="muted" style="font-size:13px;">当重新抓取或定期变更检测发现正文或标题发生实质变化时，系统会自动保留旧版本快照。</div>
+  <div class="card" style="padding:18px 20px;">
+    <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; margin-bottom:10px;">
+      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+        <strong style="font-size:15px;">当前版（初始归档版）</strong>
+        <span class="badge badge-ok">HEAD</span>
+        <span class="badge" title="{{archiveDesc .Article.ArchiveStatus}}">{{archiveLabel .Article.ArchiveStatus}}</span>
+      </div>
+      <form method="post" action="/articles/{{.Article.ID}}/watch-check" style="margin:0;">
+        <button type="submit" class="btn btn-sm">立即检测正文变更</button>
+      </form>
+    </div>
+    <div class="muted" style="font-size:13px; margin-bottom:10px; display:flex; gap:12px; flex-wrap:wrap;">
+      <span>归档时间：{{if .Article.ArchivedAt}}{{shortDateTime .Article.ArchivedAt}}{{else}}{{shortDateTime .Article.CreatedAt}}{{end}}</span>
+      <span>字数：{{.Article.WordCount}} 字</span>
+      {{if .Article.CaptureEngine}}<span>采集方式：{{.Article.CaptureEngine}}</span>{{end}}
+    </div>
+    <div class="muted" style="font-size:13px; padding-top:10px; border-top:1px solid var(--border);">
+      当前这篇文章尚无更早的修订快照。为避免重复占用空间，首次归档即作为当前版（HEAD）；当重新抓取或定期变更检测发现正文或标题发生实质变化时，系统会自动将旧版保存为历史快照（#1、#2…）。
+    </div>
   </div>
   {{else}}
   <div class="history-layout">

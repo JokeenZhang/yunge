@@ -1907,3 +1907,164 @@ func TestPWAManifestIconsAndLinks(t *testing.T) {
 		t.Fatalf("/ missing manifest link: code=%d", homeRec.Code)
 	}
 }
+
+func TestQueuePauseAndUIExperienceOptimizations(t *testing.T) {
+	srv, metaDB, _, vaultDir := newTestServer(t, "")
+	ctx := context.Background()
+
+	site, err := metaDB.UpsertSite(ctx, meta.Site{
+		SiteKey: "ux.example.com",
+		Host:    "ux.example.com",
+		Title:   "一个非常非常非常长的追踪博主名称用于验证悬浮提示",
+		BaseURL: "https://ux.example.com",
+		Mode:    "tracked",
+	})
+	if err != nil {
+		t.Fatalf("upsert site: %v", err)
+	}
+	relDir := vault.ArticleRelDir("tracked", site.SiteKey, "2026-12-20T00:00:00Z", "uxhash01", "UX Post")
+	artID := meta.NewID()
+	if _, err := vault.WriteArticleAtomic(vaultDir, "ux1", relDir, vault.ArticleMeta{
+		ID:            artID,
+		SiteKey:       site.SiteKey,
+		SiteHost:      site.Host,
+		SiteMode:      "tracked",
+		Title:         "UX Post",
+		URLHash:       "uxhash01",
+		ArchiveStatus: "needs_manual",
+	}, "---\ntitle: UX Post\n---\n\n正文内容。\n", "<p>正文内容。</p>"); err != nil {
+		t.Fatalf("write article: %v", err)
+	}
+	if _, err := metaDB.UpsertArticle(ctx, meta.Article{
+		ID:            artID,
+		SiteID:        site.ID,
+		OriginalURL:   "https://ux.example.com/p1",
+		CanonicalURL:  "https://ux.example.com/p1",
+		URLHash:       "uxhash01",
+		Title:         "UX Post",
+		ArchiveStatus: "needs_manual",
+		CaptureEngine: "static",
+		VaultRelPath:  relDir,
+	}); err != nil {
+		t.Fatalf("upsert article: %v", err)
+	}
+
+	// O1/O2: home page has resizable sidebar, tooltip on blogger title, and zero unread UI controls.
+	homeRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(homeRec, httptest.NewRequest(http.MethodGet, "/", nil))
+	homeBody := homeRec.Body.String()
+	if homeRec.Code != http.StatusOK {
+		t.Fatalf("GET / status=%d", homeRec.Code)
+	}
+	for _, want := range []string{
+		`id="sidebar-resizer"`,
+		`yunge_sidebar_width`,
+		`title="一个非常非常非常长的追踪博主名称用于验证悬浮提示"`,
+		`未通过自动质量门禁`,
+	} {
+		if !strings.Contains(homeBody, want) {
+			t.Fatalf("GET / missing %q", want)
+		}
+	}
+	for _, banned := range []string{`待阅读`, `data-ajax-read=`, `js-read-badge`} {
+		if strings.Contains(homeBody, banned) {
+			t.Fatalf("GET / still contains removed unread UI %q", banned)
+		}
+	}
+
+	// Legacy /?view=unread gracefully falls back to 全部归档.
+	legacyRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(legacyRec, httptest.NewRequest(http.MethodGet, "/?view=unread", nil))
+	if legacyRec.Code != http.StatusOK || !strings.Contains(legacyRec.Body.String(), "全部归档") {
+		t.Fatalf("expected /?view=unread fallback to 全部归档, status=%d", legacyRec.Code)
+	}
+
+	// Site home page and article page omit unread filters/buttons.
+	siteRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(siteRec, httptest.NewRequest(http.MethodGet, "/sites/"+site.ID, nil))
+	if strings.Contains(siteRec.Body.String(), "仅看未读") || strings.Contains(siteRec.Body.String(), "data-ajax-read=") {
+		t.Fatalf("/sites/{id} still contains unread controls")
+	}
+	artRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(artRec, httptest.NewRequest(http.MethodGet, "/articles/"+artID, nil))
+	if strings.Contains(artRec.Body.String(), "阅读状态") || strings.Contains(artRec.Body.String(), "data-ajax-read-set=") {
+		t.Fatalf("/articles/{id} still contains read_status controls")
+	}
+
+	// O6: empty history page explains current archived version (HEAD) and offers watch-check button.
+	histRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(histRec, httptest.NewRequest(http.MethodGet, "/articles/"+artID+"/history", nil))
+	histBody := histRec.Body.String()
+	if histRec.Code != http.StatusOK || !strings.Contains(histBody, "当前版（初始归档版）") || !strings.Contains(histBody, "立即检测正文变更") {
+		t.Fatalf("unexpected empty history page: code=%d", histRec.Code)
+	}
+
+	// O3/O4/O5: API pause/resume, UI pause/resume, status explanation, and unambiguous stale pill.
+	pauseRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(pauseRec, httptest.NewRequest(http.MethodPost, "/api/v1/jobs/pause", nil))
+	if pauseRec.Code != http.StatusOK || !strings.Contains(pauseRec.Body.String(), `"paused":true`) {
+		t.Fatalf("POST /api/v1/jobs/pause failed: code=%d body=%s", pauseRec.Code, pauseRec.Body.String())
+	}
+	jobsRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(jobsRec, httptest.NewRequest(http.MethodGet, "/jobs", nil))
+	jobsBody := jobsRec.Body.String()
+	for _, want := range []string{"队列已暂停", "恢复队列", "什么是「死信」"} {
+		if !strings.Contains(jobsBody, want) {
+			t.Fatalf("/jobs missing %q when paused", want)
+		}
+	}
+	if strings.Contains(jobsBody, "队列有更新，点击刷新") {
+		t.Fatalf("/jobs still contains ambiguous stale pill text")
+	}
+
+	apiJobsRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(apiJobsRec, httptest.NewRequest(http.MethodGet, "/api/v1/jobs", nil))
+	if !strings.Contains(apiJobsRec.Body.String(), `"paused":true`) {
+		t.Fatalf("/api/v1/jobs missing paused:true: %s", apiJobsRec.Body.String())
+	}
+
+	resumeRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(resumeRec, httptest.NewRequest(http.MethodPost, "/api/v1/jobs/resume", nil))
+	if resumeRec.Code != http.StatusOK || !strings.Contains(resumeRec.Body.String(), `"paused":false`) {
+		t.Fatalf("POST /api/v1/jobs/resume failed: code=%d body=%s", resumeRec.Code, resumeRec.Body.String())
+	}
+
+	uiPause := httptest.NewRequest(http.MethodPost, "/jobs/pause", bytes.NewBufferString("return_to=/jobs"))
+	uiPause.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	uiPauseRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(uiPauseRec, uiPause)
+	if uiPauseRec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /jobs/pause status=%d", uiPauseRec.Code)
+	}
+	uiResume := httptest.NewRequest(http.MethodPost, "/jobs/resume", bytes.NewBufferString("return_to=/jobs"))
+	uiResume.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	uiResumeRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(uiResumeRec, uiResume)
+	if uiResumeRec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /jobs/resume status=%d", uiResumeRec.Code)
+	}
+
+	// Verify /discover?batch_id=... renders exact breakdown, default-excluded badge, and data-actionable.
+	batchID := "batch-ui-breakdown"
+	if err := metaDB.InsertDiscoveryCandidates(ctx, batchID, site.ID, []meta.DiscoveryCandidate{
+		{URL: "https://ux.example.com/posts/new-1", CanonicalURL: "https://ux.example.com/posts/new-1", URLHash: "bd-1", PathPrefix: "/posts/", DiscoveredVia: "sitemap", Decision: "pending"},
+		{URL: "https://ux.example.com/p1", CanonicalURL: "https://ux.example.com/p1", URLHash: "uxhash01", PathPrefix: "/*", DiscoveredVia: "sitemap", Decision: "pending"},
+		{URL: "https://ux.example.com/tags/go", CanonicalURL: "https://ux.example.com/tags/go", URLHash: "bd-2", PathPrefix: "/tags/", DiscoveredVia: "sitemap", Decision: "excluded"},
+	}); err != nil {
+		t.Fatalf("insert discovery candidates: %v", err)
+	}
+	discRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(discRec, httptest.NewRequest(http.MethodGet, "/discover?batch_id="+batchID, nil))
+	discBody := discRec.Body.String()
+	for _, want := range []string{
+		"共 3 条：新增待抓 1 · 已归档 1 · 默认排除 1",
+		"可入队",
+		`data-actionable="1"`,
+		`data-archived="1"`,
+		">默认排除</span>",
+	} {
+		if !strings.Contains(discBody, want) {
+			t.Fatalf("/discover breakdown missing %q", want)
+		}
+	}
+}

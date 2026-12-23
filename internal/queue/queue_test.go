@@ -6,7 +6,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -546,4 +548,124 @@ func TestEnqueueDueWatchedArticlesAndExecute(t *testing.T) {
 	if updated.WatchLastCheckedAt == "" {
 		t.Fatalf("expected watch_last_checked_at updated after watch job")
 	}
+}
+
+func TestEnqueueBatchPausePersistenceAndStartupRecovery(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "meta.sqlite")
+	metaDB, err := meta.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	ctx := context.Background()
+	sched := NewScheduler(metaDB)
+
+	// Enqueue one existing active job to verify cross-batch deduplication.
+	if _, err := sched.Enqueue(ctx, "capture_static", "https://batch.example.com/post-0", "", "", PrioritySiteHarvest); err != nil {
+		t.Fatalf("enqueue existing: %v", err)
+	}
+
+	// Build 255 items including duplicates inside the batch and against existing active job.
+	items := make([]EnqueueItem, 0, 260)
+	for i := 0; i < 255; i++ {
+		items = append(items, EnqueueItem{
+			JobType:   "capture_static",
+			TargetURL: "https://batch.example.com/post-" + strconv.Itoa(i),
+			Priority:  PrioritySiteHarvest,
+		})
+	}
+	// Duplicate within same batch.
+	items = append(items, EnqueueItem{
+		JobType:   "capture_static",
+		TargetURL: "https://batch.example.com/post-10",
+		Priority:  PrioritySiteHarvest,
+	})
+	inserted, err := sched.EnqueueBatch(ctx, items)
+	if err != nil {
+		t.Fatalf("enqueue batch: %v", err)
+	}
+	if inserted != 254 {
+		t.Fatalf("expected 254 newly inserted jobs (255 minus 1 existing active), got %d", inserted)
+	}
+
+	// Pause persists across DB reopen and blocks Claim.
+	if err := sched.SetPaused(ctx, true); err != nil {
+		t.Fatalf("set paused true: %v", err)
+	}
+	if !sched.IsPaused() {
+		t.Fatalf("expected IsPaused() == true")
+	}
+	if j, err := sched.Claim(ctx, "w-paused"); err != nil || j != nil {
+		t.Fatalf("expected nil claim while paused, got job=%v err=%v", j, err)
+	}
+	_ = metaDB.Close()
+
+	reopenedDB, err := meta.Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen meta db: %v", err)
+	}
+	defer func() { _ = reopenedDB.Close() }()
+	sched2 := NewScheduler(reopenedDB)
+	if !sched2.IsPaused() {
+		t.Fatalf("expected pause state persisted after reopening meta.sqlite")
+	}
+
+	// Resume allows immediate Claim.
+	if err := sched2.SetPaused(ctx, false); err != nil {
+		t.Fatalf("set paused false: %v", err)
+	}
+	claimed, err := sched2.Claim(ctx, "w-run")
+	if err != nil || claimed == nil {
+		t.Fatalf("expected claim after resume, got job=%v err=%v", claimed, err)
+	}
+
+	// Seed an exhausted running job alongside the active running job, then simulate restart recovery.
+	exhausted, err := sched2.Enqueue(ctx, "capture_static", "https://exhausted.example.com/p", "", "", PriorityManual)
+	if err != nil {
+		t.Fatalf("enqueue exhausted: %v", err)
+	}
+	if _, err := reopenedDB.WritePool().ExecContext(ctx, `UPDATE crawl_jobs SET status = 'running', attempt = max_attempts, locked_by = 'old-w' WHERE id = ?`, exhausted.ID); err != nil {
+		t.Fatalf("force exhausted running: %v", err)
+	}
+	if _, err := reopenedDB.WritePool().ExecContext(ctx, `INSERT INTO host_rate_limits (host, in_flight, next_allowed_at, consecutive_429, updated_at) VALUES ('exhausted.example.com', 1, ?, 0, ?)`, meta.NowRFC3339(), meta.NowRFC3339()); err != nil {
+		t.Fatalf("seed host lock: %v", err)
+	}
+
+	recovered, err := sched2.RecoverAllRunningOnStartup(ctx)
+	if err != nil {
+		t.Fatalf("recover all running on startup: %v", err)
+	}
+	if recovered != 2 {
+		t.Fatalf("expected 2 recovered running jobs immediately on startup, got %d", recovered)
+	}
+	gotClaimed, _ := sched2.GetJob(ctx, claimed.ID)
+	gotExhausted, _ := sched2.GetJob(ctx, exhausted.ID)
+	if gotClaimed.Status != "retrying" || gotExhausted.Status != "dead_letter" {
+		t.Fatalf("unexpected statuses after startup recovery: claimed=%s exhausted=%s", gotClaimed.Status, gotExhausted.Status)
+	}
+	var stuckLocks int
+	if err := reopenedDB.ReadPool().QueryRowContext(ctx, `SELECT COUNT(*) FROM host_rate_limits WHERE in_flight != 0`).Scan(&stuckLocks); err != nil || stuckLocks != 0 {
+		t.Fatalf("expected all host locks cleared on startup recovery, got %d err=%v", stuckLocks, err)
+	}
+
+	// Concurrent SetPaused + Claim stress test under -race.
+	var wg sync.WaitGroup
+	wg.Add(4)
+	for g := 0; g < 2; g++ {
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				_ = sched2.SetPaused(ctx, i%2 == 0)
+			}
+		}(g)
+	}
+	for g := 0; g < 2; g++ {
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				_, _ = sched2.Claim(ctx, "race-w-"+strconv.Itoa(id))
+			}
+		}(g)
+	}
+	wg.Wait()
 }

@@ -177,6 +177,20 @@ func NewHandler(
 				return "待处理"
 			}
 		},
+		"archiveDesc": func(status string) string {
+			switch status {
+			case "archived":
+				return "已完整归档：正文通过质量检测，配图全部或无图正常保存"
+			case "partial":
+				return "部分缺图：正文通过质量检测，但有少量（≤50%）配图下载失败，可尝试重抓"
+			case "needs_manual":
+				return "抓取不完整：未通过自动质量门禁（如反爬拦截词、SPA空壳、正文不足200字或超半数图片失败），建议用浏览器模式重抓或插件剪藏"
+			case "failed":
+				return "抓取失败：请求异常或解析失败，可查看队列或重试"
+			default:
+				return "待处理：尚未完成抓取"
+			}
+		},
 		"originLabel": func(status string) string {
 			switch status {
 			case "alive":
@@ -339,6 +353,10 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 	if view == "" && siteID == "" && colID == "" && tag == "" && author == "" && searchQ == "" {
 		view = "all"
 	}
+	// Legacy unread bookmark URL gracefully falls back to all articles.
+	if view == "unread" {
+		view = "all"
+	}
 
 	sidebar, err := h.buildSidebar(ctx, view, siteID, colID, tag)
 	if err != nil {
@@ -498,9 +516,6 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 			b := true
 			f.IsStarred = &b
 			heading = "星标精选"
-		case view == "unread":
-			f.ReadStatus = "unread"
-			heading = "待阅读"
 		case view == "origin_dead":
 			f.OriginDead = true
 			heading = "原站已失联"
@@ -671,10 +686,10 @@ func (h *Handler) SiteHomePage(w http.ResponseWriter, r *http.Request) {
 	if filter == "starred" {
 		b := true
 		f.IsStarred = &b
-	} else if filter == "unread" {
-		f.ReadStatus = "unread"
 	} else if filter == "low_value" {
 		f.TriageStatus = "low_value"
+	} else if filter == "unread" {
+		filter = ""
 	}
 
 	var page meta.ArticleListPage
@@ -819,7 +834,6 @@ func (h *Handler) SiteHomePage(w http.ResponseWriter, r *http.Request) {
 		"YearURLAll":       buildSiteFilterURL(filter, ""),
 		"FilterURLAll":      buildSiteFilterURL("", year),
 		"FilterURLStarred":  buildSiteFilterURL("starred", year),
-		"FilterURLUnread":   buildSiteFilterURL("unread", year),
 		"FilterURLLowValue": buildSiteFilterURL("low_value", year),
 		"LowValueCount":     lowValueCount,
 		"ActiveYear":        year,
@@ -947,7 +961,21 @@ func (h *Handler) DiscoverSubmit(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/discover?"+baseQuery+"&err="+urlQueryEscape("发现失败："+err.Error()), http.StatusSeeOther)
 		return
 	}
-	http.Redirect(w, r, "/discover?batch_id="+urlQueryEscape(view.BatchID)+"&"+baseQuery+"&msg="+urlQueryEscape(fmt.Sprintf("共发现 %d 个候选链接，请勾选前缀并确认入队", view.Total)), http.StatusSeeOther)
+	http.Redirect(w, r, "/discover?batch_id="+urlQueryEscape(view.BatchID)+"&"+baseQuery+"&msg="+urlQueryEscape(formatDiscoverySummaryMsg("共发现", view)+"，请勾选前缀并确认入队"), http.StatusSeeOther)
+}
+
+func formatDiscoverySummaryMsg(prefix string, view meta.DiscoveryBatchView) string {
+	parts := []string{
+		fmt.Sprintf("新增待抓 %d 条", view.PendingTotal),
+		fmt.Sprintf("已归档 %d 条", view.ArchivedTotal),
+	}
+	if view.ExcludedTotal > 0 {
+		parts = append(parts, fmt.Sprintf("默认排除 %d 条", view.ExcludedTotal))
+	}
+	if view.EnqueuedTotal > 0 {
+		parts = append(parts, fmt.Sprintf("已入队 %d 条", view.EnqueuedTotal))
+	}
+	return fmt.Sprintf("%s %d 条链接（%s）", prefix, view.Total, strings.Join(parts, " · "))
 }
 
 // DiscoverCommitSubmit handles POST /discover/{batch_id}/commit.
@@ -969,7 +997,7 @@ func (h *Handler) DiscoverCommitSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if h.runner != nil && res.EnqueuedCount > 0 {
-		h.runner.NotifyJob()
+		h.runner.NotifyAllJobs()
 	}
 	http.Redirect(w, r, "/sites/"+res.SiteID+"?msg="+urlQueryEscape(fmt.Sprintf("已批量入队 %d 篇文章（跳过 %d）", res.EnqueuedCount, res.SkippedCount)), http.StatusSeeOther)
 }
@@ -1080,7 +1108,7 @@ func (h *Handler) CaptureSubmit(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "/discover?"+baseQuery+"&err="+urlQueryEscape("未发现站内文章列表；可调整选项重试或点击下方「仅保存当前页本身」"), http.StatusSeeOther)
 			return
 		}
-		msg := fmt.Sprintf("已自动识别为站点/专栏/仓库，共发现 %d 条候选链接；请确认批量入队，或点下方仅保存当前页本身", view.Total)
+		msg := formatDiscoverySummaryMsg("已自动识别为站点/专栏/仓库，共发现", view) + "；请确认批量入队，或点下方仅保存当前页本身"
 		http.Redirect(w, r, "/discover?batch_id="+urlQueryEscape(view.BatchID)+"&"+baseQuery+"&msg="+urlQueryEscape(msg), http.StatusSeeOther)
 		return
 	}
@@ -1429,7 +1457,8 @@ func (h *Handler) JobsPage(w http.ResponseWriter, r *http.Request) {
 		"Hosts":          page.Hosts,
 		"ActiveHosts":    activeHosts,
 		"CompletedHosts": completedHosts,
-		"ActiveStatus":  status,
+		"Paused":         page.Paused,
+		"ActiveStatus":   status,
 		"ActiveHost":    host,
 		"SearchQ":       searchQ,
 		"Limit":         limit,
@@ -1452,6 +1481,7 @@ func (h *Handler) JobsPage(w http.ResponseWriter, r *http.Request) {
 		"StatusURLDead": buildJobsURL("dead_letter", host, searchQ, 1, limit),
 		"StatusURLCan":  buildJobsURL("canceled", host, searchQ, 1, limit),
 		"Flash":         strings.TrimSpace(q.Get("msg")),
+		"FlashError":    strings.TrimSpace(q.Get("err")),
 	})
 }
 
@@ -1574,6 +1604,41 @@ func (h *Handler) RetryDeadSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.Redirect(w, r, safeJobsReturnURL(ret, fmt.Sprintf("已重新入队 %d 条死信任务", n)), http.StatusSeeOther)
+}
+
+// PauseJobsSubmit handles POST /jobs/pause.
+func (h *Handler) PauseJobsSubmit(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	ret := r.FormValue("return_to")
+	if err := h.scheduler.SetPaused(r.Context(), true); err != nil {
+		h.logger.Error("ui pause queue failed", "err", err)
+		http.Redirect(w, r, appendQueryMsg(safeJobsBaseURL(ret), "err", "暂停队列失败，请查看服务日志"), http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, safeJobsReturnURL(ret, "已暂停抓取队列（正在抓取的当前任务会平稳结束，重启后保持暂停）"), http.StatusSeeOther)
+}
+
+// ResumeJobsSubmit handles POST /jobs/resume.
+func (h *Handler) ResumeJobsSubmit(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	ret := r.FormValue("return_to")
+	if err := h.scheduler.SetPaused(r.Context(), false); err != nil {
+		h.logger.Error("ui resume queue failed", "err", err)
+		http.Redirect(w, r, appendQueryMsg(safeJobsBaseURL(ret), "err", "恢复队列失败，请查看服务日志"), http.StatusSeeOther)
+		return
+	}
+	if h.runner != nil {
+		h.runner.NotifyAllJobs()
+	}
+	http.Redirect(w, r, safeJobsReturnURL(ret, "已恢复抓取队列"), http.StatusSeeOther)
+}
+
+func safeJobsBaseURL(raw string) string {
+	ret := strings.TrimSpace(raw)
+	if ret == "" || !strings.HasPrefix(ret, "/jobs") || strings.HasPrefix(ret, "//") || strings.HasPrefix(ret, "/\\") {
+		return "/jobs"
+	}
+	return ret
 }
 
 // ClearFinishedSubmit handles POST /jobs/clear-finished.

@@ -333,4 +333,17 @@ CREATE INDEX IF NOT EXISTS idx_article_tags_tag
 	ON article_tags(tag_id, article_id);
 `,
 	},
+	{
+		version: 9,
+		sql: `
+-- Persistent application settings (e.g. queue pause state) and default-disable
+-- overly broad sponsored promo combo triage rule to reduce false positives.
+CREATE TABLE IF NOT EXISTS app_settings (
+	key        TEXT PRIMARY KEY,
+	value      TEXT NOT NULL DEFAULT '',
+	updated_at TEXT NOT NULL
+);
+UPDATE triage_rules SET enabled = 0 WHERE id = 'builtin-sponsored-promo-combo';
+`,
+	},
 }

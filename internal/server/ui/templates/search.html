@@ -153,7 +153,6 @@
             {{if .Article.Author}}<span>作者 {{.Article.Author}}</span>{{end}}
             {{if .Article.PublishedAt}}<span>发布 {{shortDate .Article.PublishedAt}}</span>{{end}}
             <span>{{.Article.WordCount}} 字</span>
-            <span class="badge js-read-badge">{{readLabel .Article.ReadStatus}}</span>
             {{if eq .Article.TriageStatus "low_value"}}
             <span class="badge badge-muted">{{if .Article.TriageReason}}{{triageLabel .Article.TriageReason}}{{else}}不重要{{end}}</span>
             {{end}}

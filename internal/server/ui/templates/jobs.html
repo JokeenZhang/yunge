@@ -2,6 +2,17 @@
 <div class="topbar">
   <h2 style="margin:0; font-size:18px;">抓取队列</h2>
   <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
+    {{if .Paused}}
+    <form method="post" action="/jobs/resume">
+      <input type="hidden" name="return_to" value="{{.CurrentURL}}">
+      <button type="submit" class="btn btn-sm btn-primary">▶ 恢复队列</button>
+    </form>
+    {{else}}
+    <form method="post" action="/jobs/pause">
+      <input type="hidden" name="return_to" value="{{.CurrentURL}}">
+      <button type="submit" class="btn btn-sm">⏸ 暂停队列</button>
+    </form>
+    {{end}}
     {{if gt .Counts.DeadLetter 0}}
     <form method="post" action="/jobs/retry-dead">
       <input type="hidden" name="return_to" value="{{.CurrentURL}}">
@@ -20,14 +31,39 @@
       <button type="submit" class="btn btn-sm">清理已完成记录</button>
     </form>
     {{end}}
-    <a class="btn btn-sm btn-primary" id="jobs-stale-pill" href="{{.CurrentURL}}" style="display:none;">队列有更新，点击刷新</a>
+    <a class="btn btn-sm btn-primary" id="jobs-stale-pill" href="{{.CurrentURL}}" title="后台任务执行状态已变化，点击刷新下方任务明细表（非博主发布新文章）" style="display:none;">任务进度有变化 · 点击刷新列表</a>
     <a class="btn btn-sm" href="{{.CurrentURL}}">刷新</a>
   </div>
 </div>
 
+{{if .Paused}}
+<div class="flash flash-warn" style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+  <span><strong>队列已暂停</strong>：不会认领新任务（正在抓取的当前任务会平稳结束）；容器重启后仍会保持暂停状态。</span>
+  <form method="post" action="/jobs/resume" style="margin:0;">
+    <input type="hidden" name="return_to" value="{{.CurrentURL}}">
+    <button type="submit" class="btn btn-sm btn-primary">立即恢复</button>
+  </form>
+</div>
+{{end}}
+
 {{if .Flash}}
 <div class="flash">{{.Flash}}</div>
 {{end}}
+{{if .FlashError}}
+<div class="flash flash-err">{{.FlashError}}</div>
+{{end}}
+
+<details class="card" style="padding:8px 14px; margin-bottom:12px;">
+  <summary class="muted" style="cursor:pointer; font-size:12.5px;">状态说明（什么是「死信」等）</summary>
+  <ul class="muted" style="font-size:12px; margin:8px 0 4px; padding-left:18px; line-height:1.7;">
+    <li><strong>排队中</strong>：等待调度（优先级：手动 10 &gt; 整站收割 80 &gt; 变更检测 90 &gt; 存活巡检 95；同一域名并发硬锁为 1）。</li>
+    <li><strong>执行中</strong>：已被后台 Worker 认领抓取，带 120 秒心跳租约；正常重启会优雅收尾，异常中断后重启会立即回收重试。</li>
+    <li><strong>重试中</strong>：抓取失败但未超过最大重试次数（默认 3 次），等待指数退避后自动再试（429/503 会自动拉长退避）。</li>
+    <li><strong>已完成</strong>：执行成功，任务记录保留 7 天后自动清理（清理记录不会删除已归档文章）。</li>
+    <li><strong>死信</strong>：自动重试 3 次后仍失败的最终失败任务，系统不再自动重试，避免无限死循环；排查原因后可点击「重试 / 一键重试死信」。</li>
+    <li><strong>已取消</strong>：用户手动取消的排队或重试任务。</li>
+  </ul>
+</details>
 
 {{if .ActiveHosts}}
 <div class="host-grid">
@@ -85,12 +121,12 @@
 <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin-bottom:10px;">
   <div style="display:flex; flex-wrap:wrap; gap:6px;">
     <a class="btn btn-sm {{if eq .ActiveStatus ""}}btn-primary{{end}}" href="{{.StatusURLAll}}">全部 (<span data-job-count="all">{{.Counts.All}}</span>)</a>
-    <a class="btn btn-sm {{if eq .ActiveStatus "queued"}}btn-primary{{end}}" href="{{.StatusURLQ}}">排队中 (<span data-job-count="queued">{{.Counts.Queued}}</span>)</a>
-    <a class="btn btn-sm {{if eq .ActiveStatus "running"}}btn-primary{{end}}" href="{{.StatusURLRun}}">执行中 (<span data-job-count="running">{{.Counts.Running}}</span>)</a>
-    <a class="btn btn-sm {{if eq .ActiveStatus "retrying"}}btn-primary{{end}}" href="{{.StatusURLRet}}">重试中 (<span data-job-count="retrying">{{.Counts.Retrying}}</span>)</a>
-    <a class="btn btn-sm {{if eq .ActiveStatus "done"}}btn-primary{{end}}" href="{{.StatusURLDone}}">已完成 (<span data-job-count="done">{{.Counts.Done}}</span>)</a>
-    <a class="btn btn-sm {{if eq .ActiveStatus "dead_letter"}}btn-primary{{end}}" href="{{.StatusURLDead}}">死信 (<span data-job-count="dead_letter">{{.Counts.DeadLetter}}</span>)</a>
-    <a class="btn btn-sm {{if eq .ActiveStatus "canceled"}}btn-primary{{end}}" href="{{.StatusURLCan}}">已取消 (<span data-job-count="canceled">{{.Counts.Canceled}}</span>)</a>
+    <a class="btn btn-sm {{if eq .ActiveStatus "queued"}}btn-primary{{end}}" href="{{.StatusURLQ}}" title="等待调度执行的任务">排队中 (<span data-job-count="queued">{{.Counts.Queued}}</span>)</a>
+    <a class="btn btn-sm {{if eq .ActiveStatus "running"}}btn-primary{{end}}" href="{{.StatusURLRun}}" title="后台正在抓取的任务">执行中 (<span data-job-count="running">{{.Counts.Running}}</span>)</a>
+    <a class="btn btn-sm {{if eq .ActiveStatus "retrying"}}btn-primary{{end}}" href="{{.StatusURLRet}}" title="失败后等待退避自动重试的任务">重试中 (<span data-job-count="retrying">{{.Counts.Retrying}}</span>)</a>
+    <a class="btn btn-sm {{if eq .ActiveStatus "done"}}btn-primary{{end}}" href="{{.StatusURLDone}}" title="执行成功的历史记录">已完成 (<span data-job-count="done">{{.Counts.Done}}</span>)</a>
+    <a class="btn btn-sm {{if eq .ActiveStatus "dead_letter"}}btn-primary{{end}}" href="{{.StatusURLDead}}" title="重试达到上限（默认3次）仍失败的任务，需人工排查后重试">死信 (<span data-job-count="dead_letter">{{.Counts.DeadLetter}}</span>)</a>
+    <a class="btn btn-sm {{if eq .ActiveStatus "canceled"}}btn-primary{{end}}" href="{{.StatusURLCan}}" title="已手动取消的任务">已取消 (<span data-job-count="canceled">{{.Counts.Canceled}}</span>)</a>
   </div>
 </div>
 
@@ -135,12 +171,12 @@
         <td>{{if eq .JobType "check_watch"}}变更检测{{else if eq .JobType "check_origin"}}存活巡检{{else if eq .JobType "discover_site"}}整站发现{{else if eq .JobType "capture_browser"}}浏览器抓取{{else if eq .JobType "capture_static"}}静态抓取{{else}}{{.JobType}}{{end}}</td>
         <td style="max-width:360px; word-break:break-all;">{{.TargetURL}}</td>
         <td>
-          {{if eq .Status "done"}}<span class="badge badge-ok">已完成</span>
-          {{else if eq .Status "dead_letter"}}<span class="badge badge-danger">死信</span>
-          {{else if eq .Status "retrying"}}<span class="badge badge-warn">重试中</span>
-          {{else if eq .Status "running"}}<span class="badge">执行中</span>
-          {{else if eq .Status "canceled"}}<span class="badge">已取消</span>
-          {{else}}<span class="badge">排队中</span>{{end}}
+          {{if eq .Status "done"}}<span class="badge badge-ok" title="执行成功，历史记录保留7天后自动清理">已完成</span>
+          {{else if eq .Status "dead_letter"}}<span class="badge badge-danger" title="自动重试达到上限仍失败，系统不再自动重试，可排查后手动重试">死信</span>
+          {{else if eq .Status "retrying"}}<span class="badge badge-warn" title="失败未达上限，等待指数退避后自动重试">重试中</span>
+          {{else if eq .Status "running"}}<span class="badge" title="已被后台 Worker 认领抓取中">执行中</span>
+          {{else if eq .Status "canceled"}}<span class="badge" title="已手动取消">已取消</span>
+          {{else}}<span class="badge" title="等待调度执行">排队中</span>{{end}}
         </td>
         <td>{{.Attempt}}/{{.MaxAttempts}}</td>
         <td class="muted" style="white-space:nowrap; font-size:12px;">{{if .FinishedAt}}{{shortDateTime .FinishedAt}}{{else}}{{shortDateTime .CreatedAt}}{{end}}</td>

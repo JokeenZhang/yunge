@@ -90,13 +90,12 @@
             <span>发布 {{shortDate .Article.PublishedAt}}</span>
             {{end}}
             <span>{{.Article.WordCount}} 字</span>
-            <span class="badge js-read-badge">{{readLabel .Article.ReadStatus}}</span>
             {{if eq .Article.ArchiveStatus "archived"}}
-            <span class="badge badge-ok">{{archiveLabel .Article.ArchiveStatus}}</span>
+            <span class="badge badge-ok" title="{{archiveDesc .Article.ArchiveStatus}}">{{archiveLabel .Article.ArchiveStatus}}</span>
             {{else if eq .Article.ArchiveStatus "partial"}}
-            <span class="badge badge-warn">{{archiveLabel .Article.ArchiveStatus}}</span>
+            <span class="badge badge-warn" title="{{archiveDesc .Article.ArchiveStatus}}">{{archiveLabel .Article.ArchiveStatus}}</span>
             {{else if or (eq .Article.ArchiveStatus "needs_manual") (eq .Article.ArchiveStatus "failed")}}
-            <span class="badge badge-danger">{{archiveLabel .Article.ArchiveStatus}}</span>
+            <span class="badge badge-danger" title="{{archiveDesc .Article.ArchiveStatus}}">{{archiveLabel .Article.ArchiveStatus}}</span>
             {{end}}
             {{if or (eq .Article.OriginStatus "dead_404") (eq .Article.OriginStatus "dead_dns")}}
             <span class="badge badge-danger">原站已失联</span>
@@ -119,14 +118,6 @@
           title="星标 / 取消星标"
           aria-label="星标 / 取消星标"
         >{{if .Article.IsStarred}}★{{else}}☆{{end}}</button>
-        <button
-          type="button"
-          class="btn btn-sm btn-icon {{if eq .Article.ReadStatus "read"}}active{{end}}"
-          data-ajax-read="{{.Article.ID}}"
-          data-read-status="{{if eq .Article.ReadStatus "read"}}unread{{else}}read{{end}}"
-          title="{{if eq .Article.ReadStatus "read"}}已读（点击标为未读）{{else}}未读（点击标为已读）{{end}}"
-          aria-label="切换已读状态"
-        >{{if eq .Article.ReadStatus "read"}}✓{{else}}○{{end}}</button>
         <button
           type="button"
           class="btn btn-sm btn-icon {{if eq .Article.TriageStatus "low_value"}}active{{end}}"

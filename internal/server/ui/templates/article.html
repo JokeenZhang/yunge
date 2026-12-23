@@ -26,14 +26,6 @@
       title="星标 / 取消星标"
       aria-label="星标 / 取消星标"
     >{{if .Article.IsStarred}}★{{else}}☆{{end}}</button>
-    <button
-      type="button"
-      class="btn btn-sm btn-icon {{if eq .Article.ReadStatus "read"}}active{{end}}"
-      data-ajax-read="{{.Article.ID}}"
-      data-read-status="{{if eq .Article.ReadStatus "read"}}unread{{else}}read{{end}}"
-      title="{{if eq .Article.ReadStatus "read"}}已读（点击标为未读）{{else}}未读（点击标为已读）{{end}}"
-      aria-label="切换已读状态"
-    >{{if eq .Article.ReadStatus "read"}}✓{{else}}○{{end}}</button>
     <details class="dropdown">
       <summary class="btn btn-sm btn-icon" title="更多操作" aria-label="更多操作">⋯</summary>
       <div class="dropdown-menu">
@@ -79,7 +71,7 @@
         {{if .Article.Author}}<a class="meta-link" href="/?author={{.Article.Author | urlquery}}" title="查看该作者全部文章">作者：{{.Article.Author}}</a>{{end}}
         {{if .Article.PublishedAt}}<span>发布：{{shortDate .Article.PublishedAt}}</span>{{end}}
         <span>{{.Article.WordCount}} 字</span>
-        <span class="badge">{{archiveLabel .Article.ArchiveStatus}}</span>
+        <span class="badge" title="{{archiveDesc .Article.ArchiveStatus}}">{{archiveLabel .Article.ArchiveStatus}}</span>
         <span class="badge">{{originLabel .Article.OriginStatus}}</span>
         {{if eq .Article.TriageStatus "low_value"}}
         <span class="badge badge-muted js-triage-badge">不重要{{if .Article.TriageReason}} · {{triageLabel .Article.TriageReason}}{{end}}</span>
@@ -132,12 +124,6 @@
     {{end}}
 
     <div class="card">
-      <div class="nav-label" style="padding:0 0 8px;">阅读状态</div>
-      <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:10px;" data-read-group="{{.Article.ID}}">
-        <button type="button" class="btn btn-sm {{if eq .Article.ReadStatus "unread"}}active{{end}}" data-ajax-read-set="{{.Article.ID}}" data-status="unread">未读</button>
-        <button type="button" class="btn btn-sm {{if eq .Article.ReadStatus "reading"}}active{{end}}" data-ajax-read-set="{{.Article.ID}}" data-status="reading">阅读中</button>
-        <button type="button" class="btn btn-sm {{if eq .Article.ReadStatus "read"}}active{{end}}" data-ajax-read-set="{{.Article.ID}}" data-status="read">已读</button>
-      </div>
       <div class="nav-label" style="padding:0 0 6px;">正文字号</div>
       <div class="seg-group" role="group" aria-label="正文字号">
         <button type="button" class="btn btn-sm" data-font-size="sm">小</button>

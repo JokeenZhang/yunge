@@ -24,26 +24,33 @@ type DiscoveryCandidate struct {
 
 // PrefixCluster summarizes candidates grouped under a common path prefix.
 type PrefixCluster struct {
-	PathPrefix      string   `json:"path_prefix"`
-	TotalCount      int      `json:"total_count"`
-	PendingCount    int      `json:"pending_count"`
-	ArchivedCount   int      `json:"archived_count"`
-	ExcludedCount   int      `json:"excluded_count"`
-	EnqueuedCount   int      `json:"enqueued_count"`
-	DefaultSelected bool     `json:"default_selected"`
-	SampleURLs      []string `json:"sample_urls"`
+	PathPrefix        string   `json:"path_prefix"`
+	TotalCount        int      `json:"total_count"`
+	PendingCount      int      `json:"pending_count"`
+	ArchivedCount     int      `json:"archived_count"`
+	ExcludedCount     int      `json:"excluded_count"`
+	EnqueuedCount     int      `json:"enqueued_count"`
+	ActionableCount   int      `json:"actionable_count"`
+	IsDefaultExcluded bool     `json:"is_default_excluded"`
+	DefaultSelected   bool     `json:"default_selected"`
+	SampleURLs        []string `json:"sample_urls"`
 }
 
 // DiscoveryBatchView aggregates a discovery batch for Dry-Run preview and selection.
 type DiscoveryBatchView struct {
-	BatchID    string               `json:"batch_id"`
-	Site       Site                 `json:"site"`
-	Total      int                  `json:"total"`
-	Clusters   []PrefixCluster      `json:"clusters"`
-	Candidates []DiscoveryCandidate `json:"candidates,omitempty"`
+	BatchID       string               `json:"batch_id"`
+	Site          Site                 `json:"site"`
+	Total         int                  `json:"total"`
+	PendingTotal  int                  `json:"pending_total"`
+	ArchivedTotal int                  `json:"archived_total"`
+	ExcludedTotal int                  `json:"excluded_total"`
+	EnqueuedTotal int                  `json:"enqueued_total"`
+	Clusters      []PrefixCluster      `json:"clusters"`
+	Candidates    []DiscoveryCandidate `json:"candidates,omitempty"`
 }
 
-// InsertDiscoveryCandidates inserts deduplicated candidates for a discovery batch.
+// InsertDiscoveryCandidates inserts deduplicated candidates for a discovery batch
+// using chunked existence checks and a prepared statement inside one write transaction.
 func (d *DB) InsertDiscoveryCandidates(ctx context.Context, batchID, siteID string, items []DiscoveryCandidate) error {
 	if len(items) == 0 {
 		return nil
@@ -55,23 +62,69 @@ func (d *DB) InsertDiscoveryCandidates(ctx context.Context, batchID, siteID stri
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// Collect unique url_hash values and query archived existence in chunks of 200.
+	seenHash := make(map[string]struct{}, len(items))
+	hashes := make([]string, 0, len(items))
 	for _, it := range items {
-		var archivedCount int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM articles WHERE url_hash = ?`, it.URLHash).Scan(&archivedCount); err != nil {
-			return fmt.Errorf("check archived url_hash: %w", err)
+		if _, dup := seenHash[it.URLHash]; dup {
+			continue
 		}
+		seenHash[it.URLHash] = struct{}{}
+		hashes = append(hashes, it.URLHash)
+	}
+	archivedSet := make(map[string]bool)
+	const chunk = 200
+	for i := 0; i < len(hashes); i += chunk {
+		end := i + chunk
+		if end > len(hashes) {
+			end = len(hashes)
+		}
+		sub := hashes[i:end]
+		ph := strings.Repeat("?,", len(sub))
+		ph = ph[:len(ph)-1]
+		args := make([]any, len(sub))
+		for j, h := range sub {
+			args[j] = h
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT url_hash FROM articles WHERE url_hash IN (`+ph+`)`, args...)
+		if err != nil {
+			return fmt.Errorf("batch check archived url_hash: %w", err)
+		}
+		for rows.Next() {
+			var h string
+			if err := rows.Scan(&h); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("scan archived url_hash: %w", err)
+			}
+			archivedSet[h] = true
+		}
+		_ = rows.Close()
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("iterate archived url_hash: %w", err)
+		}
+	}
+
+	stmt, err := tx.PrepareContext(
+		ctx,
+		`INSERT OR IGNORE INTO discovery_candidates (
+			site_id, batch_id, url, canonical_url, url_hash,
+			path_prefix, discovered_via, lastmod, decision, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	)
+	if err != nil {
+		return fmt.Errorf("prepare discovery insert: %w", err)
+	}
+	defer func() { _ = stmt.Close() }()
+
+	for _, it := range items {
 		decision := it.Decision
-		if archivedCount > 0 {
+		if archivedSet[it.URLHash] {
 			decision = "already_archived"
 		} else if decision == "" {
 			decision = "pending"
 		}
-		if _, err := tx.ExecContext(
+		if _, err := stmt.ExecContext(
 			ctx,
-			`INSERT OR IGNORE INTO discovery_candidates (
-				site_id, batch_id, url, canonical_url, url_hash,
-				path_prefix, discovered_via, lastmod, decision, created_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			siteID, batchID, it.URL, it.CanonicalURL, it.URLHash,
 			it.PathPrefix, it.DiscoveredVia, nullIfEmpty(it.LastMod), decision, now,
 		); err != nil {
@@ -124,6 +177,7 @@ func (d *DB) GetDiscoveryBatch(ctx context.Context, batchID string, includeCandi
 
 	clusterMap := make(map[string]*PrefixCluster)
 	var order []string
+	var pendingTotal, archivedTotal, excludedTotal, enqueuedTotal int
 	for _, c := range candidates {
 		cl, ok := clusterMap[c.PathPrefix]
 		if !ok {
@@ -138,12 +192,16 @@ func (d *DB) GetDiscoveryBatch(ctx context.Context, batchID string, includeCandi
 		switch c.Decision {
 		case "pending", "selected":
 			cl.PendingCount++
+			pendingTotal++
 		case "already_archived":
 			cl.ArchivedCount++
+			archivedTotal++
 		case "excluded":
 			cl.ExcludedCount++
+			excludedTotal++
 		case "enqueued":
 			cl.EnqueuedCount++
+			enqueuedTotal++
 		}
 		if len(cl.SampleURLs) < 5 {
 			cl.SampleURLs = append(cl.SampleURLs, c.URL)
@@ -153,15 +211,21 @@ func (d *DB) GetDiscoveryBatch(ctx context.Context, batchID string, includeCandi
 	clusters := make([]PrefixCluster, 0, len(order))
 	for _, p := range order {
 		cl := clusterMap[p]
+		cl.ActionableCount = cl.PendingCount + cl.ExcludedCount
+		cl.IsDefaultExcluded = cl.ExcludedCount > 0 && cl.PendingCount == 0
 		cl.DefaultSelected = cl.PendingCount > 0 && cl.ExcludedCount < cl.TotalCount
 		clusters = append(clusters, *cl)
 	}
 
 	view := DiscoveryBatchView{
-		BatchID:  batchID,
-		Site:     site,
-		Total:    len(candidates),
-		Clusters: clusters,
+		BatchID:       batchID,
+		Site:          site,
+		Total:         len(candidates),
+		PendingTotal:  pendingTotal,
+		ArchivedTotal: archivedTotal,
+		ExcludedTotal: excludedTotal,
+		EnqueuedTotal: enqueuedTotal,
+		Clusters:      clusters,
 	}
 	if includeCandidates {
 		view.Candidates = candidates
@@ -173,6 +237,49 @@ func (d *DB) GetDiscoveryBatch(ctx context.Context, batchID string, includeCandi
 func (d *DB) UpdateDiscoveryCandidateDecision(ctx context.Context, id int64, decision string) error {
 	_, err := d.write.ExecContext(ctx, `UPDATE discovery_candidates SET decision = ? WHERE id = ?`, decision, id)
 	return err
+}
+
+// BatchUpdateDiscoveryCandidateDecisions updates candidate decisions in chunks of 200
+// inside a single write transaction to avoid per-row commit overhead on large sites.
+func (d *DB) BatchUpdateDiscoveryCandidateDecisions(ctx context.Context, enqueuedIDs, excludedIDs []int64) error {
+	if len(enqueuedIDs) == 0 && len(excludedIDs) == 0 {
+		return nil
+	}
+	tx, err := d.write.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin batch decision update tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	updateGroup := func(ids []int64, decision string) error {
+		const chunk = 200
+		for i := 0; i < len(ids); i += chunk {
+			end := i + chunk
+			if end > len(ids) {
+				end = len(ids)
+			}
+			sub := ids[i:end]
+			ph := strings.Repeat("?,", len(sub))
+			ph = ph[:len(ph)-1]
+			args := make([]any, 0, len(sub)+1)
+			args = append(args, decision)
+			for _, id := range sub {
+				args = append(args, id)
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE discovery_candidates SET decision = ? WHERE id IN (`+ph+`)`, args...); err != nil {
+				return fmt.Errorf("batch update discovery decision %q: %w", decision, err)
+			}
+		}
+		return nil
+	}
+
+	if err := updateGroup(enqueuedIDs, "enqueued"); err != nil {
+		return err
+	}
+	if err := updateGroup(excludedIDs, "excluded"); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // UpdateSiteFavicon records a localized CAS favicon SHA-256 on a site.

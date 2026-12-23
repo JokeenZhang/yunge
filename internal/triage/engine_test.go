@@ -43,10 +43,9 @@ func TestBuiltinRulesAboutAndSponsored(t *testing.T) {
 			wantReason: "sponsored",
 		},
 		{
-			name:       "promo combo body",
-			in:         Input{URL: "https://blog.example.com/posts/deal", Title: "好物分享", Body: "使用专属折扣优惠码 ABC，点击下方链接下单即可。"},
-			wantMatch:  true,
-			wantReason: "sponsored",
+			name:      "promo combo body does not match with default disabled rule",
+			in:        Input{URL: "https://blog.example.com/posts/deal", Title: "好物分享", Body: "使用专属折扣优惠码 ABC，点击下方链接下单即可。"},
+			wantMatch: false,
 		},
 		{
 			name:      "normal tech review with single keyword",
@@ -70,6 +69,25 @@ func TestBuiltinRulesAboutAndSponsored(t *testing.T) {
 				t.Fatalf("reason=%q want %q", got.Reason, tc.wantReason)
 			}
 		})
+	}
+
+	// Verify promo combo rule is still present and works when explicitly enabled.
+	foundCombo := false
+	for i := range rules {
+		if rules[i].ID == "builtin-sponsored-promo-combo" {
+			foundCombo = true
+			if rules[i].Enabled {
+				t.Fatalf("expected builtin-sponsored-promo-combo disabled by default")
+			}
+			rules[i].Enabled = true
+		}
+	}
+	if !foundCombo {
+		t.Fatalf("missing builtin-sponsored-promo-combo rule")
+	}
+	got, ok := Evaluate(rules, Input{URL: "https://blog.example.com/posts/deal", Title: "好物分享", Body: "使用专属折扣优惠码 ABC，点击下方链接下单即可。"})
+	if !ok || got.Reason != "sponsored" {
+		t.Fatalf("expected enabled promo combo rule to match sponsored, got ok=%v res=%+v", ok, got)
 	}
 }
 

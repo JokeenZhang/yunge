@@ -135,6 +135,14 @@ func (e *Engine) Discover(ctx context.Context, entryURL string) (meta.DiscoveryB
 // DiscoverWithOptions probes entryURL, persists deduplicated candidates in discovery_candidates,
 // caches site favicon into CAS, and returns the Dry-Run batch view.
 func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts DiscoverOptions) (meta.DiscoveryBatchView, error) {
+	// Cap remote network probing runtime without cancelling final DB persistence
+	// if valid candidates were already collected before the fetch budget expired.
+	fetchCtx := ctx
+	if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > 50*time.Second {
+		var cancelFetch context.CancelFunc
+		fetchCtx, cancelFetch = context.WithTimeout(ctx, 45*time.Second)
+		defer cancelFetch()
+	}
 	canonEntry, host, err := capture.CanonicalizeURL(entryURL)
 	if err != nil {
 		return meta.DiscoveryBatchView{}, fmt.Errorf("invalid entry url %q: %w", entryURL, err)
@@ -228,7 +236,7 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 	var primaryFetchErr error
 	var pendingTitle, pendingFaviconHTML string
 	if owner, repo, isGH := capture.ParseGitHubRepo(canonEntry); isGH {
-		if pageHTML, _, err := e.fetchHTML(ctx, canonEntry); err == nil {
+		if pageHTML, _, err := e.fetchHTML(fetchCtx, canonEntry); err == nil {
 			if pageTitle := extractPageTitle(pageHTML); pageTitle != "" && site.Title == owner+"/"+repo {
 				if site.ID != "" {
 					_, _ = e.metaDB.UpdateSite(ctx, site.ID, meta.SitePatch{Title: &pageTitle})
@@ -238,7 +246,7 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 			}
 			e.discoverGitHubRepoMarkdown(pageHTML, canonEntry, owner, repo, addCandidate)
 			if site.ID != "" {
-				e.tryCacheFavicon(ctx, site.ID, pageHTML, canonEntry, baseOrigin)
+				e.tryCacheFavicon(fetchCtx, site.ID, pageHTML, canonEntry, baseOrigin)
 			} else {
 				pendingFaviconHTML = pageHTML
 			}
@@ -247,7 +255,7 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 			e.logger.Warn("github discovery fetch failed", "url", logging.RedactURL(canonEntry), "err", err)
 		}
 		if opts.RecursiveGitHubTree {
-			if err := e.discoverGitHubRepoTreeAPI(ctx, canonEntry, owner, repo, addCandidate); err != nil {
+			if err := e.discoverGitHubRepoTreeAPI(fetchCtx, canonEntry, owner, repo, addCandidate); err != nil {
 				if primaryFetchErr == nil {
 					primaryFetchErr = err
 				}
@@ -257,7 +265,7 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 	} else if opts.EntryPageOnly {
 		// Entry-page-only mode: skip site-wide sitemaps/RSS and collect only links inside the submitted page/column.
 		var entryTitle, entryHTML string
-		entryTitle, entryHTML, primaryFetchErr = e.discoverEntryPageMeta(ctx, site.ID, canonEntry, baseOrigin, host, site.Title, addCandidate)
+		entryTitle, entryHTML, primaryFetchErr = e.discoverEntryPageMeta(fetchCtx, site.ID, canonEntry, baseOrigin, host, site.Title, addCandidate)
 		if site.ID == "" {
 			if entryTitle != "" && site.Title == host {
 				pendingTitle = entryTitle
@@ -268,17 +276,17 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 		}
 	} else {
 		// Tier 1: robots.txt & sitemap.xml recursion.
-		sitemaps := e.findSitemapURLs(ctx, baseOrigin, site.Config.SitemapURL)
+		sitemaps := e.findSitemapURLs(fetchCtx, baseOrigin, site.Config.SitemapURL)
 		smVisited := make(map[string]bool)
 		for _, sm := range sitemaps {
-			if activeCount >= maxDiscoveryURLs || len(smVisited) >= maxSitemapFetches {
+			if fetchCtx.Err() != nil || activeCount >= maxDiscoveryURLs || len(smVisited) >= maxSitemapFetches {
 				break
 			}
-			e.walkSitemap(ctx, sm, host, 0, smVisited, addCandidate)
+			e.walkSitemap(fetchCtx, sm, host, 0, smVisited, addCandidate)
 		}
 
 		// Fetch entry HTML once to discover RSS/Atom feeds, favicon, and fallback archive links.
-		entryHTML, _, entryErr := e.fetchHTML(ctx, canonEntry)
+		entryHTML, _, entryErr := e.fetchHTML(fetchCtx, canonEntry)
 		if entryErr == nil {
 			if pt := extractPageTitle(entryHTML); pt != "" && site.Title == host {
 				if site.ID != "" {
@@ -288,7 +296,7 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 				}
 			}
 			if site.ID != "" {
-				e.tryCacheFavicon(ctx, site.ID, entryHTML, canonEntry, baseOrigin)
+				e.tryCacheFavicon(fetchCtx, site.ID, entryHTML, canonEntry, baseOrigin)
 			} else {
 				pendingFaviconHTML = entryHTML
 			}
@@ -299,10 +307,10 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 				feedURLs = append([]string{site.Config.RSSURL}, feedURLs...)
 			}
 			for i, fURL := range feedURLs {
-				if i >= maxFeedFetches || activeCount >= maxDiscoveryURLs {
+				if fetchCtx.Err() != nil || i >= maxFeedFetches || activeCount >= maxDiscoveryURLs {
 					break
 				}
-				e.discoverFeed(ctx, fURL, addCandidate)
+				e.discoverFeed(fetchCtx, fURL, addCandidate)
 			}
 		} else {
 			primaryFetchErr = entryErr
@@ -310,9 +318,9 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 		}
 
 		// Tier 2: same-host archive pagination crawl when sitemap yielded few articles.
-		if activeCount < 5 {
+		if fetchCtx.Err() == nil && activeCount < 5 {
 			seeds := []string{canonEntry, baseOrigin + "/archives", baseOrigin + "/archive", baseOrigin + "/posts", baseOrigin + "/blog", baseOrigin + "/articles"}
-			e.crawlArchives(ctx, seeds, host, addCandidate)
+			e.crawlArchives(fetchCtx, seeds, host, addCandidate)
 		}
 	}
 
@@ -442,6 +450,8 @@ func (e *Engine) Commit(ctx context.Context, batchID string, req CommitRequest) 
 
 	var res CommitResult
 	res.SiteID = updatedSite.ID
+	var enqueueItems []queue.EnqueueItem
+	var enqueuedIDs, excludedIDs []int64
 	for _, c := range view.Candidates {
 		if c.Decision == "already_archived" || c.Decision == "enqueued" {
 			res.SkippedCount++
@@ -462,18 +472,31 @@ func (e *Engine) Commit(ctx context.Context, batchID string, req CommitRequest) 
 			matched = false
 		}
 		if !matched {
-			_ = e.metaDB.UpdateDiscoveryCandidateDecision(ctx, c.ID, "excluded")
+			excludedIDs = append(excludedIDs, c.ID)
 			res.SkippedCount++
 			continue
 		}
-		if _, err := e.scheduler.Enqueue(ctx, "capture_static", c.CanonicalURL, updatedSite.ID, "", queue.PrioritySiteHarvest); err != nil {
-			e.logger.Warn("enqueue discovered article failed", "url", logging.RedactURL(c.CanonicalURL), "err", err)
-			res.SkippedCount++
-			continue
-		}
-		_ = e.metaDB.UpdateDiscoveryCandidateDecision(ctx, c.ID, "enqueued")
-		res.EnqueuedCount++
+		enqueueItems = append(enqueueItems, queue.EnqueueItem{
+			JobType:   "capture_static",
+			TargetURL: c.CanonicalURL,
+			SiteID:    updatedSite.ID,
+			Priority:  queue.PrioritySiteHarvest,
+		})
+		enqueuedIDs = append(enqueuedIDs, c.ID)
 	}
+	inserted := 0
+	if len(enqueueItems) > 0 {
+		var enqErr error
+		inserted, enqErr = e.scheduler.EnqueueBatch(ctx, enqueueItems)
+		if enqErr != nil {
+			return CommitResult{}, fmt.Errorf("batch enqueue discovered articles: %w", enqErr)
+		}
+	}
+	if err := e.metaDB.BatchUpdateDiscoveryCandidateDecisions(ctx, enqueuedIDs, excludedIDs); err != nil {
+		e.logger.Warn("batch update discovery candidate decisions failed", "batch_id", batchID, "err", err)
+	}
+	res.EnqueuedCount = inserted
+	res.SkippedCount += len(enqueuedIDs) - inserted
 	return res, nil
 }
 
@@ -659,7 +682,7 @@ type urlSetXML struct {
 }
 
 func (e *Engine) walkSitemap(ctx context.Context, smURL, targetHost string, depth int, visited map[string]bool, add func(string, string, string)) {
-	if depth > maxSitemapDepth || len(visited) >= maxSitemapFetches {
+	if ctx.Err() != nil || depth > maxSitemapDepth || len(visited) >= maxSitemapFetches {
 		return
 	}
 	canonSM, smHost, err := capture.CanonicalizeURL(smURL)
@@ -729,6 +752,9 @@ func (e *Engine) crawlArchives(ctx context.Context, seeds []string, targetHost s
 	}
 	visits := 0
 	for len(q) > 0 && visits < maxPaginationVisits {
+		if ctx.Err() != nil {
+			return
+		}
 		cur := q[0]
 		q = q[1:]
 		if cur.depth > maxArchiveDepth {
@@ -783,6 +809,8 @@ func (e *Engine) tryCacheFavicon(ctx context.Context, siteID, pageHTML, pageURL,
 	if e.mediaStore == nil {
 		return
 	}
+	favCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	favURL := findFaviconURL(pageHTML, pageURL)
 	if favURL == "" {
 		favURL = baseOrigin + "/favicon.ico"
@@ -791,15 +819,15 @@ func (e *Engine) tryCacheFavicon(ctx context.Context, siteID, pageHTML, pageURL,
 	if err != nil {
 		return
 	}
-	raw, ct, err := e.fetchRaw(ctx, canon, 1<<20)
+	raw, ct, err := e.fetchRaw(favCtx, canon, 1<<20)
 	if err != nil || len(raw) == 0 {
 		return
 	}
-	blob, _, err := e.mediaStore.Ingest(ctx, raw, ct, canon)
+	blob, _, err := e.mediaStore.Ingest(favCtx, raw, ct, canon)
 	if err != nil {
 		return
 	}
-	if err := e.metaDB.UpdateSiteFavicon(ctx, siteID, blob.SHA256); err != nil {
+	if err := e.metaDB.UpdateSiteFavicon(favCtx, siteID, blob.SHA256); err != nil {
 		e.logger.Warn("save favicon sha failed", "site_id", siteID, "err", err)
 	}
 }
@@ -940,6 +968,9 @@ func (e *Engine) discoverEntryPageMeta(ctx context.Context, siteID, entryURL, ba
 	visits := 0
 	var firstTitle, firstHTML string
 	for len(q) > 0 && visits < maxPaginationVisits {
+		if ctx.Err() != nil {
+			break
+		}
 		cur := q[0]
 		q = q[1:]
 		if cur.depth > maxArchiveDepth {

@@ -12,7 +12,7 @@
   <meta name="theme-color" content="#0f1419" media="(prefers-color-scheme: dark)">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="芸阁">
-  <script>(function(){try{if(localStorage.getItem("yunge_theme")==="dark"){document.documentElement.setAttribute("data-theme","dark");}var lv=localStorage.getItem("yunge_list_view");if(lv==="compact"||lv==="card"){document.documentElement.setAttribute("data-list-view",lv);}}catch(e){}})();</script>
+  <script>(function(){try{if(localStorage.getItem("yunge_theme")==="dark"){document.documentElement.setAttribute("data-theme","dark");}var lv=localStorage.getItem("yunge_list_view");if(lv==="compact"||lv==="card"){document.documentElement.setAttribute("data-list-view",lv);}var sw=parseInt(localStorage.getItem("yunge_sidebar_width")||"",10);if(sw>=200&&sw<=480){document.documentElement.style.setProperty("--sidebar-width",sw+"px");}}catch(e){}})();</script>
   <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
@@ -59,10 +59,6 @@
           <span>星标精选</span>
           <span class="nav-count">{{.Sidebar.Counts.Starred}}</span>
         </a>
-        <a class="nav-item {{if eq .Sidebar.ActiveView "unread"}}active{{end}}" href="/?view=unread">
-          <span>待阅读</span>
-          <span class="nav-count">{{.Sidebar.Counts.Unread}}</span>
-        </a>
         <a class="nav-item {{if eq .Sidebar.ActiveView "origin_dead"}}active{{end}}" href="/?view=origin_dead">
           <span>原站已失联</span>
           <span class="nav-count">{{.Sidebar.Counts.OriginDead}}</span>
@@ -88,7 +84,7 @@
         <details class="group-details" open>
           <summary>{{if .Group.Icon}}{{.Group.Icon}} {{end}}{{.Group.Name}}</summary>
           {{range .Sites}}
-          <a class="nav-item {{if eq $.Sidebar.ActiveSiteID .ID}}active{{end}}" href="/sites/{{.ID}}">
+          <a class="nav-item {{if eq $.Sidebar.ActiveSiteID .ID}}active{{end}}" href="/sites/{{.ID}}" title="{{.Title}}">
             <span class="nav-item-label">
               {{if .FaviconBlobSHA256}}<img class="site-fav" src="/api/v1/sites/{{.ID}}/favicon" alt="">{{else}}<span class="site-avatar">{{siteInitial .Title}}</span>{{end}}<span class="nav-item-text">{{.Title}}</span>
               {{if gt .OriginDeadCount 0}}<span class="badge badge-danger" style="font-size:10px; margin-left:4px;">失联</span>{{end}}
@@ -99,7 +95,7 @@
         </details>
         {{end}}
         {{range .Sidebar.UngroupedSites}}
-        <a class="nav-item {{if eq $.Sidebar.ActiveSiteID .ID}}active{{end}}" href="/sites/{{.ID}}">
+        <a class="nav-item {{if eq $.Sidebar.ActiveSiteID .ID}}active{{end}}" href="/sites/{{.ID}}" title="{{.Title}}">
           <span class="nav-item-label">
             {{if .FaviconBlobSHA256}}<img class="site-fav" src="/api/v1/sites/{{.ID}}/favicon" alt="">{{else}}<span class="site-avatar">{{siteInitial .Title}}</span>{{end}}<span class="nav-item-text">{{.Title}}</span>
             {{if gt .OriginDeadCount 0}}<span class="badge badge-danger" style="font-size:10px; margin-left:4px;">失联</span>{{end}}
@@ -150,6 +146,7 @@
           <span>书签导入</span>
         </a>
       </div>
+      <div id="sidebar-resizer" class="sidebar-resizer" role="separator" aria-orientation="vertical" aria-label="拖动调整侧边栏宽度" title="拖动调整宽度，双击恢复默认"></div>
     </aside>
 
     <main class="main-pane">

@@ -316,7 +316,7 @@ func (h *Handler) CommitDiscoveryBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if h.runner != nil && res.EnqueuedCount > 0 {
-		h.runner.NotifyJob()
+		h.runner.NotifyAllJobs()
 	}
 	writeJSON(w, http.StatusAccepted, res)
 }
@@ -1586,6 +1586,31 @@ func (h *Handler) RetryDeadJobs(w http.ResponseWriter, r *http.Request) {
 		h.runner.NotifyJob()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"retried": n, "host": host})
+}
+
+// PauseJobs handles POST /api/v1/jobs/pause persisting paused=true and stopping new claims.
+func (h *Handler) PauseJobs(w http.ResponseWriter, r *http.Request) {
+	if err := h.scheduler.SetPaused(r.Context(), true); err != nil {
+		h.logger.Error("pause queue failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to pause queue")
+		return
+	}
+	h.logger.Info("crawl queue paused")
+	writeJSON(w, http.StatusOK, map[string]any{"paused": true})
+}
+
+// ResumeJobs handles POST /api/v1/jobs/resume persisting paused=false and waking all workers.
+func (h *Handler) ResumeJobs(w http.ResponseWriter, r *http.Request) {
+	if err := h.scheduler.SetPaused(r.Context(), false); err != nil {
+		h.logger.Error("resume queue failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to resume queue")
+		return
+	}
+	if h.runner != nil {
+		h.runner.NotifyAllJobs()
+	}
+	h.logger.Info("crawl queue resumed")
+	writeJSON(w, http.StatusOK, map[string]any{"paused": false})
 }
 
 // ClearFinishedJobs handles POST /api/v1/jobs/clear-finished.

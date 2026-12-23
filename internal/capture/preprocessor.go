@@ -18,10 +18,11 @@ type FormulaToken struct {
 	Display bool
 }
 
-// PreprocessResult holds the normalized DOM string and rescued formula tokens.
+// PreprocessResult holds the normalized DOM string and rescued formula/task tokens.
 type PreprocessResult struct {
-	HTML     string
-	Formulas []FormulaToken
+	HTML           string
+	Formulas       []FormulaToken
+	HasTaskMarkers bool
 }
 
 var (
@@ -174,6 +175,46 @@ func PreprocessHTML(rawHTML string, baseURL string) (PreprocessResult, error) {
 		}
 	})
 
+	// 3c. Preserve GFM task list checkboxes before trafilatura/sanitizer strip <input>.
+	hasTaskMarkers := false
+	doc.Find(`li input[type="checkbox"]`).Each(func(_ int, cb *goquery.Selection) {
+		if !isLeadingTaskCheckbox(cb) {
+			return
+		}
+		hasTaskMarkers = true
+		_, checked := cb.Attr("checked")
+		if checked {
+			cb.ReplaceWithHtml(taskDoneToken + " ")
+		} else {
+			cb.ReplaceWithHtml(taskTodoToken + " ")
+		}
+	})
+
+	// 3d. Fold plain-text <figcaption> into empty/generic img alt so figure captions survive conversion.
+	doc.Find("figure").Each(func(_ int, fig *goquery.Selection) {
+		if fig.HasClass("highlight") {
+			return
+		}
+		imgs := fig.Find("img")
+		caps := fig.Find("figcaption")
+		if imgs.Length() != 1 || caps.Length() != 1 {
+			return
+		}
+		capSel := caps.First()
+		if capSel.Find("a").Length() > 0 {
+			return
+		}
+		capText := strings.Join(strings.Fields(capSel.Text()), " ")
+		if capText == "" {
+			return
+		}
+		img := imgs.First()
+		if isGenericAlt(img.AttrOr("alt", "")) {
+			img.SetAttr("alt", capText)
+			capSel.Remove()
+		}
+	})
+
 	// 4. Denoise code blocks: unwrap Hexo highlight tables, remove line numbers & copy buttons.
 	doc.Find("button.copy, .copy-btn, .copy-code-button, .code-copy, .highlight-copy-btn").Remove()
 	doc.Find("figure.highlight").Each(func(_ int, fig *goquery.Selection) {
@@ -208,6 +249,10 @@ func PreprocessHTML(rawHTML string, baseURL string) (PreprocessResult, error) {
 			if lang == "" {
 				lang = detectLangFromDataAttrs(code, pre, pre.Parent())
 			}
+			// Preserve explicit <br> and line-wrapper elements before trafilatura or html-to-markdown runs.
+			if hasStructuredCodeLines(code) {
+				code.SetHtml(html.EscapeString(extractCodeText(code)))
+			}
 			if lang != "" {
 				code.SetAttr("class", "language-"+lang)
 			}
@@ -223,7 +268,7 @@ func PreprocessHTML(rawHTML string, baseURL string) (PreprocessResult, error) {
 		if lang != "" {
 			cls = ` class="language-` + html.EscapeString(lang) + `"`
 		}
-		pre.SetHtml(`<code` + cls + `>` + html.EscapeString(pre.Text()) + `</code>`)
+		pre.SetHtml(`<code` + cls + `>` + html.EscapeString(extractCodeText(pre)) + `</code>`)
 	})
 
 	rendered, err := doc.Html()
@@ -231,8 +276,9 @@ func PreprocessHTML(rawHTML string, baseURL string) (PreprocessResult, error) {
 		return PreprocessResult{}, fmt.Errorf("render preprocessed html: %w", err)
 	}
 	return PreprocessResult{
-		HTML:     rendered,
-		Formulas: formulas,
+		HTML:           rendered,
+		Formulas:       formulas,
+		HasTaskMarkers: hasTaskMarkers,
 	}, nil
 }
 
@@ -264,16 +310,147 @@ func RestoreFormulasHTML(htmlStr string, formulas []FormulaToken) string {
 	return out
 }
 
+const (
+	taskDoneToken = "YUNGETASKDONEEND"
+	taskTodoToken = "YUNGETASKTODOEND"
+)
+
+// RestoreTaskMarkersMD replaces task list sentinel tokens with GFM checkbox syntax.
+func RestoreTaskMarkersMD(md string) string {
+	out := strings.ReplaceAll(md, taskDoneToken, "[x]")
+	out = strings.ReplaceAll(out, taskTodoToken, "[ ]")
+	return out
+}
+
+// RestoreTaskMarkersHTML replaces task list sentinel tokens with Unicode ballot symbols for clean.html.
+func RestoreTaskMarkersHTML(htmlStr string) string {
+	out := strings.ReplaceAll(htmlStr, taskDoneToken, "☑")
+	out = strings.ReplaceAll(out, taskTodoToken, "☐")
+	return out
+}
+
+func isLeadingTaskCheckbox(cb *goquery.Selection) bool {
+	if len(cb.Nodes) == 0 {
+		return false
+	}
+	node := cb.Nodes[0]
+	parent := node.Parent
+	if parent == nil {
+		return false
+	}
+	isFirstSignificant := func(target *html.Node) bool {
+		for prev := target.PrevSibling; prev != nil; prev = prev.PrevSibling {
+			if prev.Type == html.TextNode && strings.TrimSpace(prev.Data) == "" {
+				continue
+			}
+			return false
+		}
+		return true
+	}
+	if parent.Type == html.ElementNode && strings.EqualFold(parent.Data, "li") {
+		return isFirstSignificant(node)
+	}
+	if parent.Type == html.ElementNode && strings.EqualFold(parent.Data, "p") &&
+		parent.Parent != nil && parent.Parent.Type == html.ElementNode && strings.EqualFold(parent.Parent.Data, "li") {
+		return isFirstSignificant(node) && isFirstSignificant(parent)
+	}
+	return false
+}
+
+func isGenericAlt(alt string) bool {
+	s := strings.ToLower(strings.TrimSpace(alt))
+	switch s {
+	case "", "image", "img", "picture", "photo", "figure", "pic":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasStructuredCodeLines(sel *goquery.Selection) bool {
+	return sel.Find("br, span.line, span.cl, div, p").Length() > 0
+}
+
 func extractCodeLines(pre *goquery.Selection) string {
+	// Prefer span.line exclusively so nested span.line > span.cl does not duplicate lines.
 	lines := pre.Find("span.line")
+	if lines.Length() == 0 {
+		lines = pre.Find("span.cl")
+	}
 	if lines.Length() > 0 {
 		parts := make([]string, 0, lines.Length())
 		lines.Each(func(_ int, s *goquery.Selection) {
-			parts = append(parts, s.Text())
+			parts = append(parts, strings.TrimSuffix(extractCodeText(s), "\n"))
 		})
 		return strings.Join(parts, "\n")
 	}
-	return pre.Text()
+	return extractCodeText(pre)
+}
+
+func extractCodeText(sel *goquery.Selection) string {
+	if sel == nil || sel.Length() == 0 {
+		return ""
+	}
+	var b strings.Builder
+	var ensureNewline = func() {
+		if b.Len() > 0 && !strings.HasSuffix(b.String(), "\n") {
+			b.WriteByte('\n')
+		}
+	}
+	var isLineWrapper = func(n *html.Node) bool {
+		if n.Type != html.ElementNode {
+			return false
+		}
+		tag := strings.ToLower(n.Data)
+		if tag == "div" || tag == "p" {
+			return true
+		}
+		if tag == "span" {
+			for _, a := range n.Attr {
+				if strings.EqualFold(a.Key, "class") {
+					for _, cls := range strings.Fields(strings.ToLower(a.Val)) {
+						if cls == "line" || cls == "cl" {
+							return true
+						}
+					}
+				}
+			}
+		}
+		return false
+	}
+	var walk func(n *html.Node)
+	walk = func(n *html.Node) {
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			switch c.Type {
+			case html.TextNode:
+				b.WriteString(strings.ReplaceAll(c.Data, "\r\n", "\n"))
+			case html.ElementNode:
+				tag := strings.ToLower(c.Data)
+				if tag == "br" {
+					b.WriteByte('\n')
+					continue
+				}
+				if tag == "script" || tag == "style" {
+					continue
+				}
+				if isLineWrapper(c) {
+					ensureNewline()
+					before := b.Len()
+					walk(c)
+					if b.Len() == before {
+						// Preserve explicit empty line wrappers (e.g. <div class="line"></div>).
+						b.WriteByte('\n')
+					} else {
+						ensureNewline()
+					}
+					continue
+				}
+				walk(c)
+			}
+		}
+	}
+	walk(sel.Nodes[0])
+	return strings.TrimSuffix(b.String(), "\n")
 }
 
 func pickBestImageURL(img *goquery.Selection) string {

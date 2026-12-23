@@ -2092,6 +2092,34 @@ func nullIfEmpty(s string) any {
 	return s
 }
 
+// GetSetting reads a persistent key-value setting from app_settings.
+func (d *DB) GetSetting(ctx context.Context, key string) (string, bool, error) {
+	var val string
+	err := d.read.QueryRowContext(ctx, `SELECT value FROM app_settings WHERE key = ?`, key).Scan(&val)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("get setting %q: %w", key, err)
+	}
+	return val, true, nil
+}
+
+// SetSetting upserts a persistent key-value setting into app_settings.
+func (d *DB) SetSetting(ctx context.Context, key, value string) error {
+	now := NowRFC3339()
+	if _, err := d.write.ExecContext(
+		ctx,
+		`INSERT INTO app_settings (key, value, updated_at)
+		 VALUES (?, ?, ?)
+		 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+		key, value, now,
+	); err != nil {
+		return fmt.Errorf("set setting %q: %w", key, err)
+	}
+	return nil
+}
+
 func escapeLike(s string) string {
 	s = strings.ReplaceAll(s, `\`, `\\`)
 	s = strings.ReplaceAll(s, `%`, `\%`)

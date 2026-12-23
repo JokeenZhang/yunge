@@ -5,10 +5,13 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand"
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yunge-org/yunge/internal/db/meta"
@@ -28,20 +31,63 @@ const (
 	DefaultLeaseDuration = 120 * time.Second
 	// DoneRetentionDays controls how long finished jobs remain in crawl_jobs.
 	DoneRetentionDays = 7
+
+	settingQueuePaused = "queue_paused"
 )
+
+// EnqueueItem describes a single job entry passed to EnqueueBatch.
+type EnqueueItem struct {
+	JobType   string
+	TargetURL string
+	SiteID    string
+	ArticleID string
+	Priority  int
+}
 
 // Scheduler manages persistent crawl_jobs and per-host concurrency=1 rate limits.
 type Scheduler struct {
-	metaDB *meta.DB
-	nowFn  func() time.Time
+	metaDB  *meta.DB
+	nowFn   func() time.Time
+	paused  atomic.Bool
+	pauseMu sync.Mutex
 }
 
-// NewScheduler creates a queue scheduler backed by metaDB.
+// NewScheduler creates a queue scheduler backed by metaDB and restores persisted pause state.
 func NewScheduler(metaDB *meta.DB) *Scheduler {
-	return &Scheduler{
+	s := &Scheduler{
 		metaDB: metaDB,
 		nowFn:  func() time.Time { return time.Now().UTC() },
 	}
+	if metaDB != nil {
+		val, ok, err := metaDB.GetSetting(context.Background(), settingQueuePaused)
+		if err != nil {
+			slog.Warn("failed reading persisted queue_paused setting; defaulting to running", "err", err)
+		} else if ok && val == "1" {
+			s.paused.Store(true)
+		}
+	}
+	return s
+}
+
+// IsPaused reports whether claiming new jobs is currently paused.
+func (s *Scheduler) IsPaused() bool {
+	return s.paused.Load()
+}
+
+// SetPaused persists and updates the queue pause flag atomically under pauseMu
+// so concurrent toggles never diverge from app_settings.
+func (s *Scheduler) SetPaused(ctx context.Context, paused bool) error {
+	s.pauseMu.Lock()
+	defer s.pauseMu.Unlock()
+	val := "0"
+	if paused {
+		val = "1"
+	}
+	if err := s.metaDB.SetSetting(ctx, settingQueuePaused, val); err != nil {
+		return err
+	}
+	s.paused.Store(paused)
+	return nil
 }
 
 // ErrLeaseLost is returned when Complete/Fail is called by a worker that no longer owns the job lease.
@@ -102,6 +148,139 @@ func (s *Scheduler) Enqueue(ctx context.Context, jobType, targetURL, siteID, art
 	return s.GetJob(ctx, id)
 }
 
+// EnqueueBatch validates, deduplicates, and inserts multiple crawl jobs in a single
+// write transaction using chunked active-duplicate lookups and a prepared statement.
+// It returns the count of newly inserted jobs.
+func (s *Scheduler) EnqueueBatch(ctx context.Context, items []EnqueueItem) (int, error) {
+	if len(items) == 0 {
+		return 0, nil
+	}
+	type preparedItem struct {
+		jobType   string
+		targetURL string
+		host      string
+		siteID    string
+		articleID string
+		priority  int
+	}
+	dedup := make(map[string]struct{}, len(items))
+	valid := make([]preparedItem, 0, len(items))
+	byType := make(map[string][]string)
+
+	for _, it := range items {
+		trimmed := strings.TrimSpace(it.TargetURL)
+		u, err := url.Parse(trimmed)
+		if err != nil || u.Host == "" {
+			continue
+		}
+		jt := strings.TrimSpace(it.JobType)
+		if jt == "" {
+			jt = "capture_static"
+		}
+		key := jt + "\x00" + trimmed
+		if _, dup := dedup[key]; dup {
+			continue
+		}
+		dedup[key] = struct{}{}
+		prio := it.Priority
+		if prio <= 0 {
+			prio = PriorityManual
+		}
+		valid = append(valid, preparedItem{
+			jobType:   jt,
+			targetURL: trimmed,
+			host:      strings.ToLower(u.Hostname()),
+			siteID:    it.SiteID,
+			articleID: it.ArticleID,
+			priority:  prio,
+		})
+		byType[jt] = append(byType[jt], trimmed)
+	}
+	if len(valid) == 0 {
+		return 0, nil
+	}
+
+	nowStr := s.nowFn().Format(time.RFC3339Nano)
+	tx, err := s.metaDB.WritePool().BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("begin batch enqueue tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Query existing active jobs in chunks of 200 per job_type to stay well below SQLite variable limits.
+	activeKeys := make(map[string]struct{})
+	const chunk = 200
+	for jt, urls := range byType {
+		for i := 0; i < len(urls); i += chunk {
+			end := i + chunk
+			if end > len(urls) {
+				end = len(urls)
+			}
+			sub := urls[i:end]
+			ph := strings.Repeat("?,", len(sub))
+			ph = ph[:len(ph)-1]
+			args := make([]any, 0, len(sub)+1)
+			args = append(args, jt)
+			for _, u := range sub {
+				args = append(args, u)
+			}
+			rows, err := tx.QueryContext(
+				ctx,
+				`SELECT target_url FROM crawl_jobs
+				 WHERE job_type = ? AND status IN ('queued', 'running', 'retrying')
+				   AND target_url IN (`+ph+`)`,
+				args...,
+			)
+			if err != nil {
+				return 0, fmt.Errorf("check active batch duplicates: %w", err)
+			}
+			for rows.Next() {
+				var existingURL string
+				if err := rows.Scan(&existingURL); err != nil {
+					_ = rows.Close()
+					return 0, fmt.Errorf("scan active duplicate url: %w", err)
+				}
+				activeKeys[jt+"\x00"+existingURL] = struct{}{}
+			}
+			_ = rows.Close()
+			if err := rows.Err(); err != nil {
+				return 0, fmt.Errorf("iterate active duplicate urls: %w", err)
+			}
+		}
+	}
+
+	stmt, err := tx.PrepareContext(
+		ctx,
+		`INSERT INTO crawl_jobs (
+			job_type, article_id, site_id, target_url, target_host,
+			priority, status, attempt, max_attempts, run_after, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, 'queued', 0, 3, ?, ?)`,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("prepare batch enqueue insert: %w", err)
+	}
+	defer func() { _ = stmt.Close() }()
+
+	inserted := 0
+	for _, it := range valid {
+		if _, exists := activeKeys[it.jobType+"\x00"+it.targetURL]; exists {
+			continue
+		}
+		if _, err := stmt.ExecContext(
+			ctx,
+			it.jobType, nullStr(it.articleID), nullStr(it.siteID), it.targetURL, it.host,
+			it.priority, nowStr, nowStr,
+		); err != nil {
+			return 0, fmt.Errorf("batch enqueue insert: %w", err)
+		}
+		inserted++
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit batch enqueue tx: %w", err)
+	}
+	return inserted, nil
+}
+
 // RenewLease extends lease_expires_at only if workerID still owns the running job.
 func (s *Scheduler) RenewLease(ctx context.Context, jobID int64, workerID string) error {
 	leaseStr := s.nowFn().Add(DefaultLeaseDuration).Format(time.RFC3339Nano)
@@ -120,8 +299,11 @@ func (s *Scheduler) RenewLease(ctx context.Context, jobID int64, workerID string
 }
 
 // Claim atomically selects the highest-priority runnable job whose host currently
-// has in_flight = 0 and next_allowed_at <= now. Returns nil, nil when idle.
+// has in_flight = 0 and next_allowed_at <= now. Returns nil, nil when idle or paused.
 func (s *Scheduler) Claim(ctx context.Context, workerID string) (*meta.CrawlJob, error) {
+	if s.paused.Load() {
+		return nil, nil
+	}
 	now := s.nowFn()
 	nowStr := now.Format(time.RFC3339Nano)
 	leaseStr := now.Add(DefaultLeaseDuration).Format(time.RFC3339Nano)
@@ -156,6 +338,11 @@ LIMIT 1`
 	}
 	if err != nil {
 		return nil, fmt.Errorf("select runnable job: %w", err)
+	}
+
+	// Re-check pause flag right before claiming to narrow the race with SetPaused(true).
+	if s.paused.Load() {
+		return nil, nil
 	}
 
 	job.Attempt++
@@ -313,6 +500,56 @@ func (s *Scheduler) Fail(ctx context.Context, job meta.CrawlJob, httpStatus int,
 		}
 	}
 	return tx.Commit()
+}
+
+// RecoverAllRunningOnStartup immediately reclaims all running jobs left behind by a
+// previous process instance and releases every stale host in_flight lock.
+// Call this once at startup before launching worker goroutines.
+func (s *Scheduler) RecoverAllRunningOnStartup(ctx context.Context) (int64, error) {
+	nowStr := s.nowFn().Format(time.RFC3339Nano)
+	tx, err := s.metaDB.WritePool().BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	deadRes, err := tx.ExecContext(
+		ctx,
+		`UPDATE crawl_jobs
+		 SET status = 'dead_letter', locked_by = NULL, lease_expires_at = NULL, finished_at = ?,
+		     last_error = CASE WHEN last_error = '' THEN 'interrupted by restart after max attempts' ELSE last_error END
+		 WHERE status = 'running' AND attempt >= max_attempts`,
+		nowStr,
+	)
+	if err != nil {
+		return 0, err
+	}
+	deadN, _ := deadRes.RowsAffected()
+
+	retryRes, err := tx.ExecContext(
+		ctx,
+		`UPDATE crawl_jobs
+		 SET status = 'retrying', run_after = ?, locked_by = NULL, lease_expires_at = NULL,
+		     last_error = CASE WHEN last_error = '' THEN 'interrupted by restart, requeued' ELSE last_error END
+		 WHERE status = 'running' AND attempt < max_attempts`,
+		nowStr,
+	)
+	if err != nil {
+		return 0, err
+	}
+	retryN, _ := retryRes.RowsAffected()
+
+	if _, err := tx.ExecContext(
+		ctx,
+		`UPDATE host_rate_limits SET in_flight = 0, updated_at = ? WHERE in_flight != 0`,
+		nowStr,
+	); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return deadN + retryN, nil
 }
 
 // RecoverStaleLeases reclaims jobs stuck in running state beyond lease_expires_at
@@ -506,6 +743,7 @@ type JobListPage struct {
 	TotalPages    int              `json:"total_pages"`
 	Counts        JobStatusCounts  `json:"counts"`
 	Hosts         []HostJobSummary `json:"hosts"`
+	Paused        bool             `json:"paused"`
 }
 
 var validJobStatuses = map[string]bool{
@@ -682,6 +920,7 @@ func (s *Scheduler) ListJobsPage(ctx context.Context, f JobFilter) (JobListPage,
 		Limit:  f.Limit,
 		Counts: counts,
 		Hosts:  hosts,
+		Paused: s.IsPaused(),
 	}
 
 	status := strings.TrimSpace(f.Status)

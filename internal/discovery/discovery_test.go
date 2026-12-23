@@ -64,6 +64,21 @@ func TestDiscoverSitemapGzipAndCommit(t *testing.T) {
 	if view.Total != 4 {
 		t.Fatalf("expected 4 candidates (3 posts + 1 tag), got %d", view.Total)
 	}
+	if view.PendingTotal != 3 || view.ArchivedTotal != 0 || view.ExcludedTotal != 1 || view.EnqueuedTotal != 0 {
+		t.Fatalf("unexpected discovery totals: pending=%d archived=%d excluded=%d enqueued=%d",
+			view.PendingTotal, view.ArchivedTotal, view.ExcludedTotal, view.EnqueuedTotal)
+	}
+	for _, cl := range view.Clusters {
+		if cl.PathPrefix == "/tags/" {
+			if !cl.IsDefaultExcluded || cl.ActionableCount != 1 || cl.DefaultSelected {
+				t.Fatalf("unexpected excluded /tags/ cluster: %+v", cl)
+			}
+		} else if cl.PathPrefix == "/posts/" {
+			if cl.IsDefaultExcluded || cl.ActionableCount != 3 || !cl.DefaultSelected {
+				t.Fatalf("unexpected /posts/ cluster: %+v", cl)
+			}
+		}
+	}
 
 	grp, err := metaDB.CreateSiteGroup(context.Background(), "Go Blogs", "🐹", 1)
 	if err != nil {
@@ -334,5 +349,59 @@ func TestDiscoveryTransientEOFRetry(t *testing.T) {
 	}
 	if calls != 2 || view.Total != 2 {
 		t.Fatalf("expected 2 HTTP calls and 2 candidates, got calls=%d total=%d", calls, view.Total)
+	}
+}
+
+func TestDiscoveryLargeBatchInsertAndCommit(t *testing.T) {
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/sitemap.xml":
+			var buf bytes.Buffer
+			buf.WriteString(`<?xml version="1.0"?><urlset>`)
+			for i := 0; i < 260; i++ {
+				buf.WriteString(`<url><loc>` + srvURL + `/posts/item-` + formatInt(i) + `</loc></url>`)
+			}
+			buf.WriteString(`</urlset>`)
+			_, _ = w.Write(buf.Bytes())
+		case "/":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><head><title>Large Blog</title></head><body>ok</body></html>`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	dir := t.TempDir()
+	metaDB, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+	sched := queue.NewScheduler(metaDB)
+	eng := NewEngine(metaDB, nil, sched, filepath.Join(dir, "vault"), "YungeTest/1.0", nil)
+	eng.SetHTTPClient(srv.Client())
+
+	view, err := eng.Discover(context.Background(), srv.URL)
+	if err != nil {
+		t.Fatalf("discover large batch: %v", err)
+	}
+	if view.Total != 260 {
+		t.Fatalf("expected 260 candidates, got %d", view.Total)
+	}
+	res, err := eng.Commit(context.Background(), view.BatchID, CommitRequest{
+		SelectedPrefixes: []string{"/posts/"},
+	})
+	if err != nil {
+		t.Fatalf("commit large batch: %v", err)
+	}
+	if res.EnqueuedCount != 260 || res.SkippedCount != 0 {
+		t.Fatalf("unexpected large commit result: %+v", res)
+	}
+	counts, err := sched.GetJobStatusCounts(context.Background())
+	if err != nil || counts.Queued != 260 {
+		t.Fatalf("expected 260 queued jobs, got %+v err=%v", counts, err)
 	}
 }

@@ -180,6 +180,8 @@ func New(
 	mux.Handle("DELETE /api/v1/collections/{id}/articles/{article_id}", s.requireAPIAuth(http.HandlerFunc(apiH.RemoveArticleFromCollection)))
 
 	mux.Handle("GET /api/v1/jobs", s.requireAPIAuth(http.HandlerFunc(apiH.ListJobs)))
+	mux.Handle("POST /api/v1/jobs/pause", s.requireAPIAuth(http.HandlerFunc(apiH.PauseJobs)))
+	mux.Handle("POST /api/v1/jobs/resume", s.requireAPIAuth(http.HandlerFunc(apiH.ResumeJobs)))
 	mux.Handle("POST /api/v1/jobs/{id}/retry", s.requireAPIAuth(http.HandlerFunc(apiH.RetryJob)))
 	mux.Handle("POST /api/v1/jobs/{id}/cancel", s.requireAPIAuth(http.HandlerFunc(apiH.CancelJob)))
 	mux.Handle("POST /api/v1/jobs/cancel-queued", s.requireAPIAuth(http.HandlerFunc(apiH.CancelQueuedJobs)))
@@ -212,6 +214,8 @@ func New(
 	mux.Handle("POST /import/bookmarks", s.requireUIAuth(http.HandlerFunc(uiH.ImportBookmarksSubmit)))
 	mux.Handle("POST /import/linkding", s.requireUIAuth(http.HandlerFunc(uiH.ImportLinkdingSubmit)))
 	mux.Handle("GET /jobs", s.requireUIAuth(http.HandlerFunc(uiH.JobsPage)))
+	mux.Handle("POST /jobs/pause", s.requireUIAuth(http.HandlerFunc(uiH.PauseJobsSubmit)))
+	mux.Handle("POST /jobs/resume", s.requireUIAuth(http.HandlerFunc(uiH.ResumeJobsSubmit)))
 	mux.Handle("POST /jobs/{id}/retry", s.requireUIAuth(http.HandlerFunc(uiH.RetryJobSubmit)))
 	mux.Handle("POST /jobs/{id}/cancel", s.requireUIAuth(http.HandlerFunc(uiH.CancelJobSubmit)))
 	mux.Handle("POST /jobs/cancel-queued", s.requireUIAuth(http.HandlerFunc(uiH.CancelQueuedSubmit)))

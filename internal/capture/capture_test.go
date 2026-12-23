@@ -829,6 +829,11 @@ func TestTriageAffLinkAndWatchEngineGuardsAndColdRestore(t *testing.T) {
 	p.SetHTTPClient(srv.Client())
 	ctx := context.Background()
 
+	// Enable promo combo rule explicitly since it is disabled by default to reduce false positives.
+	comboOn := true
+	if _, err := metaDB.UpdateTriageRule(ctx, "builtin-sponsored-promo-combo", meta.TriageRulePatch{Enabled: &comboOn}); err != nil {
+		t.Fatalf("enable promo combo rule: %v", err)
+	}
 	// Capture-time triage evaluates Markdown body so href="?aff=123" matches builtin promo combo rule (P2 #6).
 	affRes, err := p.CaptureURL(ctx, srv.URL+"/promo-aff", "manual", "aff1")
 	if err != nil {
@@ -973,4 +978,176 @@ func TestTriageAffLinkAndWatchEngineGuardsAndColdRestore(t *testing.T) {
 		_, _ = p.CaptureURL(ctx, srv.URL+"/watched-race", "manual", "rc2")
 	}()
 	wg.Wait()
+}
+
+func TestSyntaxAdaptationTrafilaturaCodeTablesAndRichElements(t *testing.T) {
+	ctx := context.Background()
+
+	// B1 & B2 regression: no custom content_selector (forces go-trafilatura fallback).
+	rawHTML := `<html><head><title>语法适配回归</title></head><body><article>
+		<p>当背景信息较多时，务必用 XML 标签包裹，避免 AI 混淆指令，下面是足够长的引导段落以通过内容质量检查阈值。` + strings.Repeat("这是正文补充说明内容，确保提取器识别为主体文章。", 6) + `</p>
+		<pre><code class="language-xml">&lt;background&gt;
+  &lt;news&gt;「付费新闻」&lt;/news&gt;
+  &lt;article&gt;「付费文章」&lt;/article&gt;
+&lt;/background&gt;</code></pre>
+		<p>带 br 换行的代码块：</p>
+		<pre class="language-go"><code>package main<br>func main() {<br>  println("ok")<br>}</code></pre>
+		<p>标准带表头表格：</p>
+		<table>
+			<thead><tr><th>芯片</th><th>性能核</th><th>带宽</th></tr></thead>
+			<tbody>
+				<tr><td>M1</td><td>4</td><td>70 GB/s</td></tr>
+				<tr><td>M1 Pro</td><td>8</td><td>200 GB/s</td></tr>
+			</tbody>
+		</table>
+		<p>无 thead 的表格：</p>
+		<table>
+			<tr><td>键</td><td>值</td></tr>
+			<tr><td>alpha</td><td>1</td></tr>
+		</table>
+		<p>删除线测试：<del>旧方案</del> 与 <s>废弃选项</s>。</p>
+		<ul>
+			<li><input type="checkbox" checked disabled> 已完成任务</li>
+			<li><input type="checkbox"> 待办任务</li>
+		</ul>
+		<figure>
+			<img src="data:image/png;base64,iVBORw0KGgo=" alt="">
+			<figcaption>架构示意图说明文字</figcaption>
+		</figure>
+		<dl>
+			<dt>术语 A</dt>
+			<dd>术语 A 的解释内容</dd>
+		</dl>
+		<details>
+			<summary>点击展开详情</summary>
+			<p>隐藏详情正文内容。</p>
+		</details>
+	</article></body></html>`
+
+	pre, err := PreprocessHTML(rawHTML, "https://syntax.example.com/post")
+	if err != nil {
+		t.Fatalf("preprocess: %v", err)
+	}
+	ext, err := ExtractAndLocalize(ctx, pre, "https://syntax.example.com/post", meta.SiteConfig{}, nil, nil, "YungeTest/1.0", nil)
+	if err != nil {
+		t.Fatalf("extract (trafilatura path): %v", err)
+	}
+
+	// Verify fenced XML code block with intact newlines (B1).
+	for _, want := range []string{
+		"```xml\n<background>",
+		"<news>「付费新闻」</news>",
+		"</background>\n```",
+		"```go\npackage main\nfunc main()",
+	} {
+		if !strings.Contains(ext.ArticleMD, want) {
+			t.Errorf("article.md missing code block fragment %q:\n%s", want, ext.ArticleMD)
+		}
+	}
+
+	// Verify both tables converted to GFM pipe tables (B2), ignoring column padding spaces.
+	normLine := func(s string) string {
+		parts := strings.Split(s, "|")
+		for i, p := range parts {
+			parts[i] = strings.TrimSpace(p)
+		}
+		return strings.Join(parts, " | ")
+	}
+	var normLines []string
+	for _, ln := range strings.Split(ext.ArticleMD, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(ln), "|") {
+			normLines = append(normLines, strings.TrimSpace(normLine(ln)))
+		}
+	}
+	tableText := strings.Join(normLines, "\n")
+	for _, want := range []string{
+		"| 芯片 | 性能核 | 带宽 |",
+		"| M1 | 4 | 70 GB/s |",
+		"| M1 Pro | 8 | 200 GB/s |",
+		"| 键 | 值 |",
+		"| alpha | 1 |",
+	} {
+		if !strings.Contains(tableText, want) {
+			t.Errorf("article.md missing table row %q (normalized tables:\n%s)\nfull:\n%s", want, tableText, ext.ArticleMD)
+		}
+	}
+
+	// Verify strikethrough, task list, figcaption fallback, dl, and details.
+	for _, want := range []string{
+		"~~旧方案~~",
+		"~~废弃选项~~",
+		"[x] 已完成任务",
+		"[ ] 待办任务",
+		"**术语 A**",
+		"术语 A 的解释内容",
+		"**点击展开详情**",
+		"隐藏详情正文内容",
+	} {
+		if !strings.Contains(ext.ArticleMD, want) {
+			t.Errorf("article.md missing syntax fragment %q:\n%s", want, ext.ArticleMD)
+		}
+	}
+	// Ensure no raw sentinel tokens leak into markdown, plain text, excerpt, or clean.html.
+	for _, banned := range []string{"YUNGETASKDONEEND", "YUNGETASKTODOEND"} {
+		if strings.Contains(ext.ArticleMD, banned) || strings.Contains(ext.BodyText, banned) || strings.Contains(ext.Excerpt, banned) || strings.Contains(ext.CleanHTML, banned) {
+			t.Errorf("raw task sentinel %q leaked into output", banned)
+		}
+	}
+	if !strings.Contains(ext.CleanHTML, "☑") || !strings.Contains(ext.CleanHTML, "☐") {
+		t.Errorf("expected Unicode task symbols in clean.html:\n%s", ext.CleanHTML)
+	}
+
+	// Verify figcaption folded into empty img alt on ContentSelector path (when <figure> is preserved).
+	extSel, err := ExtractAndLocalize(ctx, pre, "https://syntax.example.com/post", meta.SiteConfig{ContentSelector: "article"}, nil, nil, "YungeTest/1.0", nil)
+	if err != nil {
+		t.Fatalf("extract (selector path): %v", err)
+	}
+	if !strings.Contains(extSel.ArticleMD, "![架构示意图说明文字]") {
+		t.Errorf("expected figcaption folded into image alt on selector path:\n%s", extSel.ArticleMD)
+	}
+
+	// Regression checks from independent review:
+	// 1) Inline <code> inside <li> must NOT become a fenced block.
+	// 2) Nested span.line > span.cl must NOT duplicate lines.
+	// 3) Empty line wrapper <div class="line"></div> must preserve blank line.
+	// 4) Literal task sentinel text with no checkboxes must stay untouched.
+	edgeHTML := `<html><head><title>边界回归</title></head><body><article>
+		<p>说明段落用于触发正常抽取并验证边界条件不会被误转换。` + strings.Repeat("补充正文内容确保完整抽取。", 12) + `</p>
+		<ul><li><code>--port</code></li><li><code>--host</code></li></ul>
+		<figure class="highlight go"><pre><code><span class="line"><span class="cl">a := 1</span></span><span class="line"><span class="cl">b := 2</span></span></code></pre></figure>
+		<pre><code><div class="line">first</div><div class="line"></div><div class="line">third</div></code></pre>
+		<p>字面量 YUNGETASKDONEEND 不应被替换。</p>
+	</article></body></html>`
+	edgePre, err := PreprocessHTML(edgeHTML, "https://edge.example.com/post")
+	if err != nil {
+		t.Fatalf("preprocess edge: %v", err)
+	}
+	if strings.Count(edgePre.HTML, "a := 1") != 1 || strings.Count(edgePre.HTML, "b := 2") != 1 {
+		t.Errorf("nested span.line > span.cl duplicated lines in preprocessed HTML:\n%s", edgePre.HTML)
+	}
+	if !strings.Contains(edgePre.HTML, "first\n\nthird") {
+		t.Errorf("empty line wrapper lost blank line in preprocessed HTML:\n%s", edgePre.HTML)
+	}
+	edgeExt, err := ExtractAndLocalize(ctx, edgePre, "https://edge.example.com/post", meta.SiteConfig{ContentSelector: "article"}, nil, nil, "YungeTest/1.0", nil)
+	if err != nil {
+		t.Fatalf("extract edge: %v", err)
+	}
+	edgeBody := vault.StripFrontmatter(edgeExt.ArticleMD)
+	if strings.Contains(edgeBody, "```\n--port") {
+		t.Errorf("inline <code> inside <li> was promoted to fenced block:\n%s", edgeBody)
+	}
+	if strings.Count(edgeBody, "a := 1") != 1 || strings.Count(edgeBody, "b := 2") != 1 {
+		t.Errorf("nested span.line > span.cl duplicated lines in body:\n%s", edgeBody)
+	}
+	if !strings.Contains(edgeBody, "first\n\nthird") {
+		t.Errorf("empty line wrapper lost blank line in body:\n%s", edgeBody)
+	}
+	if !strings.Contains(edgeBody, "YUNGETASKDONEEND") {
+		t.Errorf("literal sentinel token without checkboxes was corrupted:\n%s", edgeBody)
+	}
+	// Verify restoreTrafilaturaCodeBlocks directly does not promote <li><code>--port</code></li>.
+	restoredLi := restoreTrafilaturaCodeBlocks(`<ul><li><code>--port</code></li></ul>`, nil)
+	if strings.Contains(restoredLi, "<pre>") {
+		t.Errorf("restoreTrafilaturaCodeBlocks promoted inline <li><code> to <pre>: %s", restoredLi)
+	}
 }

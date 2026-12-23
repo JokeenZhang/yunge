@@ -33,8 +33,31 @@ a {
 
 .app-shell {
   display: grid;
-  grid-template-columns: 248px 1fr;
+  grid-template-columns: var(--sidebar-width, 248px) 1fr;
   min-height: 100vh;
+}
+
+.sidebar-resizer {
+  position: fixed;
+  top: 0;
+  left: calc(var(--sidebar-width, 248px) - 3px);
+  bottom: 0;
+  width: 6px;
+  cursor: col-resize;
+  z-index: 40;
+  touch-action: none;
+  background: transparent;
+  transition: background 0.15s ease;
+}
+
+.sidebar-resizer:hover,
+body.sidebar-resizing .sidebar-resizer {
+  background: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+body.sidebar-resizing {
+  cursor: col-resize;
+  user-select: none;
 }
 
 .sidebar {
@@ -446,6 +469,34 @@ textarea:focus {
   color: var(--danger);
 }
 
+.flash-warn {
+  background: #fff8c5;
+  border-color: #eed888;
+  color: #6f4e00;
+}
+
+.btn.is-loading {
+  opacity: 0.85;
+  cursor: progress;
+}
+
+.btn-spinner {
+  display: inline-block;
+  width: 13px;
+  height: 13px;
+  border: 2px solid currentColor;
+  border-top-color: transparent;
+  border-radius: 50%;
+  animation: yunge-spin 0.7s linear infinite;
+  flex-shrink: 0;
+}
+
+@keyframes yunge-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 .data-table {
   width: 100%;
   border-collapse: collapse;
@@ -650,6 +701,12 @@ textarea:focus {
   background: #3d1818;
   border-color: #6b2929;
   color: #ffa198;
+}
+
+[data-theme="dark"] .flash-warn {
+  background: #3a2d0d;
+  border-color: #6e5516;
+  color: #f0d27a;
 }
 
 [data-theme="dark"] .snippet mark {
@@ -936,6 +993,9 @@ textarea:focus {
   }
   .sidebar.drawer-open {
     transform: translateX(0);
+  }
+  .sidebar-resizer {
+    display: none;
   }
   .main-pane {
     padding: 14px 12px;

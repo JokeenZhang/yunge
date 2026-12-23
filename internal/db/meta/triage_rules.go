@@ -60,7 +60,7 @@ func BuiltinTriageRules() []TriageRule {
 			ID:        "builtin-sponsored-promo-combo",
 			Name:      "商单 / 促销导流特征组合",
 			Category:  "sponsored",
-			Enabled:   true,
+			Enabled:   false,
 			Builtin:   true,
 			Priority:  25,
 			MatchMode: "all",

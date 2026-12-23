@@ -11,9 +11,14 @@ import (
 	"time"
 	"unicode/utf8"
 
-	htmltomarkdown "github.com/JohannesKaufmann/html-to-markdown/v2"
+	"github.com/JohannesKaufmann/html-to-markdown/v2/converter"
+	"github.com/JohannesKaufmann/html-to-markdown/v2/plugin/base"
+	"github.com/JohannesKaufmann/html-to-markdown/v2/plugin/commonmark"
+	"github.com/JohannesKaufmann/html-to-markdown/v2/plugin/strikethrough"
+	"github.com/JohannesKaufmann/html-to-markdown/v2/plugin/table"
 	"github.com/PuerkitoBio/goquery"
 	"github.com/markusmobius/go-trafilatura"
+	"golang.org/x/net/html"
 	"gopkg.in/yaml.v3"
 
 	"github.com/yunge-org/yunge/internal/db/meta"
@@ -156,6 +161,7 @@ func ExtractAndLocalize(
 	}
 
 	if contentHTML == "" {
+		origPreLangs := indexPreCodeBlocks(doc)
 		trRes, trErr := trafilatura.Extract(strings.NewReader(pre.HTML), trafilatura.Options{
 			OriginalURL:    parsedURL,
 			IncludeImages:  true,
@@ -186,6 +192,9 @@ func ExtractAndLocalize(
 					contentHTML = h
 				}
 			}
+		}
+		if contentHTML != "" {
+			contentHTML = restoreTrafilaturaCodeBlocks(contentHTML, origPreLangs)
 		}
 	}
 
@@ -294,15 +303,21 @@ func ExtractAndLocalize(
 		return ExtractedArticle{}, fmt.Errorf("sanitize clean html: %w", err)
 	}
 
-	mdBody, err := htmltomarkdown.ConvertString(sanitizedBody)
+	mdBody, err := articleMDConverter.ConvertString(sanitizedBody)
 	if err != nil {
 		return ExtractedArticle{}, fmt.Errorf("convert html to markdown: %w", err)
 	}
 	mdBody = RestoreFormulas(mdBody, pre.Formulas)
+	if pre.HasTaskMarkers {
+		mdBody = RestoreTaskMarkersMD(mdBody)
+	}
 	mdBody = strings.TrimSpace(mdBody)
 
 	plainText := strings.TrimSpace(frag.Find("body").Text())
 	plainText = RestoreFormulas(plainText, pre.Formulas)
+	if pre.HasTaskMarkers {
+		plainText = RestoreTaskMarkersMD(plainText)
+	}
 	result.BodyText = plainText
 	result.WordCount = utf8.RuneCountInString(plainText)
 	if result.Excerpt == "" {
@@ -314,8 +329,197 @@ func ExtractAndLocalize(
 		return ExtractedArticle{}, err
 	}
 	result.ArticleMD = fm + "\n" + mdBody + "\n"
-	result.CleanHTML = buildCleanHTMLDoc(result.Title, RestoreFormulasHTML(sanitizedBody, pre.Formulas))
+	cleanBody := RestoreFormulasHTML(sanitizedBody, pre.Formulas)
+	if pre.HasTaskMarkers {
+		cleanBody = RestoreTaskMarkersHTML(cleanBody)
+	}
+	result.CleanHTML = buildCleanHTMLDoc(result.Title, cleanBody)
 	return result, nil
+}
+
+// articleMDConverter is a thread-safe shared HTML-to-Markdown converter with GFM tables,
+// strikethrough, and clean block spacing for definition lists and details summaries.
+var articleMDConverter = newArticleMDConverter()
+
+func newArticleMDConverter() *converter.Converter {
+	conv := converter.NewConverter(
+		converter.WithPlugins(
+			base.NewBasePlugin(),
+			commonmark.NewCommonmarkPlugin(),
+			table.NewTablePlugin(table.WithHeaderPromotion(true)),
+			strikethrough.NewStrikethroughPlugin(),
+		),
+	)
+	renderBoldBlock := func(prefix, suffix string) converter.HandleRenderFunc {
+		return func(ctx converter.Context, w converter.Writer, n *html.Node) converter.RenderStatus {
+			var inner bytes.Buffer
+			ctx.RenderChildNodes(ctx, &inner, n)
+			text := strings.TrimSpace(inner.String())
+			if text == "" {
+				return converter.RenderSuccess
+			}
+			_, _ = w.WriteString(prefix)
+			_, _ = w.WriteString(text)
+			_, _ = w.WriteString(suffix)
+			return converter.RenderSuccess
+		}
+	}
+	conv.Register.RendererFor("dt", converter.TagTypeBlock, renderBoldBlock("\n\n**", "**\n"), converter.PriorityStandard)
+	conv.Register.RendererFor("summary", converter.TagTypeBlock, renderBoldBlock("\n\n**", "**\n\n"), converter.PriorityStandard)
+	conv.Register.RendererFor("dd", converter.TagTypeBlock, func(ctx converter.Context, w converter.Writer, n *html.Node) converter.RenderStatus {
+		var inner bytes.Buffer
+		ctx.RenderChildNodes(ctx, &inner, n)
+		text := strings.TrimSpace(inner.String())
+		if text == "" {
+			return converter.RenderSuccess
+		}
+		_, _ = w.WriteString("\n" + text + "\n\n")
+		return converter.RenderSuccess
+	}, converter.PriorityStandard)
+	return conv
+}
+
+func normalizeCodeKey(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	return strings.TrimSpace(s)
+}
+
+func indexPreCodeBlocks(doc *goquery.Document) map[string]string {
+	out := make(map[string]string)
+	if doc == nil {
+		return out
+	}
+	doc.Find("pre").Each(func(_ int, pre *goquery.Selection) {
+		code := pre.Find("code").First()
+		var lang, text string
+		if code.Length() > 0 {
+			lang = detectLangFromClasses(code.AttrOr("class", ""))
+			if lang == "" {
+				lang = detectLangFromClasses(pre.AttrOr("class", ""))
+			}
+			text = code.Text()
+		} else {
+			lang = detectLangFromClasses(pre.AttrOr("class", ""))
+			text = pre.Text()
+		}
+		key := normalizeCodeKey(text)
+		if key == "" {
+			return
+		}
+		if prev, exists := out[key]; !exists || (prev == "" && lang != "") {
+			out[key] = lang
+		}
+	})
+	return out
+}
+
+// restoreTrafilaturaCodeBlocks repairs go-trafilatura's handleCodeBlocks artifact, which turns
+// <pre><code class="language-x">...</code></pre> into bare nested <code><code>...</code></code>
+// without attributes, causing html-to-markdown to collapse multi-line code into inline spans.
+func restoreTrafilaturaCodeBlocks(contentHTML string, origPreLangs map[string]string) string {
+	frag, err := goquery.NewDocumentFromReader(strings.NewReader("<body>" + contentHTML + "</body>"))
+	if err != nil {
+		return contentHTML
+	}
+	// Unwrap nested <code><code>...</code></code> produced by go-trafilatura.
+	for i := 0; i < 4; i++ {
+		changed := false
+		frag.Find("code > code").Each(func(_ int, inner *goquery.Selection) {
+			parent := inner.Parent()
+			if parent.Length() == 0 || parent.Children().Length() != 1 {
+				return
+			}
+			if len(parent.Nodes) == 0 {
+				return
+			}
+			hasTextSibling := false
+			for sib := parent.Nodes[0].FirstChild; sib != nil; sib = sib.NextSibling {
+				if sib.Type == html.TextNode && strings.TrimSpace(sib.Data) != "" {
+					hasTextSibling = true
+					break
+				}
+			}
+			if hasTextSibling {
+				return
+			}
+			if lang := detectLangFromClasses(parent.AttrOr("class", "")); lang != "" && detectLangFromClasses(inner.AttrOr("class", "")) == "" {
+				inner.SetAttr("class", "language-"+lang)
+			}
+			parent.ReplaceWithSelection(inner.Clone())
+			changed = true
+		})
+		if !changed {
+			break
+		}
+	}
+
+	// Promote bare block/multi-line <code> elements outside <pre> back to <pre><code>.
+	frag.Find("code").Each(func(_ int, c *goquery.Selection) {
+		if c.ParentsFiltered("pre").Length() > 0 {
+			return
+		}
+		text := c.Text()
+		key := normalizeCodeKey(text)
+		origLang, wasPre := origPreLangs[key]
+		hasNewline := strings.Contains(text, "\n")
+		isBlock := isStandaloneBlockCode(c)
+		if !wasPre && !hasNewline && !isBlock {
+			return
+		}
+		lang := detectLangFromClasses(c.AttrOr("class", ""))
+		if lang == "" && origLang != "" {
+			lang = origLang
+		}
+		cls := ""
+		if lang != "" {
+			cls = ` class="language-` + html.EscapeString(lang) + `"`
+		}
+		c.ReplaceWithHtml(`<pre><code` + cls + `>` + html.EscapeString(text) + `</code></pre>`)
+	})
+
+	out, err := frag.Find("body").First().Html()
+	if err != nil {
+		return contentHTML
+	}
+	return out
+}
+
+func isStandaloneBlockCode(sel *goquery.Selection) bool {
+	if sel == nil || len(sel.Nodes) == 0 {
+		return false
+	}
+	node := sel.Nodes[0]
+	parent := node.Parent
+	if parent == nil || parent.Type != html.ElementNode {
+		return false
+	}
+	switch strings.ToLower(parent.Data) {
+	// Exclude li and blockquote so inline flags like <li><code>--port</code></li>
+	// are not mistakenly promoted to fenced code blocks.
+	case "body", "div", "article", "section", "main":
+	default:
+		return false
+	}
+	for sib := parent.FirstChild; sib != nil; sib = sib.NextSibling {
+		if sib == node {
+			continue
+		}
+		if sib.Type == html.TextNode && strings.TrimSpace(sib.Data) == "" {
+			continue
+		}
+		if sib.Type == html.TextNode {
+			return false
+		}
+		if sib.Type == html.ElementNode {
+			switch strings.ToLower(sib.Data) {
+			case "p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "code", "ul", "ol", "dl", "table", "blockquote", "figure", "hr", "details":
+				continue
+			default:
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func fetchImageWithRefererFallback(ctx context.Context, client *http.Client, imgURL, referer, userAgent string) ([]byte, string, error) {

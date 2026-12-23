@@ -67,7 +67,7 @@
 
 {{if .Batch}}
 <div class="card">
-  <h3 style="margin:0 0 8px; font-size:16px;">候选预览：{{.Batch.Site.Title}}（共 {{.Batch.Total}} 条）</h3>
+  <h3 style="margin:0 0 8px; font-size:16px;">候选预览：{{.Batch.Site.Title}}（共 {{.Batch.Total}} 条：新增待抓 {{.Batch.PendingTotal}} · 已归档 {{.Batch.ArchivedTotal}}{{if gt .Batch.ExcludedTotal 0}} · 默认排除 {{.Batch.ExcludedTotal}}{{end}}{{if gt .Batch.EnqueuedTotal 0}} · 已入队 {{.Batch.EnqueuedTotal}}{{end}}）</h3>
   <form method="post" action="/discover/{{.Batch.BatchID}}/commit">
     <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:10px;">
       <button type="button" class="btn btn-sm" id="prefix-select-all">全选</button>
@@ -82,7 +82,7 @@
             <th>选择</th>
             <th>路径前缀</th>
             <th>总计</th>
-            <th>待抓</th>
+            <th title="勾选该前缀后实际会加入抓取队列的条数（含未归档的新文章及未归档的默认排除样本）">可入队</th>
             <th>已归档</th>
             <th>样例 URL</th>
           </tr>
@@ -91,11 +91,11 @@
           {{range .Batch.Clusters}}
           <tr>
             <td>
-              <input type="checkbox" class="prefix-cb" name="prefixes" value="{{.PathPrefix}}" data-pending="{{.PendingCount}}" data-default="{{if .DefaultSelected}}1{{else}}0{{end}}" {{if .DefaultSelected}}checked{{end}}>
+              <input type="checkbox" class="prefix-cb" name="prefixes" value="{{.PathPrefix}}" data-actionable="{{.ActionableCount}}" data-archived="{{.ArchivedCount}}" data-default="{{if .DefaultSelected}}1{{else}}0{{end}}" {{if .DefaultSelected}}checked{{end}}>
             </td>
-            <td><code>{{.PathPrefix}}</code>{{if eq .PathPrefix "/*"}} <span class="muted" style="font-size:11px;">（根目录单段文章）</span>{{end}}</td>
+            <td><code>{{.PathPrefix}}</code>{{if eq .PathPrefix "/*"}} <span class="muted" style="font-size:11px;">（根目录单段文章）</span>{{end}}{{if .IsDefaultExcluded}} <span class="badge">默认排除</span>{{end}}</td>
             <td>{{.TotalCount}}</td>
-            <td>{{.PendingCount}}</td>
+            <td>{{.ActionableCount}}</td>
             <td>{{.ArchivedCount}}</td>
             <td class="muted" style="font-size:12px; max-width:420px; word-break:break-all;">
               {{range .SampleURLs}}<div>{{.}}</div>{{end}}

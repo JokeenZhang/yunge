@@ -137,6 +137,36 @@
     });
   }
 
+  function setButtonLoading(btn, labelText) {
+    if (!btn) {
+      return;
+    }
+    if (!btn.dataset.origText) {
+      btn.dataset.origText = btn.textContent;
+    }
+    btn.disabled = true;
+    btn.classList.add("is-loading");
+    btn.textContent = "";
+    var spin = document.createElement("span");
+    spin.className = "btn-spinner";
+    spin.setAttribute("aria-hidden", "true");
+    var label = document.createElement("span");
+    label.textContent = labelText || btn.dataset.origText || "处理中…";
+    btn.appendChild(spin);
+    btn.appendChild(label);
+  }
+
+  function resetButtonLoading(btn) {
+    if (!btn) {
+      return;
+    }
+    btn.disabled = false;
+    btn.classList.remove("is-loading");
+    if (btn.dataset.origText) {
+      btn.textContent = btn.dataset.origText;
+    }
+  }
+
   function setupQueueAutoRefresh() {
     var badge = document.getElementById("sidebar-job-count");
     if (!badge) {
@@ -163,8 +193,18 @@
           badge.textContent = String(total);
           if (location.pathname === "/jobs") {
             updateJobsLiveUI(data);
-            if (stalePill && ((initDone !== null && data.counts.done !== initDone) || (initDead !== null && data.counts.dead_letter !== initDead))) {
-              stalePill.style.display = "inline-flex";
+            if (stalePill) {
+              var deltaDone = initDone !== null ? (data.counts.done || 0) - initDone : 0;
+              var deltaDead = initDead !== null ? (data.counts.dead_letter || 0) - initDead : 0;
+              if (deltaDone > 0 || deltaDead > 0) {
+                var parts = [];
+                if (deltaDone > 0) parts.push("已完成 +" + deltaDone);
+                if (deltaDead > 0) parts.push("死信 +" + deltaDead);
+                stalePill.textContent = "进度更新（" + parts.join("，") + "）· 点击刷新列表";
+                stalePill.style.display = "inline-flex";
+              } else {
+                stalePill.style.display = "none";
+              }
             }
           }
           if (total === 0) {
@@ -189,14 +229,20 @@
         return;
       }
       var count = 0;
-      var pending = 0;
+      var actionable = 0;
+      var archived = 0;
       boxes.forEach(function (cb) {
         if (cb.checked) {
           count += 1;
-          pending += parseInt(cb.getAttribute("data-pending") || "0", 10);
+          actionable += parseInt(cb.getAttribute("data-actionable") || "0", 10);
+          archived += parseInt(cb.getAttribute("data-archived") || "0", 10);
         }
       });
-      summary.textContent = "已选 " + count + " 个前缀（约 " + pending + " 篇待抓）";
+      var text = "已选 " + count + " 个前缀：预计入队 " + actionable + " 篇";
+      if (archived > 0) {
+        text += "（自动跳过已归档 " + archived + " 篇）";
+      }
+      summary.textContent = text;
     }
     boxes.forEach(function (cb) {
       cb.addEventListener("change", updateSummary);
@@ -226,9 +272,29 @@
   }
 
   function setupFormSubmitLoading() {
-    var forms = document.querySelectorAll('form[action="/discover"], form[action="/capture"]');
+    var selector = [
+      'form[action="/discover"]',
+      'form[action="/capture"]',
+      'form[action^="/discover/"][action$="/commit"]',
+      'form[action="/manage/triage/rescan"]',
+      'form[action="/import/bookmarks"]',
+      'form[action="/import/linkding"]'
+    ].join(", ");
+    var forms = document.querySelectorAll(selector);
+    function loadingLabel(action) {
+      if (action === "/discover") return "探测中…";
+      if (action === "/capture") return "剪藏中…";
+      if (action.indexOf("/discover/") === 0 && action.slice(-7) === "/commit") return "入队中…";
+      if (action === "/manage/triage/rescan") return "重扫中…";
+      if (action === "/import/bookmarks") return "导入中…";
+      if (action === "/import/linkding") return "拉取中…";
+      return "处理中…";
+    }
     forms.forEach(function (form) {
       form.addEventListener("submit", function (ev) {
+        if (ev.defaultPrevented) {
+          return;
+        }
         var btn = form.querySelector('button[type="submit"]');
         if (!btn) {
           return;
@@ -237,20 +303,13 @@
           ev.preventDefault();
           return;
         }
-        if (!btn.dataset.origText) {
-          btn.dataset.origText = btn.textContent;
-        }
-        btn.disabled = true;
-        btn.textContent = form.getAttribute("action") === "/discover" ? "探测中…" : "处理中…";
+        var action = form.getAttribute("action") || "";
+        setButtonLoading(btn, loadingLabel(action));
       });
     });
     window.addEventListener("pageshow", function () {
-      forms.forEach(function (form) {
-        var btn = form.querySelector('button[type="submit"]');
-        if (btn && btn.dataset.origText) {
-          btn.disabled = false;
-          btn.textContent = btn.dataset.origText;
-        }
+      document.querySelectorAll("button.is-loading").forEach(function (btn) {
+        resetButtonLoading(btn);
       });
     });
   }
@@ -390,46 +449,6 @@
       }
     }
 
-    function syncReadButtons(id, status) {
-      var labelMap = { unread: "未读", reading: "阅读中", read: "已读" };
-      var idKey = cssEsc(id);
-      document.querySelectorAll('[data-ajax-read="' + idKey + '"]').forEach(function (b) {
-        var isRead = status === "read";
-        b.classList.toggle("active", isRead);
-        b.setAttribute("data-read-status", isRead ? "unread" : "read");
-        b.setAttribute("title", isRead ? "已读（点击标为未读）" : "未读（点击标为已读）");
-        b.textContent = isRead ? "✓" : "○";
-      });
-      document.querySelectorAll('[data-ajax-read-set="' + idKey + '"]').forEach(function (b) {
-        b.classList.toggle("active", b.getAttribute("data-status") === status);
-      });
-      var row = document.querySelector('[data-article-row="' + idKey + '"]');
-      if (row) {
-        var rb = row.querySelector(".js-read-badge");
-        if (rb && labelMap[status]) rb.textContent = labelMap[status];
-      }
-    }
-
-    document.querySelectorAll("[data-ajax-read]").forEach(function (btn) {
-      btn.addEventListener("click", function () {
-        var id = btn.getAttribute("data-ajax-read");
-        var next = btn.getAttribute("data-read-status") || "read";
-        patchArticle(id, { read_status: next }, function (art) {
-          syncReadButtons(id, art.read_status || next);
-        });
-      });
-    });
-
-    document.querySelectorAll("[data-ajax-read-set]").forEach(function (btn) {
-      btn.addEventListener("click", function () {
-        var id = btn.getAttribute("data-ajax-read-set");
-        var next = btn.getAttribute("data-status") || "unread";
-        patchArticle(id, { read_status: next }, function (art) {
-          syncReadButtons(id, art.read_status || next);
-        });
-      });
-    });
-
     document.querySelectorAll("[data-ajax-triage]").forEach(function (btn) {
       btn.addEventListener("click", function () {
         var id = btn.getAttribute("data-ajax-triage");
@@ -468,9 +487,7 @@
       return;
     }
     btn.addEventListener("click", function () {
-      btn.disabled = true;
-      var orig = btn.textContent;
-      btn.textContent = "扫描中…";
+      setButtonLoading(btn, "扫描中…");
       box.style.display = "block";
       box.textContent = "正在预览存量文章分拣结果…";
       fetch("/api/v1/triage/rescan", {
@@ -515,8 +532,7 @@
           box.textContent = "预览请求失败，请检查网络。";
         })
         .finally(function () {
-          btn.disabled = false;
-          btn.textContent = orig;
+          resetButtonLoading(btn);
         });
     });
   }
@@ -537,9 +553,7 @@
         box.textContent = "请先填写一篇样例文章 URL。";
         return;
       }
-      btn.disabled = true;
-      var orig = btn.textContent;
-      btn.textContent = "测试中…";
+      setButtonLoading(btn, "测试中…");
       box.style.display = "block";
       box.textContent = "正在拉取样例页面并解析…";
       fetch("/api/v1/sites/test-selector", {
@@ -570,9 +584,67 @@
           box.textContent = "测试请求失败，请检查网络。";
         })
         .finally(function () {
-          btn.disabled = false;
-          btn.textContent = orig;
+          resetButtonLoading(btn);
         });
+    });
+  }
+
+  function setupSidebarResize() {
+    var resizer = document.getElementById("sidebar-resizer");
+    if (!resizer) {
+      return;
+    }
+    var MIN_W = 200;
+    var MAX_W = 480;
+    var DEFAULT_W = 248;
+    var dragging = false;
+
+    function applyWidth(w, persist) {
+      var clamped = Math.max(MIN_W, Math.min(MAX_W, Math.round(w)));
+      document.documentElement.style.setProperty("--sidebar-width", clamped + "px");
+      if (persist) {
+        safeStorageSet("yunge_sidebar_width", String(clamped));
+      }
+    }
+
+    resizer.addEventListener("pointerdown", function (ev) {
+      if (ev.button !== 0 || window.innerWidth <= 960) {
+        return;
+      }
+      dragging = true;
+      document.body.classList.add("sidebar-resizing");
+      if (typeof resizer.setPointerCapture === "function") {
+        try { resizer.setPointerCapture(ev.pointerId); } catch (e) {}
+      }
+      ev.preventDefault();
+    });
+
+    resizer.addEventListener("pointermove", function (ev) {
+      if (!dragging) {
+        return;
+      }
+      applyWidth(ev.clientX, false);
+    });
+
+    function stopDrag(ev) {
+      if (!dragging) {
+        return;
+      }
+      dragging = false;
+      document.body.classList.remove("sidebar-resizing");
+      if (ev && typeof ev.clientX === "number") {
+        applyWidth(ev.clientX, true);
+      }
+    }
+
+    resizer.addEventListener("pointerup", stopDrag);
+    resizer.addEventListener("pointercancel", function () {
+      dragging = false;
+      document.body.classList.remove("sidebar-resizing");
+    });
+    resizer.addEventListener("dblclick", function () {
+      document.documentElement.style.setProperty("--sidebar-width", DEFAULT_W + "px");
+      try { localStorage.removeItem("yunge_sidebar_width"); } catch (e) {}
     });
   }
 
@@ -860,6 +932,7 @@
 
   document.addEventListener("DOMContentLoaded", function () {
     setupThemeToggle();
+    setupSidebarResize();
     setupFlashDismiss();
     setupModeSwitch();
     setupLightbox();
