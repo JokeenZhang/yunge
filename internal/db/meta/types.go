@@ -98,6 +98,22 @@ func (s Site) PublicID() string {
 	return s.ID
 }
 
+// IsMonitored reports whether the site is a tracked blogger with incremental sync or content watch enabled.
+func (s Site) IsMonitored() bool {
+	return s.Mode == "tracked" && (s.SyncEnabled || s.WatchEnabled)
+}
+
+// FilterMonitoredSites returns tracked sites that have incremental sync or content watch enabled.
+func FilterMonitoredSites(sites []Site) []Site {
+	out := make([]Site, 0, len(sites))
+	for _, s := range sites {
+		if s.IsMonitored() {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 // Article represents an archived or queued article record in meta.sqlite.
 type Article struct {
 	ID                  string   `json:"id"`

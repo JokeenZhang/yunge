@@ -10,11 +10,12 @@ import (
 
 // UserSubscriptions bundles a user's blogger groups and tracked sites for OPML export.
 type UserSubscriptions struct {
-	UserID      string
-	Username    string
-	DisplayName string
-	Groups      []meta.SiteGroup
-	Sites       []meta.Site
+	UserID        string
+	Username      string
+	DisplayName   string
+	OnlyMonitored bool
+	Groups        []meta.SiteGroup
+	Sites         []meta.Site
 }
 
 type document struct {
@@ -50,6 +51,11 @@ func MarshalUser(sub UserSubscriptions) ([]byte, error) {
 		label = sub.Username
 	}
 	title := "芸阁追踪博主"
+	sites := sub.Sites
+	if sub.OnlyMonitored {
+		title = "芸阁监控中追踪博主"
+		sites = meta.FilterMonitoredSites(sites)
+	}
 	if label != "" {
 		title += " - " + label
 	}
@@ -60,7 +66,7 @@ func MarshalUser(sub UserSubscriptions) ([]byte, error) {
 			DateCreated: time.Now().UTC().Format(time.RFC1123Z),
 		},
 		Body: body{
-			Outlines: buildGroupOutlines(sub.Groups, sub.Sites),
+			Outlines: buildGroupOutlines(sub.Groups, sites),
 		},
 	}
 	return encodeDoc(doc)
@@ -69,8 +75,16 @@ func MarshalUser(sub UserSubscriptions) ([]byte, error) {
 // MarshalAllUsers renders multiple users' tracked bloggers grouped by user folder as OPML 2.0 XML.
 func MarshalAllUsers(subs []UserSubscriptions) ([]byte, error) {
 	outlines := make([]outline, 0, len(subs))
+	allMonitored := len(subs) > 0
 	for _, sub := range subs {
-		children := buildGroupOutlines(sub.Groups, sub.Sites)
+		if !sub.OnlyMonitored {
+			allMonitored = false
+		}
+		sites := sub.Sites
+		if sub.OnlyMonitored {
+			sites = meta.FilterMonitoredSites(sites)
+		}
+		children := buildGroupOutlines(sub.Groups, sites)
 		if len(children) == 0 {
 			continue
 		}
@@ -86,10 +100,14 @@ func MarshalAllUsers(subs []UserSubscriptions) ([]byte, error) {
 			Outlines: children,
 		})
 	}
+	headTitle := "芸阁全员追踪博主汇总"
+	if allMonitored {
+		headTitle = "芸阁全员监控中追踪博主汇总"
+	}
 	doc := document{
 		Version: "2.0",
 		Head: head{
-			Title:       "芸阁全员追踪博主汇总",
+			Title:       headTitle,
 			DateCreated: time.Now().UTC().Format(time.RFC1123Z),
 		},
 		Body: body{Outlines: outlines},

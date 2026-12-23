@@ -443,7 +443,7 @@ func TestHomeSortingJobLinksAndDiscoveryGuidance(t *testing.T) {
 	if jobsRec.Code != http.StatusOK {
 		t.Fatalf("GET /jobs status=%d", jobsRec.Code)
 	}
-	expectedLink := `href="/articles/` + dailyArt.ID + `">查看文章</a>`
+	expectedLink := `href="/articles/` + dailyArt.PublicID() + `">查看文章</a>`
 	if !strings.Contains(jobsRec.Body.String(), expectedLink) {
 		t.Fatalf("expected /jobs to contain %q", expectedLink)
 	}
@@ -1317,13 +1317,13 @@ func TestArticleRevisionsAPIAndHistoryUI(t *testing.T) {
 
 	// Invalid/missing revision query in UI shows error state without misleading download/restore buttons (MEDIUM-8/9).
 	badHistRec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(badHistRec, httptest.NewRequest(http.MethodGet, "/articles/"+art.ID+"/history?from=99999&to=current&back=%2F%3Fview%3Dstarred%26page%3D2", nil))
+	srv.Handler().ServeHTTP(badHistRec, httptest.NewRequest(http.MethodGet, "/articles/"+art.PublicID()+"/history?from=99999&to=current", nil))
 	badHistBody := badHistRec.Body.String()
 	if badHistRec.Code != http.StatusOK || !strings.Contains(badHistBody, "未能加载所选版本") || strings.Contains(badHistBody, "下载 #99999") {
 		t.Fatalf("unexpected invalid revision history UI")
 	}
-	if !strings.Contains(badHistBody, "back=%2F%3Fview%3Dstarred%26page%3D2") {
-		t.Fatalf("expected urlquery-escaped back parameter in history links")
+	if strings.Contains(badHistBody, "?back=") || strings.Contains(badHistBody, "&back=") {
+		t.Fatalf("expected no back query parameter in history links")
 	}
 
 	// Diff API returns 400 for invalid selector syntax and 404 for nonexistent revision (MEDIUM-10).

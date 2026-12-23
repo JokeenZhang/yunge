@@ -1,7 +1,10 @@
 {{define "admin_content"}}
 <div class="topbar">
   <h2 style="margin:0; font-size:18px;">全员追踪博主与 OPML 导出</h2>
-  <a class="btn btn-primary btn-sm" href="/admin/opml/export">一键导出全员 OPML</a>
+  <div style="display:flex; gap:8px; flex-wrap:wrap;">
+    <a class="btn btn-sm" href="/admin/opml/export?monitored=1">导出全员监控中 OPML</a>
+    <a class="btn btn-primary btn-sm" href="/admin/opml/export">一键导出全员 OPML</a>
+  </div>
 </div>
 
 <p class="muted" style="font-size:13px; margin:0 0 14px;">仅展示各普通用户追踪的博主元数据（不含文章正文与个人批注），支持导出标准 OPML 2.0 文件供 RSS 阅读器订阅或备份。</p>
@@ -13,7 +16,10 @@
       <strong>{{.DisplayName}}</strong>
       <span class="muted" style="font-size:12.5px; margin-left:6px;">({{.Username}}) · {{len .Sites}} 个追踪博主</span>
     </div>
-    <a class="btn btn-sm" href="/admin/opml/export?user_id={{.UserID}}">导出此用户 OPML</a>
+    <div style="display:flex; gap:8px; flex-wrap:wrap;">
+      <a class="btn btn-sm" href="/admin/opml/export?user_id={{.UserID}}&monitored=1">仅导出监控中</a>
+      <a class="btn btn-sm" href="/admin/opml/export?user_id={{.UserID}}">导出此用户 OPML</a>
+    </div>
   </div>
   {{if .Sites}}
   <div class="table-wrap">
@@ -24,6 +30,7 @@
           <th>域名</th>
           <th>主页 / Feed URL</th>
           <th>自动同步</th>
+          <th>正文监听</th>
           <th>归档篇数</th>
         </tr>
       </thead>
@@ -37,6 +44,7 @@
             {{if .Config.RSSURL}}<div class="muted">RSS: {{.Config.RSSURL}}</div>{{end}}
           </td>
           <td>{{if .SyncEnabled}}<span class="badge badge-ok">开启</span>{{else}}<span class="badge badge-muted">关闭</span>{{end}}</td>
+          <td>{{if .WatchEnabled}}<span class="badge badge-ok">开启</span>{{else}}<span class="badge badge-muted">关闭</span>{{end}}</td>
           <td class="muted">{{.TotalArticleCount}}</td>
         </tr>
         {{end}}

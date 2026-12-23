@@ -279,14 +279,39 @@ func TestMCPProtocolReadToolsAndResources(t *testing.T) {
 		args map[string]any
 	}{
 		{"yunge_list_sites", map[string]any{"mode": "tracked"}},
+		{"yunge_list_sites", map[string]any{"monitored": true}},
 		{"yunge_list_authors", map[string]any{"query": "ad"}},
 		{"yunge_list_collections", map[string]any{}},
 		{"yunge_list_tags", map[string]any{}},
 	} {
 		tr, data = callToolJSON(t, env.srv, tc.name, tc.args)
-		if tr.IsError || len(data["items"].([]any)) != 1 && tc.name != "yunge_list_tags" {
+		if tr.IsError {
+			t.Fatalf("%s unexpected error: tr=%+v data=%+v", tc.name, tr, data)
+		}
+		isMonitoredFilter := tc.name == "yunge_list_sites" && tc.args["monitored"] == true
+		if isMonitoredFilter {
+			if len(data["items"].([]any)) != 0 {
+				t.Fatalf("expected 0 monitored sites in mcp test env, got %+v", data)
+			}
+			continue
+		}
+		if len(data["items"].([]any)) != 1 && tc.name != "yunge_list_tags" {
 			t.Fatalf("%s unexpected: tr=%+v data=%+v", tc.name, tr, data)
 		}
+	}
+
+	// Positive assertion: enabling watch_enabled makes yunge_list_sites(monitored=true) return the tracked site.
+	watchOn := true
+	if _, err := env.metaDB.UpdateSite(ctx, env.site.ID, meta.SitePatch{WatchEnabled: &watchOn}); err != nil {
+		t.Fatalf("enable watch_enabled: %v", err)
+	}
+	tr, data = callToolJSON(t, env.srv, "yunge_list_sites", map[string]any{"monitored": true})
+	if tr.IsError || len(data["items"].([]any)) != 1 {
+		t.Fatalf("expected 1 monitored site after enabling watch_enabled: tr=%+v data=%+v", tr, data)
+	}
+	watchOff := false
+	if _, err := env.metaDB.UpdateSite(ctx, env.site.ID, meta.SitePatch{WatchEnabled: &watchOff}); err != nil {
+		t.Fatalf("restore watch_enabled: %v", err)
 	}
 
 	tr, data = callToolJSON(t, env.srv, "yunge_get_revisions", map[string]any{"article_id": env.art.ID})

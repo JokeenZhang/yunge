@@ -12,6 +12,7 @@ import (
 
 	"github.com/yunge-org/yunge/internal/auth"
 	"github.com/yunge-org/yunge/internal/buildinfo"
+	"github.com/yunge-org/yunge/internal/db/meta"
 	"github.com/yunge-org/yunge/internal/db/system"
 	"github.com/yunge-org/yunge/internal/opml"
 	"github.com/yunge-org/yunge/internal/queue"
@@ -225,20 +226,35 @@ func (s *Server) handleAdminSubscriptionsPage(w http.ResponseWriter, r *http.Req
 func (s *Server) handleAdminExportOPML(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	onlyUID := strings.TrimSpace(r.URL.Query().Get("user_id"))
+	rawMonitored := strings.TrimSpace(r.URL.Query().Get("monitored"))
+	onlyMonitored := rawMonitored == "1" || strings.EqualFold(rawMonitored, "true")
 	subs, err := s.tenants.CollectAllSubscriptions(ctx, onlyUID)
 	if err != nil {
 		http.Error(w, "导出 OPML 失败", http.StatusInternalServerError)
 		return
 	}
+	if onlyMonitored {
+		for i := range subs {
+			subs[i].Sites = meta.FilterMonitoredSites(subs[i].Sites)
+			subs[i].OnlyMonitored = true
+		}
+	}
 	var raw []byte
 	filename := "yunge-all-subscriptions.opml"
+	if onlyMonitored {
+		filename = "yunge-all-monitored-subscriptions.opml"
+	}
 	if onlyUID != "" {
 		if len(subs) == 0 {
 			http.NotFound(w, r)
 			return
 		}
 		raw, err = opml.MarshalUser(subs[0])
-		filename = "yunge-" + subs[0].Username + "-subscriptions.opml"
+		if onlyMonitored {
+			filename = "yunge-" + subs[0].Username + "-monitored-subscriptions.opml"
+		} else {
+			filename = "yunge-" + subs[0].Username + "-subscriptions.opml"
+		}
 	} else {
 		raw, err = opml.MarshalAllUsers(subs)
 	}

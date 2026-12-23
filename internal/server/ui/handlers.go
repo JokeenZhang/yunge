@@ -1665,6 +1665,16 @@ func (h *Handler) SitesPage(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		h.logger.Warn("list sites failed", "err", err)
 	}
+	trackedCount := 0
+	monitoredCount := 0
+	for _, s := range sites {
+		if s.Mode == "tracked" {
+			trackedCount++
+		}
+		if s.IsMonitored() {
+			monitoredCount++
+		}
+	}
 	cols, err := h.metaDB.ListCollections(ctx)
 	if err != nil {
 		h.logger.Warn("list collections failed", "err", err)
@@ -1687,6 +1697,8 @@ func (h *Handler) SitesPage(w http.ResponseWriter, r *http.Request) {
 		"Sidebar":              sidebar,
 		"Groups":               groups,
 		"Sites":                sites,
+		"TrackedCount":         trackedCount,
+		"MonitoredCount":       monitoredCount,
 		"Collections":          cols,
 		"TriageRules":          triageRules,
 		"AdCleanDefault":       adCleanDefault,
@@ -1805,6 +1817,8 @@ func (h *Handler) DeleteCollectionSubmit(w http.ResponseWriter, r *http.Request)
 // ExportOPMLSubmit handles GET /manage/opml/export returning the current user's tracked bloggers as OPML 2.0.
 func (h *Handler) ExportOPMLSubmit(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	rawMonitored := strings.TrimSpace(r.URL.Query().Get("monitored"))
+	onlyMonitored := rawMonitored == "1" || strings.EqualFold(rawMonitored, "true")
 	groups, err := h.metaDB.ListSiteGroups(ctx)
 	if err != nil {
 		h.logger.Error("ui export opml: list site groups failed", "err", err)
@@ -1817,16 +1831,22 @@ func (h *Handler) ExportOPMLSubmit(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "读取追踪博主失败", http.StatusInternalServerError)
 		return
 	}
+	filename := "yunge-subscriptions.opml"
+	if onlyMonitored {
+		sites = meta.FilterMonitoredSites(sites)
+		filename = "yunge-monitored-subscriptions.opml"
+	}
 	var username, displayName string
 	if p, ok := auth.PrincipalFromContext(ctx); ok {
 		username = p.Username
 		displayName = p.EffectiveDisplayName()
 	}
 	raw, err := opml.MarshalUser(opml.UserSubscriptions{
-		Username:    username,
-		DisplayName: displayName,
-		Groups:      groups,
-		Sites:       sites,
+		Username:      username,
+		DisplayName:   displayName,
+		OnlyMonitored: onlyMonitored,
+		Groups:        groups,
+		Sites:         sites,
 	})
 	if err != nil {
 		h.logger.Error("ui export opml: marshal failed", "err", err)
@@ -1834,7 +1854,7 @@ func (h *Handler) ExportOPMLSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
-	w.Header().Set("Content-Disposition", `attachment; filename="yunge-subscriptions.opml"`)
+	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(raw)

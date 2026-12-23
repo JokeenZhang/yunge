@@ -865,6 +865,8 @@ func (h *Handler) DeleteSite(w http.ResponseWriter, r *http.Request) {
 // ExportSitesOPML handles GET /api/v1/sites/opml returning the current user's tracked bloggers as OPML 2.0.
 func (h *Handler) ExportSitesOPML(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	rawMonitored := strings.TrimSpace(r.URL.Query().Get("monitored"))
+	onlyMonitored := rawMonitored == "1" || strings.EqualFold(rawMonitored, "true")
 	groups, err := h.metaDB.ListSiteGroups(ctx)
 	if err != nil {
 		h.logger.Error("export opml: list site groups failed", "err", err)
@@ -877,9 +879,15 @@ func (h *Handler) ExportSitesOPML(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to list tracked sites")
 		return
 	}
+	filename := "yunge-subscriptions.opml"
+	if onlyMonitored {
+		sites = meta.FilterMonitoredSites(sites)
+		filename = "yunge-monitored-subscriptions.opml"
+	}
 	raw, err := opml.MarshalUser(opml.UserSubscriptions{
-		Groups: groups,
-		Sites:  sites,
+		OnlyMonitored: onlyMonitored,
+		Groups:        groups,
+		Sites:         sites,
 	})
 	if err != nil {
 		h.logger.Error("export opml: marshal failed", "err", err)
@@ -887,7 +895,7 @@ func (h *Handler) ExportSitesOPML(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
-	w.Header().Set("Content-Disposition", `attachment; filename="yunge-subscriptions.opml"`)
+	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(raw)
@@ -1467,10 +1475,21 @@ func (h *Handler) DeleteSiteGroup(w http.ResponseWriter, r *http.Request) {
 // ListSites handles GET /api/v1/sites.
 func (h *Handler) ListSites(w http.ResponseWriter, r *http.Request) {
 	mode := strings.TrimSpace(r.URL.Query().Get("mode"))
+	rawMonitored := strings.TrimSpace(r.URL.Query().Get("monitored"))
+	onlyMonitored := rawMonitored == "1" || strings.EqualFold(rawMonitored, "true")
+	if onlyMonitored && mode == "" {
+		mode = "tracked"
+	}
 	sites, err := h.metaDB.ListSites(r.Context(), mode)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to list sites")
 		return
+	}
+	if onlyMonitored {
+		sites = meta.FilterMonitoredSites(sites)
+	}
+	if sites == nil {
+		sites = []meta.Site{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": sites})
 }

@@ -319,7 +319,7 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 
 	// Special adapter: GitHub repository README / directory tree discovery of in-repo Markdown articles.
 	var primaryFetchErr error
-	var pendingTitle, pendingFaviconHTML string
+	var pendingTitle, pendingFaviconHTML, discoveredRSSURL string
 	if owner, repo, isGH := capture.ParseGitHubRepo(canonEntry); isGH {
 		if pageHTML, _, err := e.fetchHTML(fetchCtx, canonEntry); err == nil {
 			if pageTitle := extractSiteTitle(pageHTML, canonEntry); pageTitle != "" && site.Title == owner+"/"+repo {
@@ -395,7 +395,9 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 				if fetchCtx.Err() != nil || i >= maxFeedFetches || activeCount >= maxDiscoveryURLs {
 					break
 				}
-				e.discoverFeed(fetchCtx, fURL, addCandidate)
+				if ok := e.discoverFeed(fetchCtx, fURL, addCandidate); ok && site.Config.RSSURL == "" && discoveredRSSURL == "" {
+					discoveredRSSURL = fURL
+				}
 			}
 		} else {
 			primaryFetchErr = entryErr
@@ -424,6 +426,10 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 		if pendingTitle != "" {
 			site.Title = pendingTitle
 		}
+		if discoveredRSSURL != "" && site.Config.RSSURL == "" {
+			site.Config.RSSURL = discoveredRSSURL
+			site.ConfigJSON = ""
+		}
 		created, uErr := e.metaDB.UpsertSite(ctx, site)
 		if uErr != nil {
 			return meta.DiscoveryBatchView{}, fmt.Errorf("upsert site: %w", uErr)
@@ -434,6 +440,37 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 		}
 		if pendingFaviconHTML != "" {
 			e.tryCacheFavicon(ctx, site.ID, pendingFaviconHTML, canonEntry, baseOrigin)
+		}
+	} else if discoveredRSSURL != "" && site.Config.RSSURL == "" {
+		// Re-read the latest site row after network probing so a concurrent manual rss_url edit is never clobbered.
+		latest, gErr := e.metaDB.GetSite(ctx, site.ID)
+		if gErr != nil {
+			e.logger.Warn("reload site before persisting discovered rss_url failed", "site_id", site.ID, "err", gErr)
+		} else if latest.Config.RSSURL == "" {
+			cfg := latest.Config
+			cfg.RSSURL = discoveredRSSURL
+			updated, uErr := e.metaDB.UpdateSite(ctx, latest.ID, meta.SitePatch{Config: &cfg})
+			if uErr != nil {
+				e.logger.Warn("persist discovered rss_url failed", "site_id", latest.ID, "rss_url", logging.RedactURL(discoveredRSSURL), "err", uErr)
+			} else {
+				site = updated
+				gName, gIcon := "", ""
+				groupOK := true
+				if site.GroupID != "" {
+					g, grpErr := e.metaDB.GetSiteGroup(ctx, site.GroupID)
+					if grpErr != nil {
+						groupOK = false
+						e.logger.Warn("load site group before syncing site.json failed", "site_id", site.ID, "group_id", site.GroupID, "err", grpErr)
+					} else {
+						gName, gIcon = g.Name, g.Icon
+					}
+				}
+				if groupOK {
+					if sErr := vault.SyncSiteMeta(e.vaultDir, site, gName, gIcon); sErr != nil {
+						e.logger.Warn("sync site.json after persisting rss_url failed", "site_id", site.ID, "err", sErr)
+					}
+				}
+			}
 		}
 	}
 
@@ -811,18 +848,19 @@ func (e *Engine) walkSitemap(ctx context.Context, smURL, targetHost string, dept
 	}
 }
 
-func (e *Engine) discoverFeed(ctx context.Context, feedURL string, add func(string, string, string)) {
+func (e *Engine) discoverFeed(ctx context.Context, feedURL string, add func(string, string, string)) bool {
 	raw, _, err := e.fetchRaw(ctx, feedURL, 5<<20)
 	if err != nil {
-		return
+		return false
 	}
 	_, items, err := connectors.ParseFeed(raw)
 	if err != nil {
-		return
+		return false
 	}
 	for _, it := range items {
 		add(it.URL, "rss", it.Published)
 	}
+	return true
 }
 
 func (e *Engine) crawlArchives(ctx context.Context, seeds []string, targetHost string, useBrowserFallback bool, maxPages int, add func(string, string, string)) {

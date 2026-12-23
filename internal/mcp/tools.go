@@ -73,7 +73,8 @@ func (s *Server) registerTools() {
 			Name:        "yunge_list_sites",
 			Description: "List tracked bloggers/sites and adhoc hosts with article counts.",
 			InputSchema: objSchema(map[string]any{
-				"mode": enumProp("Optional site mode filter", []string{"tracked", "adhoc"}),
+				"mode":      enumProp("Optional site mode filter", []string{"tracked", "adhoc"}),
+				"monitored": boolProp("When true, return only tracked bloggers with incremental sync or content watch enabled"),
 			}),
 			Handler: s.toolListSites,
 		},
@@ -326,14 +327,22 @@ func (s *Server) toolListArticles(ctx context.Context, rawArgs json.RawMessage) 
 
 func (s *Server) toolListSites(ctx context.Context, rawArgs json.RawMessage) (any, error) {
 	var args struct {
-		Mode string `json:"mode"`
+		Mode      string `json:"mode"`
+		Monitored bool   `json:"monitored"`
 	}
 	if err := decodeArgs(rawArgs, &args); err != nil {
 		return nil, err
 	}
-	sites, err := s.metaDB.ListSites(ctx, strings.TrimSpace(args.Mode))
+	mode := strings.TrimSpace(args.Mode)
+	if args.Monitored && mode == "" {
+		mode = "tracked"
+	}
+	sites, err := s.metaDB.ListSites(ctx, mode)
 	if err != nil {
 		return nil, err
+	}
+	if args.Monitored {
+		sites = meta.FilterMonitoredSites(sites)
 	}
 	if sites == nil {
 		sites = []meta.Site{}

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -611,5 +612,76 @@ func TestArchiveIndexMonthlyCrawlAndAntiBotFallback(t *testing.T) {
 	}
 	if renderedView.Total != 1 || !strings.HasSuffix(renderedView.Candidates[0].URL, "/posts/rendered-one") {
 		t.Fatalf("unexpected rendered candidates: %+v", renderedView.Candidates)
+	}
+}
+
+func TestDiscoverPersistsValidRSSFeedWithoutOverwritingManual(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><head><title>Feed Blog</title><link rel="alternate" type="application/rss+xml" href="/broken.xml"><link rel="alternate" type="application/rss+xml" href="/feed.xml"></head><body><a href="/posts/a">A</a></body></html>`))
+		case "/feed.xml":
+			w.Header().Set("Content-Type", "application/rss+xml")
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Feed Blog</title><link>` + "http://" + r.Host + `</link><item><title>Feed Post</title><link>` + "http://" + r.Host + `/posts/from-feed</link></item></channel></rss>`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	vaultDir := filepath.Join(dir, "vault")
+	metaDB, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+
+	eng := NewEngine(metaDB, nil, queue.NewScheduler(metaDB), vaultDir, "YungeTest/1.0", nil)
+	eng.SetHTTPClient(srv.Client())
+
+	// New site: skips 404 /broken.xml and persists valid /feed.xml.
+	view, err := eng.Discover(context.Background(), srv.URL+"/")
+	if err != nil {
+		t.Fatalf("discover: %v", err)
+	}
+	wantRSS := srv.URL + "/feed.xml"
+	if view.Site.Config.RSSURL != wantRSS {
+		t.Fatalf("expected discovered rss_url=%q, got %q", wantRSS, view.Site.Config.RSSURL)
+	}
+
+	// Existing tracked site with empty rss_url updates DB and syncs vault/sites/<site_key>/site.json.
+	emptyCfg := view.Site.Config
+	emptyCfg.RSSURL = ""
+	trackedMode := "tracked"
+	if _, err := metaDB.UpdateSite(context.Background(), view.Site.ID, meta.SitePatch{Mode: &trackedMode, Config: &emptyCfg}); err != nil {
+		t.Fatalf("clear rss_url: %v", err)
+	}
+	viewExisting, err := eng.Discover(context.Background(), srv.URL+"/")
+	if err != nil {
+		t.Fatalf("existing-site discover: %v", err)
+	}
+	if viewExisting.Site.Config.RSSURL != wantRSS {
+		t.Fatalf("expected existing site rss_url=%q, got %q", wantRSS, viewExisting.Site.Config.RSSURL)
+	}
+	siteJSON, err := os.ReadFile(filepath.Join(vaultDir, "sites", view.Site.SiteKey, "site.json"))
+	if err != nil || !strings.Contains(string(siteJSON), wantRSS) {
+		t.Fatalf("expected site.json synced with rss_url=%q, err=%v body=%s", wantRSS, err, string(siteJSON))
+	}
+
+	// Manual rss_url must NOT be overwritten on subsequent discovery.
+	manualRSS := srv.URL + "/manual-feed.xml"
+	cfg := view.Site.Config
+	cfg.RSSURL = manualRSS
+	if _, err := metaDB.UpdateSite(context.Background(), view.Site.ID, meta.SitePatch{Config: &cfg}); err != nil {
+		t.Fatalf("update manual rss_url: %v", err)
+	}
+	view2, err := eng.Discover(context.Background(), srv.URL+"/")
+	if err != nil {
+		t.Fatalf("second discover: %v", err)
+	}
+	if view2.Site.Config.RSSURL != manualRSS {
+		t.Fatalf("manual rss_url overwritten: got %q, want %q", view2.Site.Config.RSSURL, manualRSS)
 	}
 }

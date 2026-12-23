@@ -207,7 +207,7 @@ func TestMultiUserSetupLoginRBACAndIsolation(t *testing.T) {
 	}
 	siteA, err := wsAlice.MetaDB.UpsertSite(ctx, meta.Site{
 		SiteKey: "alice.blog", Host: "alice.blog", Title: "Alice Blog",
-		BaseURL: "https://alice.blog", Mode: "tracked",
+		BaseURL: "https://alice.blog", Mode: "tracked", SyncEnabled: true,
 		Config: meta.SiteConfig{RSSURL: "https://alice.blog/rss.xml"},
 	})
 	if err != nil {
@@ -285,6 +285,29 @@ func TestMultiUserSetupLoginRBACAndIsolation(t *testing.T) {
 	h.ServeHTTP(aliceOpmlRec, aliceOpmlReq)
 	if aliceOpmlRec.Code != http.StatusOK || !strings.Contains(aliceOpmlRec.Body.String(), "Alice Blog") || strings.Contains(aliceOpmlRec.Body.String(), "Bob Blog") {
 		t.Fatalf("unexpected alice self OPML: code=%d body=%s", aliceOpmlRec.Code, aliceOpmlRec.Body.String())
+	}
+
+	// Admin monitored-only OPML export includes Alice (sync enabled) and excludes Bob (unmonitored).
+	monOpmlReq := httptest.NewRequest(http.MethodGet, "/api/v1/admin/opml/export?monitored=1", nil)
+	monOpmlReq.AddCookie(adminCookie)
+	monOpmlRec := httptest.NewRecorder()
+	h.ServeHTTP(monOpmlRec, monOpmlReq)
+	if monOpmlRec.Code != http.StatusOK || !strings.Contains(monOpmlRec.Header().Get("Content-Disposition"), "yunge-all-monitored-subscriptions.opml") || !strings.Contains(monOpmlRec.Body.String(), "<title>芸阁全员监控中追踪博主汇总</title>") || !strings.Contains(monOpmlRec.Body.String(), "Alice Blog") || strings.Contains(monOpmlRec.Body.String(), "Bob Blog") {
+		t.Fatalf("unexpected admin monitored OPML: code=%d disp=%q body=%s", monOpmlRec.Code, monOpmlRec.Header().Get("Content-Disposition"), monOpmlRec.Body.String())
+	}
+	userMonReq := httptest.NewRequest(http.MethodGet, "/admin/opml/export?user_id="+bob.ID+"&monitored=1", nil)
+	userMonReq.AddCookie(adminCookie)
+	userMonRec := httptest.NewRecorder()
+	h.ServeHTTP(userMonRec, userMonReq)
+	if userMonRec.Code != http.StatusOK || !strings.Contains(userMonRec.Header().Get("Content-Disposition"), "yunge-bob-monitored-subscriptions.opml") || strings.Contains(userMonRec.Body.String(), "Bob Blog") {
+		t.Fatalf("unexpected bob monitored OPML: code=%d disp=%q body=%s", userMonRec.Code, userMonRec.Header().Get("Content-Disposition"), userMonRec.Body.String())
+	}
+	subsReq := httptest.NewRequest(http.MethodGet, "/admin/subscriptions", nil)
+	subsReq.AddCookie(adminCookie)
+	subsRec := httptest.NewRecorder()
+	h.ServeHTTP(subsRec, subsReq)
+	if subsRec.Code != http.StatusOK || !strings.Contains(subsRec.Body.String(), "正文监听") || !strings.Contains(subsRec.Body.String(), "/admin/opml/export?monitored=1") {
+		t.Fatalf("unexpected /admin/subscriptions page: code=%d", subsRec.Code)
 	}
 
 	// 5. Personal API Token scope & Chrome extension origin routing.

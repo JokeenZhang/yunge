@@ -167,6 +167,7 @@ func New(
 	mux.Handle("DELETE /api/v1/site-groups/{id}", s.requireAPIAuth(http.HandlerFunc(apiH.DeleteSiteGroup)))
 
 	mux.Handle("GET /api/v1/sites", s.requireAPIAuth(http.HandlerFunc(apiH.ListSites)))
+	mux.Handle("GET /api/v1/sites/opml", s.requireAPIAuth(http.HandlerFunc(apiH.ExportSitesOPML)))
 	mux.Handle("GET /api/v1/sites/{id}", s.requireAPIAuth(http.HandlerFunc(apiH.GetSite)))
 	mux.Handle("PATCH /api/v1/sites/{id}", s.requireAPIAuth(http.HandlerFunc(apiH.UpdateSite)))
 	mux.Handle("DELETE /api/v1/sites/{id}", s.requireAPIAuth(http.HandlerFunc(apiH.DeleteSite)))
@@ -262,6 +263,7 @@ func New(
 	mux.Handle("POST /jobs/retry-dead", s.requireUIAuth(http.HandlerFunc(uiH.RetryDeadSubmit)))
 	mux.Handle("POST /jobs/clear-finished", s.requireUIAuth(http.HandlerFunc(uiH.ClearFinishedSubmit)))
 	mux.Handle("GET /manage", s.requireUIAuth(http.HandlerFunc(uiH.SitesPage)))
+	mux.Handle("GET /manage/opml/export", s.requireUIAuth(http.HandlerFunc(uiH.ExportOPMLSubmit)))
 	mux.Handle("POST /manage/groups", s.requireUIAuth(http.HandlerFunc(uiH.CreateGroupSubmit)))
 	mux.Handle("POST /manage/groups/{id}/update", s.requireUIAuth(http.HandlerFunc(uiH.UpdateGroupSubmit)))
 	mux.Handle("POST /manage/groups/{id}/delete", s.requireUIAuth(http.HandlerFunc(uiH.DeleteGroupSubmit)))
