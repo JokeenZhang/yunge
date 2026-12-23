@@ -123,12 +123,10 @@ func (h *Handler) resolveURLBatch(ctx context.Context, baseURL string, urls []st
 				res.ArticleID = target.ID
 				res.ShortID = target.ShortID
 				res.Title = target.Title
+				res.ArchivedAt = target.ArchivedAt
 				res.ArticlePath = "/articles/" + pubID
 				res.ArticleURL = baseURL + res.ArticlePath
 				res.GoURL = baseURL + "/go/" + pubID
-				if art, aErr := h.metaDB.GetArticle(ctx, target.ID); aErr == nil {
-					res.ArchivedAt = art.ArchivedAt
-				}
 				break
 			}
 		}

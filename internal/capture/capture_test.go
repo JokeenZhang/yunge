@@ -1151,3 +1151,57 @@ func TestSyntaxAdaptationTrafilaturaCodeTablesAndRichElements(t *testing.T) {
 		t.Errorf("restoreTrafilaturaCodeBlocks promoted inline <li><code> to <pre>: %s", restoredLi)
 	}
 }
+
+func TestRecapturePreservesSiYuanBlockID(t *testing.T) {
+	body := strings.Repeat("这是一篇用于验证重新抓取保留思源块绑定的测试正文。", 20)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<html><head><title>SiYuan Bind Post</title></head><body><article><h1>SiYuan Bind Post</h1><p>` + body + `</p></article></body></html>`))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	vaultDir := filepath.Join(dir, "vault")
+	metaDB, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+
+	p := NewPipeline(vaultDir, metaDB, media.NewStore(vaultDir, metaDB, nil, nil), "", "YungeTest/1.0", nil)
+	p.SetHTTPClient(srv.Client())
+	ctx := context.Background()
+
+	targetURL := srv.URL + "/post/1"
+	first, err := p.CaptureURL(ctx, targetURL, "manual", "sy-cap-1")
+	if err != nil {
+		t.Fatalf("initial capture: %v", err)
+	}
+	blockID := "20261224033000-keepme1"
+	updated, err := metaDB.UpdateArticle(ctx, first.Article.ID, meta.ArticlePatch{SiYuanBlockID: &blockID})
+	if err != nil {
+		t.Fatalf("bind siyuan_block_id: %v", err)
+	}
+	if err := vault.SyncArticleMeta(vaultDir, updated); err != nil {
+		t.Fatalf("sync meta.json: %v", err)
+	}
+
+	// Recapture identical page (no revision created) must keep siyuan_block_id in BOTH DB and meta.json.
+	second, err := p.CaptureURL(ctx, targetURL, "manual", "sy-cap-2")
+	if err != nil {
+		t.Fatalf("recapture: %v", err)
+	}
+	if second.RevisionCreated {
+		t.Fatalf("expected no revision created for identical recapture")
+	}
+	if second.Article.SiYuanBlockID != blockID {
+		t.Fatalf("DB lost siyuan_block_id after recapture: got %q, want %q", second.Article.SiYuanBlockID, blockID)
+	}
+	am, err := vault.ReadArticleMeta(vaultDir, second.Article.VaultRelPath)
+	if err != nil {
+		t.Fatalf("read meta.json: %v", err)
+	}
+	if am.SiYuanBlockID != blockID {
+		t.Fatalf("meta.json lost siyuan_block_id after recapture: got %q, want %q", am.SiYuanBlockID, blockID)
+	}
+}

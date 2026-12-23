@@ -122,6 +122,15 @@ func TestMergeSyncedNoteIdempotentAndSSRFBlock(t *testing.T) {
 		t.Fatalf("expected cloud metadata IP blocked even with AllowPrivateLAN=true, got %v", err)
 	}
 
+	// Zoned IPv6 link-local address must also be blocked (cannot bypass via %zone).
+	_, err = TestSiYuanConnection(context.Background(), SiYuanConfig{
+		Endpoint:        "http://[fe80::1%25lo0]:6806",
+		AllowPrivateLAN: true,
+	}, client)
+	if err == nil || !strings.Contains(err.Error(), "blocked") {
+		t.Fatalf("expected zoned IPv6 link-local address blocked, got %v", err)
+	}
+
 	// Query parameters and fragments are rejected in endpoint to prevent secret leaks.
 	if err := ValidateSiYuanEndpoint("http://127.0.0.1:6806?token=secret"); err == nil {
 		t.Fatalf("expected query string rejected in siyuan endpoint")

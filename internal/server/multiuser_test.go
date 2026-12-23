@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/yunge-org/yunge/internal/auth"
+	"github.com/yunge-org/yunge/internal/capture"
 	"github.com/yunge-org/yunge/internal/db/meta"
 	"github.com/yunge-org/yunge/internal/db/system"
 	"github.com/yunge-org/yunge/internal/queue"
@@ -214,15 +215,16 @@ func TestMultiUserSetupLoginRBACAndIsolation(t *testing.T) {
 		relA()
 		t.Fatalf("upsert alice site: %v", err)
 	}
-	relDir := vault.ArticleRelDir("tracked", siteA.SiteKey, "2026-01-01T00:00:00Z", "11223344", "Alice Secret")
+	aliceHash := capture.URLHash("https://alice.blog/secret")
+	relDir := vault.ArticleRelDir("tracked", siteA.SiteKey, "2026-01-01T00:00:00Z", aliceHash, "Alice Secret")
 	_, _ = vault.WriteArticleAtomic(wsAlice.VaultDir, "a1", relDir, vault.ArticleMeta{
 		ID: meta.NewID(), SiteKey: siteA.SiteKey, SiteHost: siteA.Host, SiteMode: "tracked",
 		OriginalURL: "https://alice.blog/secret", CanonicalURL: "https://alice.blog/secret",
-		URLHash: "11223344", Title: "Alice Secret", ArchiveStatus: "archived",
+		URLHash: aliceHash, Title: "Alice Secret", ArchiveStatus: "archived",
 	}, "# Secret\n", "<article><p>Alice private content</p></article>")
 	artA, err := wsAlice.MetaDB.UpsertArticle(ctx, meta.Article{
 		SiteID: siteA.ID, OriginalURL: "https://alice.blog/secret", CanonicalURL: "https://alice.blog/secret",
-		URLHash: "11223344", Title: "Alice Secret", ArchiveStatus: "archived", VaultRelPath: relDir,
+		URLHash: aliceHash, Title: "Alice Secret", ArchiveStatus: "archived", VaultRelPath: relDir,
 	})
 	if err != nil {
 		relA()
@@ -365,6 +367,27 @@ func TestMultiUserSetupLoginRBACAndIsolation(t *testing.T) {
 	h.ServeHTTP(roPostRec, roPost)
 	if roPostRec.Code != http.StatusForbidden {
 		t.Fatalf("expected readonly PAT POST blocked (403), got %d", roPostRec.Code)
+	}
+
+	// Readonly PAT with cross-origin headers (e.g. Linkding Tampermonkey userscript) MUST be allowed on POST /api/v1/resolve.
+	roResolve := httptest.NewRequest(http.MethodPost, "/api/v1/resolve", strings.NewReader(`{"urls":["https://alice.blog/secret"]}`))
+	roResolve.Header.Set("Authorization", "Bearer "+roRaw)
+	roResolve.Header.Set("Content-Type", "application/json")
+	roResolve.Header.Set("Origin", "https://linkding.example.com")
+	roResolve.Header.Set("Sec-Fetch-Site", "cross-site")
+	roResolveRec := httptest.NewRecorder()
+	h.ServeHTTP(roResolveRec, roResolve)
+	if roResolveRec.Code != http.StatusOK || !strings.Contains(roResolveRec.Body.String(), `"archived":true`) {
+		t.Fatalf("expected readonly cross-origin PAT POST /api/v1/resolve allowed, got %d body=%s", roResolveRec.Code, roResolveRec.Body.String())
+	}
+
+	// Admin subscriptions API supports ?monitored=1 filtering.
+	admSubReq := httptest.NewRequest(http.MethodGet, "/api/v1/admin/subscriptions?monitored=1", nil)
+	admSubReq.AddCookie(adminCookie)
+	admSubRec := httptest.NewRecorder()
+	h.ServeHTTP(admSubRec, admSubReq)
+	if admSubRec.Code != http.StatusOK || !strings.Contains(admSubRec.Body.String(), "Alice Blog") || strings.Contains(admSubRec.Body.String(), "Bob Blog") {
+		t.Fatalf("unexpected /api/v1/admin/subscriptions?monitored=1: code=%d body=%s", admSubRec.Code, admSubRec.Body.String())
 	}
 
 	// Readonly PAT MUST be blocked from Web UI routes (especially minting full PATs).

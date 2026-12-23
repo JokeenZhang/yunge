@@ -287,11 +287,12 @@ type ArticleBlobRef struct {
 
 // ArticleLinkTarget identifies an archived article matched by canonical URL hash.
 type ArticleLinkTarget struct {
-	ID      string `json:"id"`
-	ShortID string `json:"short_id,omitempty"`
-	SiteID  string `json:"site_id"`
-	Title   string `json:"title"`
-	URLHash string `json:"url_hash"`
+	ID         string `json:"id"`
+	ShortID    string `json:"short_id,omitempty"`
+	SiteID     string `json:"site_id"`
+	Title      string `json:"title"`
+	URLHash    string `json:"url_hash"`
+	ArchivedAt string `json:"archived_at,omitempty"`
 }
 
 // PublicID returns the canonical short_id for external URLs, falling back to ID.

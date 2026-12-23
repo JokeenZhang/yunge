@@ -641,10 +641,18 @@ func (s *Server) handleAdminAPIMigrateLegacy(w http.ResponseWriter, r *http.Requ
 
 func (s *Server) handleAdminAPISubscriptions(w http.ResponseWriter, r *http.Request) {
 	onlyUID := strings.TrimSpace(r.URL.Query().Get("user_id"))
+	rawMonitored := strings.TrimSpace(r.URL.Query().Get("monitored"))
+	onlyMonitored := rawMonitored == "1" || strings.EqualFold(rawMonitored, "true")
 	subs, err := s.tenants.CollectAllSubscriptions(r.Context(), onlyUID)
 	if err != nil {
 		writeJSONErr(w, http.StatusInternalServerError, "failed collecting subscriptions")
 		return
+	}
+	if onlyMonitored {
+		for i := range subs {
+			subs[i].Sites = meta.FilterMonitoredSites(subs[i].Sites)
+			subs[i].OnlyMonitored = true
+		}
 	}
 	writeJSONData(w, http.StatusOK, map[string]any{"items": subs})
 }

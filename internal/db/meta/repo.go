@@ -2201,7 +2201,7 @@ func (d *DB) LookupArticleLinksByURLHashes(ctx context.Context, hashes []string)
 		}
 
 		q := fmt.Sprintf(
-			`SELECT id, short_id, site_id, title, url_hash FROM articles WHERE url_hash IN (%s)`,
+			`SELECT id, short_id, site_id, title, url_hash, COALESCE(archived_at, '') FROM articles WHERE url_hash IN (%s)`,
 			placeholders,
 		)
 		rows, err := d.read.QueryContext(ctx, q, args...)
@@ -2210,7 +2210,7 @@ func (d *DB) LookupArticleLinksByURLHashes(ctx context.Context, hashes []string)
 		}
 		for rows.Next() {
 			var t ArticleLinkTarget
-			if err := rows.Scan(&t.ID, &t.ShortID, &t.SiteID, &t.Title, &t.URLHash); err != nil {
+			if err := rows.Scan(&t.ID, &t.ShortID, &t.SiteID, &t.Title, &t.URLHash, &t.ArchivedAt); err != nil {
 				_ = rows.Close()
 				return nil, fmt.Errorf("scan article link target: %w", err)
 			}

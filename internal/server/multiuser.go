@@ -757,7 +757,7 @@ func (s *Server) requireUserAPI(fn func(ws *tenant.Workspace, w http.ResponseWri
 			return
 		}
 		if p.AuthMethod == auth.MethodPAT && !isSameOrigin(r) {
-			allowExt := r.URL.Path == "/api/v1/ingest/clip" && isExtensionOrigin(r)
+			allowExt := (r.URL.Path == "/api/v1/ingest/clip" && isExtensionOrigin(r)) || r.URL.Path == "/api/v1/resolve"
 			// Non-browser Bearer callers (no Origin/Sec-Fetch-Site) pass isSameOrigin automatically.
 			if !allowExt && (r.Header.Get("Origin") != "" || r.Header.Get("Sec-Fetch-Site") != "") {
 				writeJSONErr(w, http.StatusForbidden, "forbidden cross-origin request")
@@ -768,7 +768,7 @@ func (s *Server) requireUserAPI(fn func(ws *tenant.Workspace, w http.ResponseWri
 			writeJSONErr(w, http.StatusForbidden, "admin account cannot access user archive endpoints")
 			return
 		}
-		if p.IsReadOnly() && isMutatingMethod(r.Method) && r.URL.Path != "/mcp" {
+		if p.IsReadOnly() && isMutatingMethod(r.Method) && r.URL.Path != "/mcp" && r.URL.Path != "/api/v1/resolve" {
 			writeJSONErr(w, http.StatusForbidden, "readonly api token cannot perform write operations")
 			return
 		}

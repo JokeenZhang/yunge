@@ -452,6 +452,7 @@ func (p *Pipeline) processAndStore(
 		TriageReason:  triageReason,
 		TriageSource:  triageSource,
 		UserNote:      existing.UserNote,
+		SiYuanBlockID: existing.SiYuanBlockID,
 		Tags:          existing.Tags,
 		Collections:   existing.CollectionNames,
 		ArchiveStatus: archiveStatus,
@@ -528,6 +529,7 @@ func (p *Pipeline) processAndStore(
 		TriageReason:        triageReason,
 		TriageSource:        triageSource,
 		UserNote:            existing.UserNote,
+		SiYuanBlockID:       existing.SiYuanBlockID,
 		ArchiveStatus:       archiveStatus,
 		CaptureEngine:       engine,
 		IngestSource:        firstNonEmpty(ingestSource, "manual"),
@@ -584,8 +586,8 @@ func (p *Pipeline) processAndStore(
 		)
 	}
 
-	// If a concurrent manual triage lock won, revision metadata updated, or short_id resolved a collision, sync disk meta.json.
-	if revisionCreated || (saved.ShortID != "" && saved.ShortID != am.ShortID) || (saved.TriageSource == "manual" && (saved.TriageSource != am.TriageSource || saved.TriageStatus != am.TriageStatus)) {
+	// If a concurrent manual triage lock won, revision metadata updated, short_id resolved a collision, or siyuan_block_id changed, sync disk meta.json.
+	if revisionCreated || (saved.ShortID != "" && saved.ShortID != am.ShortID) || (saved.SiYuanBlockID != "" && saved.SiYuanBlockID != am.SiYuanBlockID) || (saved.TriageSource == "manual" && (saved.TriageSource != am.TriageSource || saved.TriageStatus != am.TriageStatus)) {
 		if syncErr := vault.SyncArticleMeta(p.vaultDir, saved); syncErr != nil {
 			p.logger.Warn("failed syncing updated article metadata to meta.json", "article_id", saved.ID, "err", syncErr)
 		}
@@ -869,6 +871,7 @@ func (p *Pipeline) RestoreRevision(ctx context.Context, articleID string, revNo 
 		TriageReason:  art.TriageReason,
 		TriageSource:  art.TriageSource,
 		UserNote:      art.UserNote,
+		SiYuanBlockID: art.SiYuanBlockID,
 		Tags:          art.Tags,
 		Collections:   art.CollectionNames,
 		ArchiveStatus: restoredArchiveStatus,

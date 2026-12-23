@@ -218,7 +218,10 @@ func NewSiYuanHTTPClient(allowPrivateLAN bool) *http.Client {
 			if err != nil {
 				return fmt.Errorf("invalid target ip %q", host)
 			}
-			addr = addr.Unmap()
+			addr = addr.Unmap().WithZone("")
+			if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
+				return fmt.Errorf("blocked non-routable or metadata address %s", addr)
+			}
 			for _, prefix := range siyuanAlwaysBlockedNet {
 				if prefix.Contains(addr) {
 					return fmt.Errorf("blocked non-routable or metadata address %s", addr)
