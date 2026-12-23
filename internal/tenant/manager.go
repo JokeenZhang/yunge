@@ -477,6 +477,7 @@ func (m *Manager) openWorkspace(userID string, runner *queue.Runner) (*Workspace
 	}
 	disc := discovery.NewEngine(metaDB, mediaStore, userSched, vaultDir, m.opts.UserAgent, m.logger)
 	disc.SetGitHubToken(m.opts.GitHubToken)
+	disc.SetRendererClient(capture.NewRendererClient(m.opts.RendererURL))
 	gs := globalsearch.New(metaDB, searchDB, m.logger)
 
 	apiH := api.NewHandler(metaDB, searchDB, userSched, runner, pipeline, disc, vaultDir, m.logger)

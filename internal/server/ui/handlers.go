@@ -828,19 +828,27 @@ func (h *Handler) DiscoverPage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	prefillEntryOnly := r.URL.Query().Get("entry_page_only") == "1"
+	prefillFollowPagination := r.URL.Query().Get("follow_pagination") == "1"
+	prefillMaxPages := 40
+	if mp, err := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("max_pages"))); err == nil && mp >= 1 && mp <= 200 {
+		prefillMaxPages = mp
+	}
 
 	h.exec(w, "discover.html", map[string]any{
-		"Title":            "整站历史发现 · 芸阁",
-		"Sidebar":          sidebar,
-		"Batch":            batch,
-		"Groups":           groups,
-		"DefaultSelector":  defaultSelector,
-		"SampleURL":        sampleURL,
-		"BuiltinRules":     capture.BuiltinSiteRules(),
-		"PrefillURL":       prefillURL,
-		"PrefillEntryOnly": prefillEntryOnly,
-		"Flash":            strings.TrimSpace(r.URL.Query().Get("msg")),
-		"FlashError":       strings.TrimSpace(r.URL.Query().Get("err")),
+		"Title":                   "整站历史发现 · 芸阁",
+		"Sidebar":                 sidebar,
+		"Batch":                   batch,
+		"Groups":                  groups,
+		"DefaultSelector":         defaultSelector,
+		"SampleURL":               sampleURL,
+		"BuiltinRules":            capture.BuiltinSiteRules(),
+		"PrefillURL":              prefillURL,
+		"PrefillEntryOnly":        prefillEntryOnly,
+		"PrefillFollowPagination": prefillFollowPagination,
+		"PrefillMaxPages":         prefillMaxPages,
+		"RendererEnabled":         h.discovery != nil && h.discovery.RendererEnabled(),
+		"Flash":                   strings.TrimSpace(r.URL.Query().Get("msg")),
+		"FlashError":              strings.TrimSpace(r.URL.Query().Get("err")),
 	})
 }
 
@@ -854,15 +862,27 @@ func (h *Handler) DiscoverSubmit(w http.ResponseWriter, r *http.Request) {
 	entryURL := strings.TrimSpace(r.FormValue("url"))
 	recursiveTree := r.FormValue("recursive_github_tree") == "1"
 	entryOnly := r.FormValue("entry_page_only") == "1"
+	followPagination := r.FormValue("follow_pagination") == "1"
+	browserFallback := r.FormValue("use_browser_fallback") == "1"
+	maxPages := 40
+	if mp, err := strconv.Atoi(strings.TrimSpace(r.FormValue("max_pages"))); err == nil && mp > 0 {
+		maxPages = mp
+	}
 	view, err := h.discovery.DiscoverWithOptions(r.Context(), entryURL, discovery.DiscoverOptions{
 		RecursiveGitHubTree: recursiveTree,
 		EntryPageOnly:       entryOnly,
+		FollowPagination:    followPagination,
+		MaxPages:            maxPages,
+		UseBrowserFallback:  browserFallback,
 	})
 	baseQuery := "url=" + urlQueryEscape(entryURL)
 	if entryOnly {
 		baseQuery += "&entry_page_only=1"
 	} else {
 		baseQuery += "&entry_page_only=0"
+	}
+	if followPagination {
+		baseQuery += "&follow_pagination=1&max_pages=" + strconv.Itoa(maxPages)
 	}
 	if err != nil {
 		http.Redirect(w, r, "/discover?"+baseQuery+"&err="+urlQueryEscape("发现失败："+err.Error()), http.StatusSeeOther)

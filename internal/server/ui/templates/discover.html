@@ -24,6 +24,21 @@
       <input type="checkbox" name="entry_page_only" value="1" {{if .PrefillEntryOnly}}checked{{end}}>
       仅发现当前入口页内链接（适合专栏/目录页，如 /Daily/、/archives/）
     </label>
+    <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap; font-size:13px; color:var(--muted);">
+      <label style="display:flex; align-items:center; gap:6px;">
+        <input type="checkbox" name="follow_pagination" value="1" {{if .PrefillFollowPagination}}checked{{end}}>
+        深度翻页 / 按月归档探测（适合无 Sitemap、需点“下一页”的博客，如 ruanyifeng.com）
+      </label>
+      <label style="display:flex; align-items:center; gap:4px;">
+        <span>最多翻页</span>
+        <input type="number" name="max_pages" min="1" max="200" value="{{if gt .PrefillMaxPages 0}}{{.PrefillMaxPages}}{{else}}40{{end}}" style="width:72px; padding:2px 6px;">
+        <span>页</span>
+      </label>
+    </div>
+    <label style="display:flex; align-items:center; gap:6px; font-size:13px; color:var(--muted);">
+      <input type="checkbox" name="use_browser_fallback" value="1" {{if not .RendererEnabled}}disabled{{end}}>
+      遇 403/反爬校验时尝试浏览器渲染降级{{if .RendererEnabled}}（Playwright 渲染器已启用）{{else}}（当前未配置 Playwright 渲染容器，需启用 browser profile 或改用浏览器扩展剪藏）{{end}}
+    </label>
     <!-- Opt-in recursive GitHub Trees API scan (unchecked by default) -->
     <label style="display:flex; align-items:center; gap:6px; font-size:13px; color:var(--muted);">
       <input type="checkbox" name="recursive_github_tree" value="1">

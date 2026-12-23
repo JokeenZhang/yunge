@@ -39,7 +39,44 @@ const (
 	maxArchiveDepth     = 5
 	maxSitemapXMLBytes  = 25 << 20
 	maxPaginationVisits = 40
+	maxFollowPagesLimit = 200
 )
+
+// ErrAntiBotBlocked indicates the target returned a 403/429/503 or JS anti-bot challenge.
+var ErrAntiBotBlocked = errors.New("blocked by anti-bot challenge")
+
+type httpStatusError struct {
+	status int
+}
+
+func (e httpStatusError) Error() string {
+	return fmt.Sprintf("HTTP %d", e.status)
+}
+
+func isChallengeStatus(status int) bool {
+	return status == http.StatusForbidden || status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable
+}
+
+func isAntiBotChallengeHTML(body string) bool {
+	lower := strings.ToLower(body)
+	if len(lower) > 64<<10 {
+		lower = lower[:64<<10]
+	}
+	markers := []string{
+		"just a moment...",
+		"checking your browser",
+		"cf-browser-verification",
+		"enable javascript and cookies",
+		"please turn javascript on",
+		"attention required! | cloudflare",
+	}
+	for _, m := range markers {
+		if strings.Contains(lower, m) {
+			return true
+		}
+	}
+	return false
+}
 
 // Engine runs three-tier historical article discovery (Sitemap -> Archive crawl -> RSS)
 // plus a GitHub repository Markdown adapter (with opt-in recursive Trees API) and Favicon caching.
@@ -49,6 +86,8 @@ type Engine struct {
 	scheduler     *queue.Scheduler
 	vaultDir      string
 	httpClient    *http.Client
+	renderer      *capture.RendererClient
+	pageDelay     time.Duration
 	userAgent     string
 	githubToken   string
 	githubAPIBase string
@@ -59,6 +98,19 @@ type Engine struct {
 type DiscoverOptions struct {
 	RecursiveGitHubTree bool `json:"recursive_github_tree"`
 	EntryPageOnly       bool `json:"entry_page_only"`
+	FollowPagination    bool `json:"follow_pagination"`
+	MaxPages            int  `json:"max_pages"`
+	UseBrowserFallback  bool `json:"use_browser_fallback"`
+}
+
+func (o DiscoverOptions) normalizedMaxPages() int {
+	if o.MaxPages <= 0 {
+		return maxPaginationVisits
+	}
+	if o.MaxPages > maxFollowPagesLimit {
+		return maxFollowPagesLimit
+	}
+	return o.MaxPages
 }
 
 // NewEngine creates a discovery engine protected by the SSRF-safe HTTP client.
@@ -82,10 +134,29 @@ func NewEngine(
 		scheduler:     scheduler,
 		vaultDir:      vaultDir,
 		httpClient:    security.NewSafeHTTPClient(25 * time.Second),
+		pageDelay:     200 * time.Millisecond,
 		userAgent:     userAgent,
 		githubAPIBase: "https://api.github.com",
 		logger:        logger,
 	}
+}
+
+// SetRendererClient configures the optional isolated L2 Playwright renderer for anti-bot fallback.
+func (e *Engine) SetRendererClient(rc *capture.RendererClient) {
+	e.renderer = rc
+}
+
+// RendererEnabled reports whether L2 Playwright renderer fallback is available.
+func (e *Engine) RendererEnabled() bool {
+	return e.renderer != nil && e.renderer.Enabled()
+}
+
+// SetPageDelay overrides the polite delay between deep-pagination discovery requests (0 disables in tests).
+func (e *Engine) SetPageDelay(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	e.pageDelay = d
 }
 
 // SetGitHubToken configures an optional token used only for api.github.com recursive tree requests.
@@ -137,10 +208,21 @@ func (e *Engine) Discover(ctx context.Context, entryURL string) (meta.DiscoveryB
 func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts DiscoverOptions) (meta.DiscoveryBatchView, error) {
 	// Cap remote network probing runtime without cancelling final DB persistence
 	// if valid candidates were already collected before the fetch budget expired.
+	maxPages := opts.normalizedMaxPages()
+	budget := 45 * time.Second
+	if opts.FollowPagination {
+		scaled := time.Duration(maxPages) * 3 * time.Second
+		if scaled > budget {
+			budget = scaled
+		}
+		if budget > 3*time.Minute {
+			budget = 3 * time.Minute
+		}
+	}
 	fetchCtx := ctx
-	if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > 50*time.Second {
+	if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > budget+5*time.Second {
 		var cancelFetch context.CancelFunc
-		fetchCtx, cancelFetch = context.WithTimeout(ctx, 45*time.Second)
+		fetchCtx, cancelFetch = context.WithTimeout(ctx, budget)
 		defer cancelFetch()
 	}
 	canonEntry, host, err := capture.CanonicalizeURL(entryURL)
@@ -265,10 +347,10 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 				e.logger.Warn("github recursive tree API failed", "owner", owner, "repo", repo, "err", err)
 			}
 		}
-	} else if opts.EntryPageOnly {
-		// Entry-page-only mode: skip site-wide sitemaps/RSS and collect only links inside the submitted page/column.
+	} else if opts.EntryPageOnly || opts.FollowPagination {
+		// Entry-page or deep-pagination mode: traverse entry page, pagination links, and archive indexes.
 		var entryTitle, entryHTML string
-		entryTitle, entryHTML, primaryFetchErr = e.discoverEntryPageMeta(fetchCtx, site.ID, canonEntry, baseOrigin, host, site.Title, addCandidate)
+		entryTitle, entryHTML, primaryFetchErr = e.discoverEntryPageMeta(fetchCtx, site.ID, canonEntry, baseOrigin, host, site.Title, opts, maxPages, addCandidate)
 		if site.ID == "" {
 			if entryTitle != "" && site.Title == host {
 				pendingTitle = entryTitle
@@ -289,7 +371,7 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 		}
 
 		// Fetch entry HTML once to discover RSS/Atom feeds, favicon, and fallback archive links.
-		entryHTML, _, entryErr := e.fetchHTML(fetchCtx, canonEntry)
+		entryHTML, _, entryErr := e.fetchHTMLWithFallback(fetchCtx, canonEntry, opts.UseBrowserFallback)
 		if entryErr == nil {
 			if pt := extractSiteTitle(entryHTML, canonEntry); pt != "" && site.Title == host {
 				if site.ID != "" {
@@ -323,7 +405,7 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 		// Tier 2: same-host archive pagination crawl when sitemap yielded few articles.
 		if fetchCtx.Err() == nil && activeCount < 5 {
 			seeds := []string{canonEntry, baseOrigin + "/archives", baseOrigin + "/archive", baseOrigin + "/posts", baseOrigin + "/blog", baseOrigin + "/articles"}
-			e.crawlArchives(fetchCtx, seeds, host, addCandidate)
+			e.crawlArchives(fetchCtx, seeds, host, opts.UseBrowserFallback, maxPages, addCandidate)
 		}
 	}
 
@@ -743,42 +825,49 @@ func (e *Engine) discoverFeed(ctx context.Context, feedURL string, add func(stri
 	}
 }
 
-func (e *Engine) crawlArchives(ctx context.Context, seeds []string, targetHost string, add func(string, string, string)) {
+func (e *Engine) crawlArchives(ctx context.Context, seeds []string, targetHost string, useBrowserFallback bool, maxPages int, add func(string, string, string)) {
 	type queueItem struct {
 		url   string
 		depth int
 	}
+	if maxPages <= 0 {
+		maxPages = maxPaginationVisits
+	}
 	visited := make(map[string]bool)
+	queued := make(map[string]bool)
 	q := make([]queueItem, 0, len(seeds))
 	for _, s := range seeds {
-		q = append(q, queueItem{url: s, depth: 0})
+		if canon, h, err := capture.CanonicalizeURL(s); err == nil && h == targetHost && !queued[canon] {
+			queued[canon] = true
+			q = append(q, queueItem{url: canon, depth: 0})
+		}
 	}
 	visits := 0
-	for len(q) > 0 && visits < maxPaginationVisits {
+	for len(q) > 0 && visits < maxPages {
 		if ctx.Err() != nil {
 			return
 		}
 		cur := q[0]
 		q = q[1:]
-		if cur.depth > maxArchiveDepth {
+		if cur.depth > maxArchiveDepth || visited[cur.url] {
 			continue
 		}
-		canon, h, err := capture.CanonicalizeURL(cur.url)
-		if err != nil || h != targetHost || visited[canon] {
-			continue
+		if visits > 0 && !e.sleepPolite(ctx) {
+			return
 		}
-		visited[canon] = true
+		visited[cur.url] = true
 		visits++
 
-		htmlStr, _, err := e.fetchHTML(ctx, canon)
+		htmlStr, _, err := e.fetchHTMLWithFallback(ctx, cur.url, useBrowserFallback)
 		if err != nil {
+			e.logger.Warn("archive crawl fetch failed", "url", logging.RedactURL(cur.url), "err", err)
 			continue
 		}
 		doc, err := goquery.NewDocumentFromReader(strings.NewReader(htmlStr))
 		if err != nil {
 			continue
 		}
-		base, _ := url.Parse(canon)
+		base, _ := url.Parse(cur.url)
 		doc.Find("a[href]").Each(func(_ int, a *goquery.Selection) {
 			href := strings.TrimSpace(a.AttrOr("href", ""))
 			if href == "" || strings.HasPrefix(href, "#") {
@@ -796,14 +885,21 @@ func (e *Engine) crawlArchives(ctx context.Context, seeds []string, targetHost s
 				return
 			}
 			abs.Fragment = ""
-			rel := strings.ToLower(a.AttrOr("rel", ""))
-			if strings.Contains(rel, "next") || isPaginationLink(abs.Path) {
-				if cur.depth+1 <= maxArchiveDepth && !visited[abs.String()] {
-					q = append(q, queueItem{url: abs.String(), depth: cur.depth + 1})
+			nextCanon, _, nErr := capture.CanonicalizeURL(abs.String())
+			if nErr != nil || nextCanon == cur.url {
+				return
+			}
+			if isPaginationOrArchiveLink(a, abs) {
+				if cur.depth+1 <= maxArchiveDepth && !visited[nextCanon] && !queued[nextCanon] {
+					queued[nextCanon] = true
+					q = append(q, queueItem{url: nextCanon, depth: cur.depth + 1})
 				}
 				return
 			}
-			add(abs.String(), "archive_crawl", "")
+			if isPurePaginationURL(abs) {
+				return
+			}
+			add(nextCanon, "archive_crawl", "")
 		})
 	}
 }
@@ -833,6 +929,49 @@ func (e *Engine) tryCacheFavicon(ctx context.Context, siteID, pageHTML, pageURL,
 	if err := e.metaDB.UpdateSiteFavicon(favCtx, siteID, blob.SHA256); err != nil {
 		e.logger.Warn("save favicon sha failed", "site_id", siteID, "err", err)
 	}
+}
+
+func (e *Engine) sleepPolite(ctx context.Context) bool {
+	if e.pageDelay <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(e.pageDelay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func (e *Engine) fetchHTMLWithFallback(ctx context.Context, targetURL string, useBrowserFallback bool) (string, string, error) {
+	htmlStr, ct, err := e.fetchHTML(ctx, targetURL)
+	var statusErr httpStatusError
+	blocked := (err != nil && errors.As(err, &statusErr) && isChallengeStatus(statusErr.status)) || (err == nil && isAntiBotChallengeHTML(htmlStr))
+	if !blocked {
+		return htmlStr, ct, err
+	}
+	if useBrowserFallback && e.renderer != nil && e.renderer.Enabled() {
+		e.logger.Info("discovery falling back to browser renderer", "url", logging.RedactURL(targetURL))
+		rResp, _, rErr := e.renderer.Render(ctx, targetURL)
+		if rErr != nil {
+			e.logger.Warn("discovery browser renderer fallback failed", "url", logging.RedactURL(targetURL), "err", rErr)
+			return "", "", fmt.Errorf("%w (browser fallback failed: %w)", ErrAntiBotBlocked, rErr)
+		}
+		if int64(len(rResp.HTML)) > security.MaxHTMLBytes {
+			return "", "", fmt.Errorf("%w: rendered HTML exceeds %d bytes limit", security.ErrResponseTooLarge, security.MaxHTMLBytes)
+		}
+		if rResp.HTTPStatus >= 400 || strings.TrimSpace(rResp.HTML) == "" || isAntiBotChallengeHTML(rResp.HTML) {
+			e.logger.Warn("discovery browser renderer returned blocked or empty page", "url", logging.RedactURL(targetURL), "status", rResp.HTTPStatus, "html_len", len(rResp.HTML))
+			return "", "", fmt.Errorf("%w: 浏览器渲染器仍返回空页或反爬校验（HTTP %d），请改用浏览器扩展剪藏", ErrAntiBotBlocked, rResp.HTTPStatus)
+		}
+		return rResp.HTML, "text/html", nil
+	}
+	if e.renderer != nil && e.renderer.Enabled() {
+		return "", "", fmt.Errorf("%w: 目标站点触发反爬/限流校验，请勾选「遇 403/反爬时尝试浏览器渲染降级」后重试，或使用浏览器扩展剪藏", ErrAntiBotBlocked)
+	}
+	return "", "", fmt.Errorf("%w: 目标站点触发反爬/限流校验，建议启用 Playwright 渲染容器（browser profile）或使用浏览器扩展剪藏", ErrAntiBotBlocked)
 }
 
 func (e *Engine) fetchHTML(ctx context.Context, targetURL string) (string, string, error) {
@@ -882,7 +1021,7 @@ func (e *Engine) fetchRaw(ctx context.Context, targetURL string, maxBytes int64)
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			_ = resp.Body.Close()
-			return nil, "", fmt.Errorf("HTTP %d", resp.StatusCode)
+			return nil, "", httpStatusError{status: resp.StatusCode}
 		}
 		data, err := security.ReadLimitedBody(resp, maxBytes)
 		ct := resp.Header.Get("Content-Type")
@@ -987,34 +1126,60 @@ func extractSiteTitle(pageHTML, entryURL string) string {
 	return title
 }
 
-func (e *Engine) discoverEntryPageMeta(ctx context.Context, siteID, entryURL, baseOrigin, targetHost, currentTitle string, add func(string, string, string)) (string, string, error) {
+func (e *Engine) discoverEntryPageMeta(ctx context.Context, siteID, entryURL, baseOrigin, targetHost, currentTitle string, opts DiscoverOptions, maxPages int, add func(string, string, string)) (string, string, error) {
 	type queueItem struct {
 		url   string
 		depth int
 	}
+	if maxPages <= 0 {
+		maxPages = maxPaginationVisits
+	}
 	visited := make(map[string]bool)
-	q := []queueItem{{url: entryURL, depth: 0}}
+	queued := make(map[string]bool)
+	q := []queueItem{}
+	enqueue := func(raw string, depth int) {
+		canon, h, err := capture.CanonicalizeURL(raw)
+		if err != nil || h != targetHost || visited[canon] || queued[canon] {
+			return
+		}
+		queued[canon] = true
+		q = append(q, queueItem{url: canon, depth: depth})
+	}
+	enqueue(entryURL, 0)
+	// Seed ruanyifeng.com's canonical archive index only on exact domain or subdomain match.
+	lowerHost := strings.ToLower(targetHost)
+	if opts.FollowPagination && (lowerHost == "ruanyifeng.com" || strings.HasSuffix(lowerHost, ".ruanyifeng.com")) {
+		if u, err := url.Parse(entryURL); err == nil {
+			p := strings.TrimRight(strings.ToLower(u.Path), "/")
+			if p == "" || p == "/blog" {
+				enqueue(baseOrigin+"/blog/archives.html", 1)
+			}
+		}
+	}
+
 	visits := 0
 	var firstTitle, firstHTML string
-	for len(q) > 0 && visits < maxPaginationVisits {
+	for len(q) > 0 && visits < maxPages {
 		if ctx.Err() != nil {
 			break
 		}
 		cur := q[0]
 		q = q[1:]
-		if cur.depth > maxArchiveDepth {
+		if !opts.FollowPagination && cur.depth > maxArchiveDepth {
 			continue
 		}
-		canon, h, err := capture.CanonicalizeURL(cur.url)
-		if err != nil || h != targetHost || visited[canon] {
+		if visited[cur.url] {
 			continue
 		}
-		visited[canon] = true
+		if visits > 0 && !e.sleepPolite(ctx) {
+			break
+		}
+		visited[cur.url] = true
 		visits++
 
-		htmlStr, _, err := e.fetchHTML(ctx, canon)
+		htmlStr, _, err := e.fetchHTMLWithFallback(ctx, cur.url, opts.UseBrowserFallback)
 		if err != nil {
-			e.logger.Warn("entry page discovery fetch failed", "url", logging.RedactURL(canon), "err", err)
+			e.logger.Warn("entry page discovery fetch failed", "url", logging.RedactURL(cur.url), "err", err)
 			if cur.depth == 0 {
 				return "", "", err
 			}
@@ -1029,14 +1194,46 @@ func (e *Engine) discoverEntryPageMeta(ctx context.Context, siteID, entryURL, ba
 				}
 			}
 			if siteID != "" {
-				e.tryCacheFavicon(ctx, siteID, htmlStr, canon, baseOrigin)
+				e.tryCacheFavicon(ctx, siteID, htmlStr, cur.url, baseOrigin)
 			}
 		}
 		doc, err := goquery.NewDocumentFromReader(strings.NewReader(htmlStr))
 		if err != nil {
 			continue
 		}
-		// Prefer links inside <main> or <article> and exclude site chrome (<nav>/<header>/<footer>).
+		base, _ := url.Parse(cur.url)
+
+		// When FollowPagination is enabled, scan the FULL document for pagination/archive-index links
+		// BEFORE stripping nav/header/footer, because WordPress/Hugo/Hexo/MovableType place pagers inside <nav>.
+		if opts.FollowPagination {
+			doc.Find("a[href]").Each(func(_ int, a *goquery.Selection) {
+				href := strings.TrimSpace(a.AttrOr("href", ""))
+				if href == "" || strings.HasPrefix(href, "#") {
+					return
+				}
+				ref, err := url.Parse(href)
+				if err != nil {
+					return
+				}
+				abs := base.ResolveReference(ref)
+				if abs.Scheme != "http" && abs.Scheme != "https" {
+					return
+				}
+				if !strings.EqualFold(abs.Hostname(), targetHost) {
+					return
+				}
+				abs.Fragment = ""
+				nextCanon, _, nErr := capture.CanonicalizeURL(abs.String())
+				if nErr != nil || nextCanon == cur.url {
+					return
+				}
+				if isPaginationOrArchiveLink(a, abs) {
+					enqueue(nextCanon, cur.depth+1)
+				}
+			})
+		}
+
+		// Prefer article links inside <main> or <article> and exclude site chrome (<nav>/<header>/<footer>).
 		scope := doc.Find("main").First()
 		if scope.Length() == 0 {
 			scope = doc.Find("article").First()
@@ -1047,7 +1244,6 @@ func (e *Engine) discoverEntryPageMeta(ctx context.Context, siteID, entryURL, ba
 		scope = scope.Clone()
 		scope.Find("nav, header, footer").Remove()
 
-		base, _ := url.Parse(canon)
 		scope.Find("a[href]").Each(func(_ int, a *goquery.Selection) {
 			href := strings.TrimSpace(a.AttrOr("href", ""))
 			if href == "" || strings.HasPrefix(href, "#") {
@@ -1066,15 +1262,10 @@ func (e *Engine) discoverEntryPageMeta(ctx context.Context, siteID, entryURL, ba
 			}
 			abs.Fragment = ""
 			nextCanon, _, nErr := capture.CanonicalizeURL(abs.String())
-			if nErr != nil || nextCanon == canon {
+			if nErr != nil || nextCanon == cur.url {
 				return
 			}
-			rel := strings.ToLower(a.AttrOr("rel", ""))
-			cls := strings.ToLower(a.AttrOr("class", ""))
-			if strings.Contains(rel, "next") || strings.Contains(cls, "next") || isPaginationLink(abs.Path) {
-				if cur.depth+1 <= maxArchiveDepth && !visited[nextCanon] {
-					q = append(q, queueItem{url: nextCanon, depth: cur.depth + 1})
-				}
+			if isPaginationOrArchiveLink(a, abs) || isPurePaginationURL(abs) {
 				return
 			}
 			add(nextCanon, "archive_crawl", "")
@@ -1083,7 +1274,74 @@ func (e *Engine) discoverEntryPageMeta(ctx context.Context, siteID, entryURL, ba
 	return firstTitle, firstHTML, nil
 }
 
-func isPaginationLink(p string) bool {
-	lp := strings.ToLower(p)
-	return strings.Contains(lp, "/page/") || strings.Contains(lp, "/archives/page/") || strings.Contains(lp, "/blog/page/")
+var (
+	pagePathRE         = regexp.MustCompile(`(?i)/(?:page|p)/\d+(?:/|$)`)
+	archiveIndexRE     = regexp.MustCompile(`(?i)(?:/blog/archives(?:\.html)?/?$|/archives?/?$|/blog/\d{4}/(?:\d{2}/)?(?:index\.html)?$|/archives/\d{4}/(?:\d{2}/)?$)`)
+	monthlyArchiveRE   = regexp.MustCompile(`(?i)^/\d{4}/\d{2}/?$`)
+	pagerLabelWordRE   = regexp.MustCompile(`(?i)\b(?:older(?:\s+(?:posts?|entries|articles?))?|next(?:\s+page)?|prev(?:ious)?(?:\s+(?:posts?|entries|page))?)\b`)
+	pagerContainerSel  = ".pagination, .pager, .page-numbers, .nav-links, .nav-previous, .archive-nav, .module-archives"
+)
+
+func hasClassToken(cls, target string) bool {
+	for _, tok := range strings.Fields(strings.ToLower(cls)) {
+		if tok == target {
+			return true
+		}
+	}
+	return false
+}
+
+func isPaginationOrArchiveLink(a *goquery.Selection, abs *url.URL) bool {
+	rel := strings.ToLower(a.AttrOr("rel", ""))
+	if hasClassToken(rel, "next") || hasClassToken(rel, "prev") {
+		return true
+	}
+	cls := a.AttrOr("class", "")
+	if hasClassToken(cls, "next") || hasClassToken(cls, "prev") || hasClassToken(cls, "page-numbers") {
+		return true
+	}
+	if a.ParentsFiltered(pagerContainerSel).Length() > 0 && monthlyArchiveRE.MatchString(abs.Path) {
+		return true
+	}
+	label := strings.TrimSpace(strings.Join([]string{
+		a.Text(),
+		a.AttrOr("aria-label", ""),
+		a.AttrOr("title", ""),
+	}, " "))
+	for _, kw := range []string{"下一页", "下页", "上一页", "上页", "更早", "旧文章"} {
+		if strings.Contains(label, kw) {
+			return true
+		}
+	}
+	if pagerLabelWordRE.MatchString(label) {
+		return true
+	}
+	trimmedText := strings.TrimSpace(a.Text())
+	if trimmedText == "→" || trimmedText == "»" || trimmedText == "←" || trimmedText == "«" {
+		return true
+	}
+	return isPurePaginationURL(abs)
+}
+
+func isPurePaginationURL(abs *url.URL) bool {
+	if pagePathRE.MatchString(abs.Path) || archiveIndexRE.MatchString(abs.Path) {
+		return true
+	}
+	q := abs.Query()
+	// Intentionally exclude "p" so WordPress post permalinks like /?p=1234 are kept as articles.
+	for _, key := range []string{"page", "paged"} {
+		if val := strings.TrimSpace(q.Get(key)); val != "" {
+			allDigits := true
+			for _, r := range val {
+				if r < '0' || r > '9' {
+					allDigits = false
+					break
+				}
+			}
+			if allDigits {
+				return true
+			}
+		}
+	}
+	return false
 }

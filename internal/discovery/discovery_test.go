@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -493,5 +495,121 @@ func TestDiscoverPreservesExistingCustomSiteTitle(t *testing.T) {
 	}
 	if view.Site.Title != "My Custom Name" {
 		t.Fatalf("expected existing custom site title preserved, got %q", view.Site.Title)
+	}
+}
+
+func TestDeepPaginationInsideNavAndExcludesIndexURLs(t *testing.T) {
+	// 8 chained pages (> maxArchiveDepth=5) where "下一页" sits inside <nav class="pagination">.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		page := 1
+		if p := r.URL.Query().Get("page"); p != "" {
+			if n, err := strconv.Atoi(p); err == nil {
+				page = n
+			}
+		}
+		if page < 1 || page > 8 {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		nextLink := ""
+		if page < 8 {
+			nextLink = `<nav class="pagination"><a href="/?page=` + formatInt(page+1) + `">下一页</a></nav>`
+		}
+		_, _ = w.Write([]byte(`<html><head><title>Paged Blog</title></head><body><main><article><a href="/posts/article-` + formatInt(page) + `">Post ` + formatInt(page) + `</a><a href="/?p=` + formatInt(1000+page) + `">Folder guide ` + formatInt(page) + `</a></article>` + nextLink + `</main></body></html>`))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	metaDB, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+	eng := NewEngine(metaDB, nil, queue.NewScheduler(metaDB), filepath.Join(dir, "vault"), "YungeTest/1.0", nil)
+	eng.SetHTTPClient(srv.Client())
+	eng.SetPageDelay(0)
+
+	view, err := eng.DiscoverWithOptions(context.Background(), srv.URL, DiscoverOptions{
+		FollowPagination: true,
+		MaxPages:         20,
+	})
+	if err != nil {
+		t.Fatalf("discover deep pagination: %v", err)
+	}
+	if view.Total != 16 {
+		t.Fatalf("expected 16 article candidates (8 posts + 8 ?p= links with 'Folder' text, excluding ?page= index pages), got %d: %+v", view.Total, view.Candidates)
+	}
+	for _, c := range view.Candidates {
+		if strings.Contains(c.URL, "page=") {
+			t.Fatalf("pagination index leaked into candidates: %s", c.URL)
+		}
+	}
+}
+
+func TestArchiveIndexMonthlyCrawlAndAntiBotFallback(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		switch r.URL.Path {
+		case "/blog/archives.html":
+			_, _ = w.Write([]byte(`<html><head><title>Archives</title></head><body><div class="module-archives"><a href="/blog/2024/01/">2024年1月</a></div></body></html>`))
+		case "/blog/2024/01/":
+			_, _ = w.Write([]byte(`<html><head><title>2024-01</title></head><body><main><ul><li><a href="/blog/2024/01/deep-dive.html">Deep Dive</a></li></ul></main></body></html>`))
+		case "/blocked":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`<html><head><title>Just a moment...</title></head><body>Checking your browser</body></html>`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	metaDB, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+	eng := NewEngine(metaDB, nil, queue.NewScheduler(metaDB), filepath.Join(dir, "vault"), "YungeTest/1.0", nil)
+	eng.SetHTTPClient(srv.Client())
+	eng.SetPageDelay(0)
+
+	view, err := eng.DiscoverWithOptions(context.Background(), srv.URL+"/blog/archives.html", DiscoverOptions{
+		FollowPagination: true,
+		MaxPages:         10,
+	})
+	if err != nil {
+		t.Fatalf("discover archive index: %v", err)
+	}
+	if view.Total != 1 || !strings.HasSuffix(view.Candidates[0].URL, "/blog/2024/01/deep-dive.html") {
+		t.Fatalf("expected only monthly post candidate, got %+v", view.Candidates)
+	}
+
+	// Without renderer configured, 403 challenge returns ErrAntiBotBlocked with actionable hint.
+	_, err = eng.DiscoverWithOptions(context.Background(), srv.URL+"/blocked", DiscoverOptions{
+		FollowPagination:   true,
+		UseBrowserFallback: true,
+	})
+	if !errors.Is(err, ErrAntiBotBlocked) || !strings.Contains(err.Error(), "Playwright") {
+		t.Fatalf("expected actionable ErrAntiBotBlocked error, got %v", err)
+	}
+
+	// With mocked Playwright renderer enabled, 403 challenge falls back cleanly.
+	mockRenderer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"html":"<html><head><title>Rendered</title></head><body><main><a href='/posts/rendered-one'>Rendered Post</a></main></body></html>","http_status":200,"final_url":"` + srv.URL + `/blocked"}`))
+	}))
+	defer mockRenderer.Close()
+	eng.SetRendererClient(capture.NewRendererClient(mockRenderer.URL))
+
+	renderedView, err := eng.DiscoverWithOptions(context.Background(), srv.URL+"/blocked", DiscoverOptions{
+		FollowPagination:   true,
+		UseBrowserFallback: true,
+	})
+	if err != nil {
+		t.Fatalf("expected renderer fallback to succeed, got %v", err)
+	}
+	if renderedView.Total != 1 || !strings.HasSuffix(renderedView.Candidates[0].URL, "/posts/rendered-one") {
+		t.Fatalf("unexpected rendered candidates: %+v", renderedView.Candidates)
 	}
 }

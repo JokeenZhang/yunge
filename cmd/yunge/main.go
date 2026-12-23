@@ -457,6 +457,9 @@ func runDiscover(args []string) error {
 	userSel := fs.String("user", "", "target username or user ID (required in multi-user mode)")
 	recursiveGH := fs.Bool("recursive-github-tree", false, "recursively discover subdirectory .md files via GitHub Trees API")
 	entryOnly := fs.Bool("entry-page-only", false, "discover links only from the submitted entry page/column")
+	followPagination := fs.Bool("follow-pagination", false, "deeply follow pagination and monthly archive index links")
+	maxPages := fs.Int("max-pages", 40, "maximum pages to visit when following pagination (1-200)")
+	browserFallback := fs.Bool("browser-fallback", false, "fall back to Playwright renderer on 403/429/JS anti-bot challenges")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -496,10 +499,14 @@ func runDiscover(args []string) error {
 	}
 	disc := discovery.NewEngine(metaDB, mediaStore, sched, tw.vaultDir, cfg.UserAgent, logger)
 	disc.SetGitHubToken(cfg.GitHubToken)
+	disc.SetRendererClient(capture.NewRendererClient(cfg.RendererURL))
 
 	view, err := disc.DiscoverWithOptions(context.Background(), targetURL, discovery.DiscoverOptions{
 		RecursiveGitHubTree: *recursiveGH,
 		EntryPageOnly:       *entryOnly,
+		FollowPagination:    *followPagination,
+		MaxPages:            *maxPages,
+		UseBrowserFallback:  *browserFallback,
 	})
 	if err != nil {
 		return err
@@ -855,6 +862,7 @@ func runMCP(args []string) error {
 	}
 	disc := discovery.NewEngine(metaDB, mediaStore, sched, tw.vaultDir, cfg.UserAgent, logger)
 	disc.SetGitHubToken(cfg.GitHubToken)
+	disc.SetRendererClient(capture.NewRendererClient(cfg.RendererURL))
 	runner := queue.NewRunner(sched, pipeline, metaDB, searchDB, tw.vaultDir, 1, logger)
 	pipeline.SetOnArchived(runner.NotifyFTS)
 

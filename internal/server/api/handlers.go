@@ -268,6 +268,9 @@ func (h *Handler) DiscoverSite(w http.ResponseWriter, r *http.Request) {
 		URL                 string `json:"url"`
 		RecursiveGitHubTree bool   `json:"recursive_github_tree"`
 		EntryPageOnly       bool   `json:"entry_page_only"`
+		FollowPagination    bool   `json:"follow_pagination"`
+		MaxPages            int    `json:"max_pages"`
+		UseBrowserFallback  bool   `json:"use_browser_fallback"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -276,6 +279,9 @@ func (h *Handler) DiscoverSite(w http.ResponseWriter, r *http.Request) {
 	view, err := h.discovery.DiscoverWithOptions(r.Context(), req.URL, discovery.DiscoverOptions{
 		RecursiveGitHubTree: req.RecursiveGitHubTree,
 		EntryPageOnly:       req.EntryPageOnly,
+		FollowPagination:    req.FollowPagination,
+		MaxPages:            req.MaxPages,
+		UseBrowserFallback:  req.UseBrowserFallback,
 	})
 	if err != nil {
 		h.logger.Warn("discover failed", "url", logging.RedactURL(req.URL), "err", err)
