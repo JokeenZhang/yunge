@@ -1,0 +1,22 @@
+{{define "content"}}
+<div class="topbar">
+  <h2 style="margin:0; font-size:18px;">此链接尚未归档到芸阁</h2>
+</div>
+
+<div class="card" style="max-width:680px;">
+  <p class="muted" style="margin:0 0 10px;">
+    你通过外部跳转链接访问了以下网页，但当前归档库中尚未保存对应文章：
+  </p>
+  <div style="padding:10px 12px; border:1px solid var(--border); border-radius:8px; word-break:break-all; font-size:13px; margin-bottom:16px;">
+    {{.TargetURL}}
+  </div>
+  <div style="display:flex; gap:10px; flex-wrap:wrap;">
+    <form method="post" action="/capture">
+      <input type="hidden" name="url" value="{{.TargetURL}}">
+      <button type="submit" class="btn btn-primary">一键剪藏此网页到芸阁</button>
+    </form>
+    <a class="btn" href="{{.TargetURL}}" target="_blank" rel="noopener noreferrer">打开原网页 ↗</a>
+    <a class="btn" href="/">返回全部归档</a>
+  </div>
+</div>
+{{end}}

@@ -45,9 +45,10 @@ type Handler struct {
 	runner       *queue.Runner
 	pipeline     *capture.Pipeline
 	discovery    *discovery.Engine
-	vaultDir     string
-	startedAt    time.Time
-	logger       *slog.Logger
+	vaultDir      string
+	publicBaseURL string
+	startedAt     time.Time
+	logger        *slog.Logger
 }
 
 // NewHandler creates an API handler group.
@@ -83,6 +84,11 @@ func (h *Handler) SetGlobalSearch(gs *globalsearch.Service) {
 	if gs != nil {
 		h.globalSearch = gs
 	}
+}
+
+// SetPublicBaseURL configures the canonical external base URL (e.g. https://yunge.example.com).
+func (h *Handler) SetPublicBaseURL(base string) {
+	h.publicBaseURL = strings.TrimRight(strings.TrimSpace(base), "/")
 }
 
 func (h *Handler) notifyFTS() {
@@ -764,6 +770,7 @@ func (h *Handler) UpdateArticle(w http.ResponseWriter, r *http.Request) {
 		WatchEnabled   *bool     `json:"watch_enabled"`
 		AdCleanEnabled *bool     `json:"ad_clean_enabled"`
 		UserNote       *string   `json:"user_note"`
+		SiYuanBlockID  *string   `json:"siyuan_block_id"`
 		Tags           *[]string `json:"tags"`
 		CollectionIDs  *[]string `json:"collection_ids"`
 	}
@@ -779,6 +786,7 @@ func (h *Handler) UpdateArticle(w http.ResponseWriter, r *http.Request) {
 		WatchEnabled:   req.WatchEnabled,
 		AdCleanEnabled: req.AdCleanEnabled,
 		UserNote:       req.UserNote,
+		SiYuanBlockID:  req.SiYuanBlockID,
 		Tags:           req.Tags,
 		CollectionIDs:  req.CollectionIDs,
 	})

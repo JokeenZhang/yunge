@@ -213,7 +213,7 @@ func (d *DB) ListDueWatchedArticles(ctx context.Context, now time.Time, limit in
 			&a.OriginalURL, &a.CanonicalURL, &a.URLHash, &a.Title, &a.Author, &a.Excerpt,
 			&a.PublishedAt, &a.WordCount, &starredInt, &a.ReadStatus,
 			&a.TriageStatus, &a.TriageReason, &a.TriageSource,
-			&a.UserNote,
+			&a.UserNote, &a.SiYuanBlockID,
 			&a.ArchiveStatus, &a.CaptureEngine, &a.IngestSource, &a.OriginStatus,
 			&a.OriginLastCheckedAt, &a.StorageTier, &a.VaultRelPath,
 			&a.ContentSHA256, &a.TotalSizeBytes, &ftsInt,

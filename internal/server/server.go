@@ -49,6 +49,7 @@ type Server struct {
 	mcpSrv       *mcp.Server
 	vaultDir     string
 	logger       *slog.Logger
+	apiH         *api.Handler
 	uiH          *ui.Handler
 
 	// Multi-user fields (non-nil when constructed via NewMultiUser).
@@ -110,6 +111,7 @@ func New(
 		mcpSrv:       mcpSrv,
 		vaultDir:     vaultDir,
 		logger:       logger,
+		apiH:         apiH,
 		uiH:          uiH,
 	}
 
@@ -135,6 +137,12 @@ func New(
 	mux.Handle("POST /api/v1/articles/{id}/recapture", s.requireAPIAuth(http.HandlerFunc(apiH.RecaptureArticle)))
 	mux.Handle("POST /api/v1/articles/{id}/check-origin", s.requireAPIAuth(http.HandlerFunc(apiH.CheckArticleOrigin)))
 	mux.Handle("POST /api/v1/articles/{id}/watch-check", s.requireAPIAuth(http.HandlerFunc(apiH.TriggerArticleWatchCheck)))
+	mux.Handle("POST /api/v1/articles/{id}/sync-note", s.requireAPIAuth(http.HandlerFunc(apiH.SyncArticleNote)))
+	mux.Handle("GET /api/v1/resolve", s.requireAPIAuth(http.HandlerFunc(apiH.ResolveURL)))
+	mux.Handle("POST /api/v1/resolve", s.requireAPIAuth(http.HandlerFunc(apiH.BatchResolveURLs)))
+	mux.Handle("GET /api/v1/integrations/siyuan/config", s.requireAPIAuth(http.HandlerFunc(apiH.GetSiYuanConfig)))
+	mux.Handle("PUT /api/v1/integrations/siyuan/config", s.requireAPIAuth(http.HandlerFunc(apiH.UpdateSiYuanConfig)))
+	mux.Handle("POST /api/v1/integrations/siyuan/test", s.requireAPIAuth(http.HandlerFunc(apiH.TestSiYuan)))
 	mux.Handle("GET /api/v1/articles/{id}/revisions", s.requireAPIAuth(http.HandlerFunc(apiH.ListArticleRevisions)))
 	mux.Handle("GET /api/v1/articles/{id}/revisions/diff", s.requireAPIAuth(http.HandlerFunc(apiH.DiffArticleRevisions)))
 	mux.Handle("POST /api/v1/articles/{id}/revisions/{rev_no}/restore", s.requireAPIAuth(http.HandlerFunc(apiH.RestoreArticleRevision)))
@@ -228,10 +236,13 @@ func New(
 
 	// Embedded Web UI pages.
 	mux.Handle("GET /{$}", s.requireUIAuth(http.HandlerFunc(uiH.Home)))
+	mux.Handle("GET /go", s.requireUIAuth(http.HandlerFunc(uiH.GoJumpPage)))
+	mux.Handle("GET /go/{id}", s.requireUIAuth(http.HandlerFunc(uiH.GoArticleRedirect)))
 	mux.Handle("GET /search", s.requireUIAuth(http.HandlerFunc(uiH.GlobalSearchPage)))
 	mux.Handle("POST /capture", s.requireUIAuth(http.HandlerFunc(uiH.CaptureSubmit)))
 	mux.Handle("GET /articles/{id}", s.requireUIAuth(http.HandlerFunc(uiH.ArticlePage)))
 	mux.Handle("POST /articles/{id}/update", s.requireUIAuth(http.HandlerFunc(uiH.ArticleUpdate)))
+	mux.Handle("POST /articles/{id}/sync-siyuan", s.requireUIAuth(http.HandlerFunc(uiH.SyncArticleSiYuanSubmit)))
 	mux.Handle("POST /articles/{id}/delete", s.requireUIAuth(http.HandlerFunc(uiH.ArticleDeleteSubmit)))
 	mux.Handle("POST /articles/{id}/recapture", s.requireUIAuth(http.HandlerFunc(uiH.RecaptureSubmit)))
 	mux.Handle("POST /articles/{id}/check-origin", s.requireUIAuth(http.HandlerFunc(uiH.CheckOriginSubmit)))
@@ -254,6 +265,8 @@ func New(
 	mux.Handle("POST /backup/webdav/import", s.requireUIAuth(http.HandlerFunc(uiH.ImportWebDAVSubmit)))
 	mux.Handle("POST /backup/import/user-data", s.requireUIAuth(http.HandlerFunc(uiH.ImportLocalUserDataSubmit)))
 	mux.Handle("POST /backup/import/ui-prefs", s.requireUIAuth(http.HandlerFunc(uiH.ImportLocalUIPrefsSubmit)))
+	mux.Handle("POST /backup/siyuan/config", s.requireUIAuth(http.HandlerFunc(uiH.SaveSiYuanConfigSubmit)))
+	mux.Handle("POST /backup/siyuan/test", s.requireUIAuth(http.HandlerFunc(uiH.TestSiYuanSubmit)))
 	mux.Handle("GET /jobs", s.requireUIAuth(http.HandlerFunc(uiH.JobsPage)))
 	mux.Handle("POST /jobs/pause", s.requireUIAuth(http.HandlerFunc(uiH.PauseJobsSubmit)))
 	mux.Handle("POST /jobs/resume", s.requireUIAuth(http.HandlerFunc(uiH.ResumeJobsSubmit)))
@@ -289,6 +302,16 @@ func New(
 // Handler returns the root http.Handler.
 func (s *Server) Handler() http.Handler {
 	return s.handler
+}
+
+// SetPublicBaseURL configures the canonical external base URL on single-user API and UI handlers.
+func (s *Server) SetPublicBaseURL(base string) {
+	if s.apiH != nil {
+		s.apiH.SetPublicBaseURL(base)
+	}
+	if s.uiH != nil {
+		s.uiH.SetPublicBaseURL(base)
+	}
 }
 
 // SetMCPReadOnly configures whether write tools on the /mcp endpoint are disabled.

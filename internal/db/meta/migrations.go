@@ -396,4 +396,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_sites_short_id ON sites(short_id) WHERE sh
 CREATE UNIQUE INDEX IF NOT EXISTS idx_articles_short_id ON articles(short_id) WHERE short_id != '';
 `,
 	},
+	{
+		version: 14,
+		sql: `
+-- Optional SiYuan block/document ID binding for bidirectional links and note sync.
+ALTER TABLE articles ADD COLUMN siyuan_block_id TEXT NOT NULL DEFAULT '';
+`,
+	},
 }

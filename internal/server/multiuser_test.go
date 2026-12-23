@@ -258,6 +258,43 @@ func TestMultiUserSetupLoginRBACAndIsolation(t *testing.T) {
 	if bobCleanRec.Code != http.StatusNotFound {
 		t.Fatalf("expected bob 404 on alice clean.html, got %d", bobCleanRec.Code)
 	}
+	bobGoReq := httptest.NewRequest(http.MethodGet, "/go?url="+url.QueryEscape("https://alice.blog/secret"), nil)
+	bobGoReq.AddCookie(bobCookie)
+	bobGoRec := httptest.NewRecorder()
+	h.ServeHTTP(bobGoRec, bobGoReq)
+	if bobGoRec.Code != http.StatusNotFound {
+		t.Fatalf("expected bob 404 on /go for alice article, got %d loc=%q", bobGoRec.Code, bobGoRec.Header().Get("Location"))
+	}
+	bobResReq := httptest.NewRequest(http.MethodGet, "/api/v1/resolve?url="+url.QueryEscape("https://alice.blog/secret"), nil)
+	bobResReq.AddCookie(bobCookie)
+	bobResRec := httptest.NewRecorder()
+	h.ServeHTTP(bobResRec, bobResReq)
+	if bobResRec.Code != http.StatusOK || !strings.Contains(bobResRec.Body.String(), `"archived":false`) {
+		t.Fatalf("expected bob resolve archived=false for alice article, got %d body=%s", bobResRec.Code, bobResRec.Body.String())
+	}
+	bobGoIDReq := httptest.NewRequest(http.MethodGet, "/go/"+artA.ID, nil)
+	bobGoIDReq.AddCookie(bobCookie)
+	bobGoIDRec := httptest.NewRecorder()
+	h.ServeHTTP(bobGoIDRec, bobGoIDReq)
+	if bobGoIDRec.Code != http.StatusNotFound {
+		t.Fatalf("expected bob 404 on /go/{id} for alice article, got %d", bobGoIDRec.Code)
+	}
+	bobBatchReq := httptest.NewRequest(http.MethodPost, "/api/v1/resolve", strings.NewReader(`{"urls":["https://alice.blog/secret"]}`))
+	bobBatchReq.Header.Set("Content-Type", "application/json")
+	bobBatchReq.AddCookie(bobCookie)
+	bobBatchRec := httptest.NewRecorder()
+	h.ServeHTTP(bobBatchRec, bobBatchReq)
+	if bobBatchRec.Code != http.StatusOK || !strings.Contains(bobBatchRec.Body.String(), `"archived":false`) {
+		t.Fatalf("expected bob batch resolve archived=false for alice article, got %d body=%s", bobBatchRec.Code, bobBatchRec.Body.String())
+	}
+	bobSyncReq := httptest.NewRequest(http.MethodPost, "/api/v1/articles/"+artA.ID+"/sync-note", strings.NewReader(`{"source":"push","note":"steal"}`))
+	bobSyncReq.Header.Set("Content-Type", "application/json")
+	bobSyncReq.AddCookie(bobCookie)
+	bobSyncRec := httptest.NewRecorder()
+	h.ServeHTTP(bobSyncRec, bobSyncReq)
+	if bobSyncRec.Code != http.StatusNotFound {
+		t.Fatalf("expected bob 404 on sync-note for alice article, got %d", bobSyncRec.Code)
+	}
 
 	// Admin exports all-users OPML (contains both Alice Blog & Bob Blog).
 	opmlReq := httptest.NewRequest(http.MethodGet, "/api/v1/admin/opml/export", nil)

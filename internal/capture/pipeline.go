@@ -972,6 +972,7 @@ func (p *Pipeline) RestoreRevision(ctx context.Context, articleID string, revNo 
 		TriageReason:        art.TriageReason,
 		TriageSource:        art.TriageSource,
 		UserNote:            art.UserNote,
+		SiYuanBlockID:       art.SiYuanBlockID,
 		ArchiveStatus:       am.ArchiveStatus,
 		CaptureEngine:       am.CaptureEngine,
 		IngestSource:        am.IngestSource,

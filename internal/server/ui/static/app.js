@@ -1129,6 +1129,7 @@
     setupTriageDryRun();
     setupDiffWorkbench();
     setupGlobalSearchModal();
+    setupCopyButtons();
   });
 
   var openGlobalSearchModal = function () {};
@@ -1645,5 +1646,44 @@
     });
 
     updateCounter();
+  }
+
+  function setupCopyButtons() {
+    document.querySelectorAll("[data-copy-text]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var text = btn.getAttribute("data-copy-text") || "";
+        var label = btn.getAttribute("data-copy-label") || "已复制";
+        if (!text) return;
+        var origText = btn.textContent;
+        function done() {
+          btn.textContent = label + " ✓";
+          setTimeout(function () { btn.textContent = origText; }, 1600);
+        }
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          navigator.clipboard.writeText(text).then(done).catch(function (err) {
+            if (window.console && typeof window.console.warn === "function") {
+              window.console.warn("clipboard write failed:", err);
+            }
+          });
+          return;
+        }
+        var ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        try {
+          if (document.execCommand("copy")) {
+            done();
+          }
+        } catch (err) {
+          if (window.console && typeof window.console.warn === "function") {
+            window.console.warn("execCommand copy failed:", err);
+          }
+        }
+        document.body.removeChild(ta);
+      });
+    });
   }
 })();

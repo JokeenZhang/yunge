@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/yunge-org/yunge/internal/connectors"
 	"github.com/yunge-org/yunge/internal/webdav"
 )
 
@@ -30,14 +31,20 @@ func (h *Handler) BackupPage(w http.ResponseWriter, r *http.Request) {
 	if mErr != nil {
 		h.logger.Warn("marshal ui prefs preview failed", "err", mErr)
 	}
+	siyuanCfg, syErr := connectors.LoadSiYuanConfig(r.Context(), h.metaDB)
+	if syErr != nil {
+		h.logger.Warn("load siyuan config failed", "err", syErr)
+	}
 
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Pragma", "no-cache")
 	h.exec(w, "backup.html", map[string]any{
-		"Title":      "配置备份 (WebDAV) — 芸阁",
-		"Sidebar":    sidebar,
-		"WebDAV":     cfg.Redacted(),
-		"UIPrefs":    prefs,
+		"Title":         "配置备份 (WebDAV) — 芸阁",
+		"Sidebar":       sidebar,
+		"WebDAV":        cfg.Redacted(),
+		"SiYuan":        siyuanCfg.Redacted(),
+		"PublicBaseURL": h.effectiveBaseURL(r),
+		"UIPrefs":       prefs,
 		"UIPrefsRaw": string(prefsJSON),
 		"Flash":      r.URL.Query().Get("msg"),
 		"FlashError": r.URL.Query().Get("err"),

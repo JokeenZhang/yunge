@@ -133,3 +133,4 @@ go test -race ./...
 ## 延伸文档
 
 - [WebDAV 配置备份与恢复指南](docs/webdav-backup.md)（`yunge-user-data.json` 与 `yunge-ui-prefs.json` 双文件分离、Web / Desktop 命名空间隔离及 `merge` / `overwrite` 规则）
+- [外部跳转、思源笔记与 Linkding 联动指南](docs/external-integrations.md)（`YUNGE_PUBLIC_BASE_URL`、`/go` 短链跳转、`/api/v1/resolve` 批量解析、思源主动拉取/被动推送与 Linkding 油猴脚本）

@@ -156,4 +156,56 @@
     <pre style="margin:8px 0 0; padding:10px; background:var(--surface-alt, #f6f8fa); border-radius:6px; overflow:auto; font-size:12px;"><code>{{.UIPrefsRaw}}</code></pre>
   </details>
 </div>
+
+<div class="card" id="siyuan" style="margin-top:16px;">
+  <h3 style="margin:0 0 8px; font-size:15px;">思源笔记联动配置</h3>
+  <p class="muted" style="margin:0 0 12px; font-size:13px;">
+    绑定文章的「思源笔记块 ID」后，可在文章页通过 <code>siyuan://blocks/&lt;id&gt;</code> 唤起思源，或主动拉取该块/文档内容到个人笔记；NAS 无法反连电脑端思源时，也可从思源侧调用 <code>POST /api/v1/articles/{id}/sync-note</code> 被动推送。API Token 不会回显或写入备份。
+  </p>
+  <form method="post" action="/backup/siyuan/config" style="display:flex; flex-direction:column; gap:10px; max-width:640px;">
+    <label style="display:flex; flex-direction:column; gap:4px; font-size:13px;">
+      <span>思源 Kernel API 地址</span>
+      <input type="url" name="endpoint" value="{{.SiYuan.Endpoint}}" placeholder="http://192.168.1.20:6806">
+    </label>
+    <label style="display:flex; flex-direction:column; gap:4px; font-size:13px;">
+      <span>思源 API Token {{if .SiYuan.HasToken}}<span class="badge">已保存</span>{{end}}</span>
+      <input type="password" name="api_token" placeholder="{{if .SiYuan.HasToken}}留空保持现有 Token{{else}}在思源「设置 → 关于 → API token」获取{{end}}" autocomplete="new-password">
+    </label>
+    <div style="display:flex; gap:16px; flex-wrap:wrap; font-size:13px;">
+      <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
+        <input type="checkbox" name="allow_private_lan" value="1" {{if .SiYuan.AllowPrivateLAN}}checked{{end}}>
+        <span>允许访问局域网 / 本机思源地址（仍拦截云元数据与链路本地地址）</span>
+      </label>
+      {{if .SiYuan.HasToken}}
+      <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
+        <input type="checkbox" name="clear_token" value="1">
+        <span>清除已保存 Token</span>
+      </label>
+      {{end}}
+    </div>
+    <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+      <button type="submit" class="btn btn-primary">保存思源配置</button>
+      {{if .SiYuan.LastSyncAt}}<span class="muted" style="font-size:12px;">上次同步：{{shortDateTime .SiYuan.LastSyncAt}}</span>{{end}}
+    </div>
+    {{if .SiYuan.LastError}}
+    <div class="muted" style="font-size:12px; color:var(--danger, #cf222e);">最近错误：{{.SiYuan.LastError}}</div>
+    {{end}}
+  </form>
+  <form method="post" action="/backup/siyuan/test" style="margin-top:10px;">
+    <button type="submit" class="btn">测试思源连接</button>
+  </form>
+</div>
+
+<div class="card" style="margin-top:16px;">
+  <h3 style="margin:0 0 8px; font-size:15px;">外部跳转套件（思源笔记 / Linkding）</h3>
+  <p class="muted" style="margin:0 0 8px; font-size:13px;">
+    外部书签或笔记可直接引用以下稳定入口，部署了反向代理后建议设置环境变量 <code>YUNGE_PUBLIC_BASE_URL</code>。
+  </p>
+  <div style="display:flex; flex-direction:column; gap:6px; font-size:12.5px;">
+    <div>按原网页 URL 反查跳转：<code>{{.PublicBaseURL}}/go?url=&lt;URL编码后的原始链接&gt;</code></div>
+    <div>按文章短链 ID 跳转：<code>{{.PublicBaseURL}}/go/&lt;short_id&gt;</code></div>
+    <div>单条 / 批量查询归档状态 API：<code>GET {{.PublicBaseURL}}/api/v1/resolve?url=...</code> · <code>POST {{.PublicBaseURL}}/api/v1/resolve</code></div>
+    <div>被动推送批注 API：<code>POST {{.PublicBaseURL}}/api/v1/articles/&lt;short_id&gt;/sync-note</code></div>
+  </div>
+</div>
 {{end}}

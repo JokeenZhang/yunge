@@ -43,8 +43,9 @@ type Handler struct {
 	runner       *queue.Runner
 	pipeline     *capture.Pipeline
 	discovery    *discovery.Engine
-	vaultDir     string
-	authEnabled  bool
+	vaultDir      string
+	publicBaseURL string
+	authEnabled   bool
 	multiUser    bool
 	logger       *slog.Logger
 	templates    map[string]*template.Template
@@ -164,6 +165,11 @@ func (h *Handler) SetGlobalSearch(gs *globalsearch.Service) {
 	if gs != nil {
 		h.globalSearch = gs
 	}
+}
+
+// SetPublicBaseURL configures the canonical external base URL for share/reference links.
+func (h *Handler) SetPublicBaseURL(base string) {
+	h.publicBaseURL = strings.TrimRight(strings.TrimSpace(base), "/")
 }
 
 // Manifest serves the PWA web app manifest at /manifest.json with conditional ETag caching.
@@ -1206,10 +1212,20 @@ func (h *Handler) ArticlePage(w http.ResponseWriter, r *http.Request) {
 			adCleanRemoved = cleaned.RemovedCount
 		}
 	}
+	siyuanCfg, syErr := connectors.LoadSiYuanConfig(ctx, h.metaDB)
+	if syErr != nil {
+		h.logger.Warn("article page: load siyuan config failed", "err", syErr)
+	}
+	baseURL := h.effectiveBaseURL(r)
+	publicArticleURL := baseURL + "/articles/" + art.PublicID()
+	publicGoURL := baseURL + "/go/" + art.PublicID()
 	h.exec(w, "article.html", map[string]any{
 		"Title":                art.Title + " · 芸阁",
 		"Sidebar":              sidebar,
 		"Article":              art,
+		"PublicArticleURL":     publicArticleURL,
+		"PublicGoURL":          publicGoURL,
+		"SiYuanConfigured":     siyuanCfg.Endpoint != "",
 		"BodyHTML":             bodyHTML,
 		"AdCleanGlobalEnabled": adCleanGlobalEnabled,
 		"AdCleanRemoved":       adCleanRemoved,
@@ -1313,6 +1329,10 @@ func (h *Handler) ArticleUpdate(w http.ResponseWriter, r *http.Request) {
 	case "meta":
 		note := r.FormValue("user_note")
 		patch.UserNote = &note
+		if _, hasBlockID := r.Form["siyuan_block_id"]; hasBlockID {
+			bid := strings.TrimSpace(r.FormValue("siyuan_block_id"))
+			patch.SiYuanBlockID = &bid
+		}
 		rawTags := strings.Split(r.FormValue("tags"), ",")
 		tags := make([]string, 0, len(rawTags))
 		for _, t := range rawTags {

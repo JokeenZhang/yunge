@@ -283,7 +283,7 @@ const articleSelectColumns = `
 	a.original_url, a.canonical_url, a.url_hash, a.title, a.author, a.excerpt,
 	COALESCE(a.published_at, ''), a.word_count, a.is_starred, a.read_status,
 	a.triage_status, a.triage_reason, a.triage_source,
-	a.user_note,
+	a.user_note, a.siyuan_block_id,
 	a.archive_status, a.capture_engine, a.ingest_source, a.origin_status,
 	COALESCE(a.origin_last_checked_at, ''), a.storage_tier, a.vault_rel_path,
 	a.content_sha256, a.total_size_bytes, a.fts_indexed,
@@ -775,6 +775,9 @@ func (d *DB) UpsertArticle(ctx context.Context, a Article) (Article, error) {
 		a.UpdatedAt = now
 	}
 
+	if bid := strings.TrimSpace(a.SiYuanBlockID); !IsValidSiYuanBlockID(bid) {
+		return a, fmt.Errorf("invalid siyuan_block_id %q", bid)
+	}
 	excludeArtID := a.ID
 	if existing, gErr := d.GetArticleByURLHash(ctx, a.URLHash); gErr == nil {
 		excludeArtID = existing.ID
@@ -794,14 +797,14 @@ func (d *DB) UpsertArticle(ctx context.Context, a Article) (Article, error) {
 			id, short_id, site_id, original_url, canonical_url, url_hash, title, author, excerpt,
 			published_at, word_count, is_starred, read_status,
 			triage_status, triage_reason, triage_source,
-			user_note, archive_status,
+			user_note, siyuan_block_id, archive_status,
 			capture_engine, ingest_source, origin_status, origin_last_checked_at,
 			storage_tier, vault_rel_path, content_sha256, total_size_bytes,
 			fts_indexed, revision_count, last_changed_at,
 			watch_enabled, watch_etag, watch_last_modified, watch_last_checked_at,
 			ad_clean_enabled, source_host, is_new_origin,
 			archived_at, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(url_hash) DO UPDATE SET
 			short_id = CASE WHEN articles.short_id != '' THEN articles.short_id ELSE excluded.short_id END,
 			title = excluded.title,
@@ -812,6 +815,7 @@ func (d *DB) UpsertArticle(ctx context.Context, a Article) (Article, error) {
 			triage_status = CASE WHEN articles.triage_source = 'manual' THEN articles.triage_status ELSE excluded.triage_status END,
 			triage_reason = CASE WHEN articles.triage_source = 'manual' THEN articles.triage_reason ELSE excluded.triage_reason END,
 			triage_source = CASE WHEN articles.triage_source = 'manual' THEN articles.triage_source ELSE excluded.triage_source END,
+			siyuan_block_id = CASE WHEN articles.siyuan_block_id != '' THEN articles.siyuan_block_id ELSE excluded.siyuan_block_id END,
 			archive_status = excluded.archive_status,
 			capture_engine = excluded.capture_engine,
 			origin_status = excluded.origin_status,
@@ -832,7 +836,7 @@ func (d *DB) UpsertArticle(ctx context.Context, a Article) (Article, error) {
 		a.ID, a.ShortID, a.SiteID, a.OriginalURL, a.CanonicalURL, a.URLHash, a.Title, a.Author, a.Excerpt,
 		nullIfEmpty(a.PublishedAt), a.WordCount, boolToInt(a.IsStarred), a.ReadStatus,
 		a.TriageStatus, a.TriageReason, a.TriageSource,
-		a.UserNote,
+		a.UserNote, strings.TrimSpace(a.SiYuanBlockID),
 		a.ArchiveStatus, a.CaptureEngine, a.IngestSource, a.OriginStatus, nullIfEmpty(a.OriginLastCheckedAt),
 		a.StorageTier, a.VaultRelPath, a.ContentSHA256, a.TotalSizeBytes,
 		boolToInt(a.FTSIndexed), a.RevisionCount, nullIfEmpty(a.LastChangedAt),
@@ -916,6 +920,7 @@ type ArticlePatch struct {
 	WatchEnabled   *bool
 	AdCleanEnabled *bool
 	UserNote       *string
+	SiYuanBlockID  *string
 	Tags          *[]string
 	CollectionIDs *[]string
 }
@@ -979,6 +984,13 @@ func (d *DB) UpdateArticle(ctx context.Context, id string, patch ArticlePatch) (
 	if patch.UserNote != nil {
 		art.UserNote = *patch.UserNote
 	}
+	if patch.SiYuanBlockID != nil {
+		bid := strings.TrimSpace(*patch.SiYuanBlockID)
+		if !IsValidSiYuanBlockID(bid) {
+			return art, fmt.Errorf("invalid siyuan_block_id %q", bid)
+		}
+		art.SiYuanBlockID = bid
+	}
 	if patch.WatchEnabled != nil {
 		art.WatchEnabled = *patch.WatchEnabled
 	}
@@ -997,10 +1009,10 @@ func (d *DB) UpdateArticle(ctx context.Context, id string, patch ArticlePatch) (
 		ctx,
 		`UPDATE articles
 		 SET is_starred = ?, read_status = ?, triage_status = ?, triage_reason = ?, triage_source = ?,
-		     watch_enabled = ?, ad_clean_enabled = ?, user_note = ?, fts_indexed = ?, updated_at = ?
+		     watch_enabled = ?, ad_clean_enabled = ?, user_note = ?, siyuan_block_id = ?, fts_indexed = ?, updated_at = ?
 		 WHERE id = ?`,
 		boolToInt(art.IsStarred), art.ReadStatus, art.TriageStatus, art.TriageReason, art.TriageSource,
-		boolToInt(art.WatchEnabled), boolToInt(art.AdCleanEnabled), art.UserNote,
+		boolToInt(art.WatchEnabled), boolToInt(art.AdCleanEnabled), art.UserNote, art.SiYuanBlockID,
 		boolToInt(art.FTSIndexed && patch.Tags == nil && patch.UserNote == nil), now, art.ID,
 	); err != nil {
 		return art, fmt.Errorf("update article row: %w", err)
@@ -1198,7 +1210,7 @@ func (d *DB) ListArticles(ctx context.Context, f ArticleFilter) (ArticleListPage
 				&a.OriginalURL, &a.CanonicalURL, &a.URLHash, &a.Title, &a.Author, &a.Excerpt,
 				&a.PublishedAt, &a.WordCount, &starredInt, &a.ReadStatus,
 				&a.TriageStatus, &a.TriageReason, &a.TriageSource,
-				&a.UserNote,
+				&a.UserNote, &a.SiYuanBlockID,
 				&a.ArchiveStatus, &a.CaptureEngine, &a.IngestSource, &a.OriginStatus,
 				&a.OriginLastCheckedAt, &a.StorageTier, &a.VaultRelPath,
 				&a.ContentSHA256, &a.TotalSizeBytes, &ftsInt,
@@ -1258,7 +1270,7 @@ func (d *DB) ListArticles(ctx context.Context, f ArticleFilter) (ArticleListPage
 			&a.OriginalURL, &a.CanonicalURL, &a.URLHash, &a.Title, &a.Author, &a.Excerpt,
 			&a.PublishedAt, &a.WordCount, &starredInt, &a.ReadStatus,
 			&a.TriageStatus, &a.TriageReason, &a.TriageSource,
-			&a.UserNote,
+			&a.UserNote, &a.SiYuanBlockID,
 			&a.ArchiveStatus, &a.CaptureEngine, &a.IngestSource, &a.OriginStatus,
 			&a.OriginLastCheckedAt, &a.StorageTier, &a.VaultRelPath,
 			&a.ContentSHA256, &a.TotalSizeBytes, &ftsInt,
@@ -2309,7 +2321,7 @@ func scanArticleRow(row *sql.Row) (Article, error) {
 		&a.OriginalURL, &a.CanonicalURL, &a.URLHash, &a.Title, &a.Author, &a.Excerpt,
 		&a.PublishedAt, &a.WordCount, &starredInt, &a.ReadStatus,
 		&a.TriageStatus, &a.TriageReason, &a.TriageSource,
-		&a.UserNote,
+		&a.UserNote, &a.SiYuanBlockID,
 		&a.ArchiveStatus, &a.CaptureEngine, &a.IngestSource, &a.OriginStatus,
 		&a.OriginLastCheckedAt, &a.StorageTier, &a.VaultRelPath,
 		&a.ContentSHA256, &a.TotalSizeBytes, &ftsInt,
@@ -2340,7 +2352,7 @@ func scanArticleRows(rows *sql.Rows) (Article, error) {
 		&a.OriginalURL, &a.CanonicalURL, &a.URLHash, &a.Title, &a.Author, &a.Excerpt,
 		&a.PublishedAt, &a.WordCount, &starredInt, &a.ReadStatus,
 		&a.TriageStatus, &a.TriageReason, &a.TriageSource,
-		&a.UserNote,
+		&a.UserNote, &a.SiYuanBlockID,
 		&a.ArchiveStatus, &a.CaptureEngine, &a.IngestSource, &a.OriginStatus,
 		&a.OriginLastCheckedAt, &a.StorageTier, &a.VaultRelPath,
 		&a.ContentSHA256, &a.TotalSizeBytes, &ftsInt,

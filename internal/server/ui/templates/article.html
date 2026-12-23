@@ -30,6 +30,9 @@
       <summary class="btn btn-sm btn-icon" title="更多操作" aria-label="更多操作">⋯</summary>
       <div class="dropdown-menu">
         <a class="dropdown-item" href="{{.Article.OriginalURL}}" target="_blank" rel="noopener noreferrer">打开原站 ↗</a>
+        <button type="button" class="dropdown-item" data-copy-text="{{.PublicArticleURL}}" data-copy-label="已复制短链">复制归档短链</button>
+        <button type="button" class="dropdown-item" data-copy-text="[{{.Article.Title}}]({{.PublicArticleURL}})" data-copy-label="已复制 Markdown 引用">复制 Markdown 引用</button>
+        <button type="button" class="dropdown-item" data-copy-text="[芸阁归档：{{.Article.Title}}]({{.PublicGoURL}})" data-copy-label="已复制思源外链">复制思源/Linkding 外链</button>
         <a class="dropdown-item" href="/articles/{{.Article.PublicID}}/history">历史版本</a>
         <a class="dropdown-item" href="/api/v1/articles/{{.Article.PublicID}}/export?format=zip">导出离线 ZIP</a>
         <form method="post" action="/articles/{{.Article.PublicID}}/watch-check">
@@ -203,6 +206,8 @@
         </div>
         {{end}}
 
+        <div class="nav-label" style="padding:0 0 6px;">思源笔记块 ID（可选）</div>
+        <input type="text" name="siyuan_block_id" value="{{.Article.SiYuanBlockID}}" placeholder="如 20261223144307-mt893b2" style="margin-bottom:8px;">
         <div class="nav-label" style="padding:0 0 6px;">个人笔记（Markdown）</div>
         {{if .NoteHTML}}
         <div class="note-preview reader-body">{{.NoteHTML}}</div>
@@ -210,6 +215,19 @@
         <textarea name="user_note" rows="5" placeholder="记录你的阅读摘录与想法…" style="margin-bottom:10px;">{{.Article.UserNote}}</textarea>
         <button type="submit" class="btn btn-primary btn-sm" style="width:100%;">保存笔记</button>
       </form>
+      {{if .Article.SiYuanBlockID}}
+      <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:8px; padding-top:8px; border-top:1px solid var(--border);">
+        <a class="btn btn-sm" href="siyuan://blocks/{{.Article.SiYuanBlockID}}">在思源中打开 ↗</a>
+        {{if .SiYuanConfigured}}
+        <form method="post" action="/articles/{{.Article.PublicID}}/sync-siyuan" style="display:inline;">
+          <input type="hidden" name="siyuan_block_id" value="{{.Article.SiYuanBlockID}}">
+          <button type="submit" class="btn btn-sm">从思源同步批注</button>
+        </form>
+        {{else}}
+        <a class="muted" style="font-size:12px; align-self:center;" href="/backup#siyuan">配置思源 API 后可一键拉取</a>
+        {{end}}
+      </div>
+      {{end}}
     </div>
   </aside>
 </div>

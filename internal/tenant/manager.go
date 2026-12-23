@@ -48,8 +48,9 @@ type Options struct {
 	SysDB        *system.DB
 	Scheduler    *queue.Scheduler
 	Assets       *ui.SharedAssets
-	RendererURL  string
-	UserAgent    string
+	RendererURL   string
+	PublicBaseURL string
+	UserAgent     string
 	GitHubToken  string
 	CWebPPath    string
 	Gif2WebPPath string
@@ -482,9 +483,11 @@ func (m *Manager) openWorkspace(userID string, runner *queue.Runner) (*Workspace
 
 	apiH := api.NewHandler(metaDB, searchDB, userSched, runner, pipeline, disc, vaultDir, m.logger)
 	apiH.SetGlobalSearch(gs)
+	apiH.SetPublicBaseURL(m.opts.PublicBaseURL)
 
 	uiH := ui.NewHandlerWithAssets(m.opts.Assets, metaDB, searchDB, userSched, runner, pipeline, disc, vaultDir, true, true, m.logger)
 	uiH.SetGlobalSearch(gs)
+	uiH.SetPublicBaseURL(m.opts.PublicBaseURL)
 
 	mcpDeps := mcp.Deps{
 		MetaDB:       metaDB,

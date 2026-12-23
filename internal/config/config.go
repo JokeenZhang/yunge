@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -18,6 +19,7 @@ type Config struct {
 	DBDir              string `yaml:"db_dir"`
 	DataDir            string `yaml:"data_dir"`
 	APIToken           string `yaml:"api_token"`
+	PublicBaseURL      string `yaml:"public_base_url"`
 	ResetAdminPassword string `yaml:"reset_admin_password"`
 	GitHubToken        string `yaml:"github_token"`
 	RendererURL        string `yaml:"renderer_url"`
@@ -68,6 +70,14 @@ func Load(configPath string) (Config, error) {
 	applyEnvString("YUNGE_DB_DIR", &cfg.DBDir)
 	applyEnvString("YUNGE_DATA_DIR", &cfg.DataDir)
 	applyEnvString("YUNGE_API_TOKEN", &cfg.APIToken)
+	applyEnvString("YUNGE_PUBLIC_BASE_URL", &cfg.PublicBaseURL)
+	if cfg.PublicBaseURL != "" {
+		cfg.PublicBaseURL = strings.TrimRight(cfg.PublicBaseURL, "/")
+		u, err := url.Parse(cfg.PublicBaseURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return cfg, fmt.Errorf("invalid YUNGE_PUBLIC_BASE_URL %q: expected http(s)://host[:port]", cfg.PublicBaseURL)
+		}
+	}
 	// Preserve leading/trailing whitespace in passwords verbatim.
 	if v, ok := os.LookupEnv("YUNGE_RESET_ADMIN_PASSWORD"); ok {
 		cfg.ResetAdminPassword = v
@@ -157,6 +167,7 @@ func (c Config) Redacted() map[string]any {
 		"db_dir":               c.DBDir,
 		"data_dir":             c.DataDir,
 		"api_token":            tokenStatus,
+		"public_base_url":      c.PublicBaseURL,
 		"reset_admin_password": resetPwStatus,
 		"github_token":         ghTokenStatus,
 		"renderer_url":         renderer,

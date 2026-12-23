@@ -86,6 +86,7 @@ type ArticleMeta struct {
 	TriageReason  string      `json:"triage_reason,omitempty"`
 	TriageSource  string      `json:"triage_source,omitempty"`
 	UserNote      string      `json:"user_note,omitempty"`
+	SiYuanBlockID string      `json:"siyuan_block_id,omitempty"`
 	Tags          []string    `json:"tags,omitempty"`
 	Collections   []string    `json:"collections,omitempty"`
 	ArchiveStatus string      `json:"archive_status"`
@@ -392,6 +393,7 @@ func SyncArticleMeta(vaultDir string, a meta.Article) error {
 	am.TriageReason = a.TriageReason
 	am.TriageSource = a.TriageSource
 	am.UserNote = a.UserNote
+	am.SiYuanBlockID = a.SiYuanBlockID
 	am.Tags = a.Tags
 	am.Collections = a.CollectionNames
 	am.ArchiveStatus = a.ArchiveStatus

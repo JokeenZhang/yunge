@@ -136,6 +136,7 @@ type Article struct {
 	TriageReason        string   `json:"triage_reason,omitempty"`
 	TriageSource        string   `json:"triage_source,omitempty"`
 	UserNote            string   `json:"user_note"`
+	SiYuanBlockID       string   `json:"siyuan_block_id,omitempty"`
 	ArchiveStatus       string   `json:"archive_status"`
 	CaptureEngine       string   `json:"capture_engine"`
 	IngestSource        string   `json:"ingest_source"`
@@ -169,6 +170,30 @@ func (a Article) PublicID() string {
 		return a.ShortID
 	}
 	return a.ID
+}
+
+// IsValidSiYuanBlockID checks that id is empty or a safe SiYuan block/document ID.
+func IsValidSiYuanBlockID(id string) bool {
+	if id == "" {
+		return true
+	}
+	if len(id) < 5 || len(id) > 64 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if i == 0 {
+			if !isAlphaNum {
+				return false
+			}
+			continue
+		}
+		if !isAlphaNum && c != '-' {
+			return false
+		}
+	}
+	return true
 }
 
 // ArticleFilter controls cursor-paginated queries over articles.
