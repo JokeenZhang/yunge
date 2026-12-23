@@ -346,4 +346,13 @@ CREATE TABLE IF NOT EXISTS app_settings (
 UPDATE triage_rules SET enabled = 0 WHERE id = 'builtin-sponsored-promo-combo';
 `,
 	},
+	{
+		version: 10,
+		sql: `
+-- Add user_id column to crawl_jobs for schema parity with system.sqlite multi-user queue.
+ALTER TABLE crawl_jobs ADD COLUMN user_id TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_jobs_user_status_id
+	ON crawl_jobs(user_id, status, id DESC);
+`,
+	},
 }

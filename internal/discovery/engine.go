@@ -237,7 +237,7 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 	var pendingTitle, pendingFaviconHTML string
 	if owner, repo, isGH := capture.ParseGitHubRepo(canonEntry); isGH {
 		if pageHTML, _, err := e.fetchHTML(fetchCtx, canonEntry); err == nil {
-			if pageTitle := extractPageTitle(pageHTML); pageTitle != "" && site.Title == owner+"/"+repo {
+			if pageTitle := extractSiteTitle(pageHTML, canonEntry); pageTitle != "" && site.Title == owner+"/"+repo {
 				if site.ID != "" {
 					_, _ = e.metaDB.UpdateSite(ctx, site.ID, meta.SitePatch{Title: &pageTitle})
 				} else {
@@ -288,7 +288,7 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 		// Fetch entry HTML once to discover RSS/Atom feeds, favicon, and fallback archive links.
 		entryHTML, _, entryErr := e.fetchHTML(fetchCtx, canonEntry)
 		if entryErr == nil {
-			if pt := extractPageTitle(entryHTML); pt != "" && site.Title == host {
+			if pt := extractSiteTitle(entryHTML, canonEntry); pt != "" && site.Title == host {
 				if site.ID != "" {
 					_, _ = e.metaDB.UpdateSite(ctx, site.ID, meta.SitePatch{Title: &pt})
 				} else {
@@ -950,12 +950,38 @@ func findFaviconURL(pageHTML, pageURL string) string {
 	return ""
 }
 
-func extractPageTitle(pageHTML string) string {
+var archiveTitlePrefixRE = regexp.MustCompile(`(?i)^(归档|文章归档|全部文章|所有文章|文章|目录|专栏|博客|标签|分类|archives?|posts|articles|blog|all\s+posts|tags|categories)\s*[|\-–—·•:：/]\s*(.+)$`)
+
+// extractSiteTitle prefers site-level metadata (og:site_name / application-name)
+// and strips common section prefixes such as "归档 | " when discovered from a non-root path.
+func extractSiteTitle(pageHTML, entryURL string) string {
 	doc, err := goquery.NewDocumentFromReader(strings.NewReader(pageHTML))
 	if err != nil {
 		return ""
 	}
-	return strings.TrimSpace(doc.Find("title").First().Text())
+	for _, sel := range []string{
+		`meta[property="og:site_name"]`,
+		`meta[name="og:site_name"]`,
+		`meta[name="application-name"]`,
+	} {
+		if v := strings.TrimSpace(doc.Find(sel).First().AttrOr("content", "")); v != "" {
+			return v
+		}
+	}
+	title := strings.TrimSpace(doc.Find("title").First().Text())
+	if title == "" {
+		return ""
+	}
+	if u, pErr := url.Parse(entryURL); pErr == nil {
+		if trimmedPath := strings.Trim(u.Path, "/"); trimmedPath != "" {
+			if m := archiveTitlePrefixRE.FindStringSubmatch(title); len(m) == 3 {
+				if stripped := strings.TrimSpace(m[2]); stripped != "" {
+					return stripped
+				}
+			}
+		}
+	}
+	return title
 }
 
 func (e *Engine) discoverEntryPageMeta(ctx context.Context, siteID, entryURL, baseOrigin, targetHost, currentTitle string, add func(string, string, string)) (string, string, error) {
@@ -993,7 +1019,7 @@ func (e *Engine) discoverEntryPageMeta(ctx context.Context, siteID, entryURL, ba
 		}
 		if cur.depth == 0 {
 			firstHTML = htmlStr
-			if pt := extractPageTitle(htmlStr); pt != "" {
+			if pt := extractSiteTitle(htmlStr, entryURL); pt != "" {
 				firstTitle = pt
 				if siteID != "" && currentTitle == targetHost {
 					_, _ = e.metaDB.UpdateSite(ctx, siteID, meta.SitePatch{Title: &pt})

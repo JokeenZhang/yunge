@@ -16,9 +16,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/yunge-org/yunge/internal/auth"
 	"github.com/yunge-org/yunge/internal/capture"
 	"github.com/yunge-org/yunge/internal/db/meta"
 	"github.com/yunge-org/yunge/internal/db/search"
+	"github.com/yunge-org/yunge/internal/db/system"
 	"github.com/yunge-org/yunge/internal/discovery"
 	"github.com/yunge-org/yunge/internal/globalsearch"
 	"github.com/yunge-org/yunge/internal/logging"
@@ -26,6 +28,7 @@ import (
 	"github.com/yunge-org/yunge/internal/queue"
 	"github.com/yunge-org/yunge/internal/server/api"
 	"github.com/yunge-org/yunge/internal/server/ui"
+	"github.com/yunge-org/yunge/internal/tenant"
 	"github.com/yunge-org/yunge/internal/vault"
 )
 
@@ -46,6 +49,16 @@ type Server struct {
 	vaultDir     string
 	logger       *slog.Logger
 	uiH          *ui.Handler
+
+	// Multi-user fields (non-nil when constructed via NewMultiUser).
+	multiUser    bool
+	sysDB        *system.DB
+	tenants      *tenant.Manager
+	scheduler    *queue.Scheduler
+	runner       *queue.Runner
+	assets       *ui.SharedAssets
+	loginLimiter *auth.LoginLimiter
+	startedAt    time.Time
 }
 
 // New constructs a configured HTTP server ready to listen.
@@ -252,6 +265,10 @@ func (s *Server) SetMCPReadOnly(ro bool) {
 }
 
 func (s *Server) serveBlob(w http.ResponseWriter, r *http.Request) {
+	serveBlobFrom(s.vaultDir, w, r)
+}
+
+func serveBlobFrom(vaultDir string, w http.ResponseWriter, r *http.Request) {
 	p1 := strings.ToLower(r.PathValue("p1"))
 	p2 := strings.ToLower(r.PathValue("p2"))
 	file := strings.ToLower(r.PathValue("file"))
@@ -264,7 +281,7 @@ func (s *Server) serveBlob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	abs := filepath.Join(s.vaultDir, "_blobs", p1, p2, file)
+	abs := filepath.Join(vaultDir, "_blobs", p1, p2, file)
 	if _, err := os.Stat(abs); err != nil {
 		http.NotFound(w, r)
 		return
@@ -279,13 +296,17 @@ func (s *Server) serveBlob(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) serveCleanHTML(w http.ResponseWriter, r *http.Request) {
+	serveCleanHTMLFrom(s.vaultDir, s.metaDB, w, r)
+}
+
+func serveCleanHTMLFrom(vaultDir string, metaDB *meta.DB, w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	art, err := s.metaDB.GetArticle(r.Context(), id)
+	art, err := metaDB.GetArticle(r.Context(), id)
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
-	cleanBytes, err := vault.ReadArticleFile(s.vaultDir, art.VaultRelPath, "clean.html")
+	cleanBytes, err := vault.ReadArticleFile(vaultDir, art.VaultRelPath, "clean.html")
 	if err != nil {
 		http.NotFound(w, r)
 		return

@@ -1,0 +1,73 @@
+{{define "admin_layout"}}
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{.Title}}</title>
+  <link rel="manifest" href="/manifest.json">
+  <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
+  <link rel="apple-touch-icon" href="/static/icon-192.png">
+  <meta name="theme-color" content="#0969da" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0f1419" media="(prefers-color-scheme: dark)">
+  <script>(function(){try{if(localStorage.getItem("yunge_theme")==="dark"){document.documentElement.setAttribute("data-theme","dark");}}catch(e){}})();</script>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <header class="mobile-header">
+    <button type="button" id="drawer-open-btn" class="btn btn-sm btn-icon" aria-label="打开菜单" title="打开菜单">☰</button>
+    <a href="/admin" class="brand-title" style="font-size:16px;">芸阁 · 管理后台</a>
+    <button type="button" class="btn btn-sm btn-icon" data-theme-toggle title="切换明暗主题" aria-label="切换明暗主题">◐</button>
+  </header>
+  <div id="sidebar-backdrop" class="sidebar-backdrop"></div>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <a href="/admin">
+          <div class="brand-title">芸阁</div>
+          <div class="brand-sub">系统运维后台</div>
+        </a>
+        <div style="display:flex; gap:6px; align-items:center;">
+          <button type="button" class="btn btn-sm btn-icon" data-theme-toggle title="切换明暗主题" aria-label="切换明暗主题">◐</button>
+          <form method="post" action="/logout">
+            <button type="submit" class="btn btn-sm">退出</button>
+          </form>
+        </div>
+      </div>
+
+      <div class="nav-section">
+        <div class="nav-label">系统运维</div>
+        <a class="nav-item {{if eq .ActiveNav "overview"}}active{{end}}" href="/admin">
+          <span>运维总览</span>
+        </a>
+        <a class="nav-item {{if eq .ActiveNav "users"}}active{{end}}" href="/admin/users">
+          <span>用户管理</span>
+        </a>
+        <a class="nav-item {{if eq .ActiveNav "subscriptions"}}active{{end}}" href="/admin/subscriptions">
+          <span>追踪博主与 OPML</span>
+        </a>
+        <a class="nav-item {{if eq .ActiveNav "jobs"}}active{{end}}" href="/admin/jobs">
+          <span>全局抓取队列</span>
+        </a>
+        <a class="nav-item {{if eq .ActiveNav "account"}}active{{end}}" href="/admin/account">
+          <span>管理员账号</span>
+        </a>
+      </div>
+
+      <div class="nav-section">
+        <div class="nav-label">角色说明</div>
+        <div class="muted" style="font-size:12px; padding:4px 10px; line-height:1.6;">
+          当前身份：<strong>{{.AdminName}}</strong>（唯一管理员）。<br>
+          管理员不具备个人阅读与抓取权限，仅负责运维与账号管理。
+        </div>
+      </div>
+    </aside>
+
+    <main class="main-pane">
+      {{template "admin_content" .}}
+    </main>
+  </div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
+{{end}}

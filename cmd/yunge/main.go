@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"flag"
@@ -10,16 +11,19 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/yunge-org/yunge/internal/auth"
 	"github.com/yunge-org/yunge/internal/buildinfo"
 	"github.com/yunge-org/yunge/internal/capture"
 	"github.com/yunge-org/yunge/internal/config"
 	"github.com/yunge-org/yunge/internal/connectors"
 	"github.com/yunge-org/yunge/internal/db/meta"
 	"github.com/yunge-org/yunge/internal/db/search"
+	"github.com/yunge-org/yunge/internal/db/system"
 	"github.com/yunge-org/yunge/internal/discovery"
 	"github.com/yunge-org/yunge/internal/globalsearch"
 	"github.com/yunge-org/yunge/internal/logging"
@@ -27,6 +31,7 @@ import (
 	"github.com/yunge-org/yunge/internal/media"
 	"github.com/yunge-org/yunge/internal/queue"
 	"github.com/yunge-org/yunge/internal/server"
+	"github.com/yunge-org/yunge/internal/tenant"
 	"github.com/yunge-org/yunge/internal/vault"
 )
 
@@ -56,6 +61,8 @@ func main() {
 		err = runImportBookmarks(args)
 	case "mcp":
 		err = runMCP(args)
+	case "reset-admin-password":
+		err = runResetAdminPassword(args)
 	case "healthcheck":
 		err = runHealthcheck(args)
 	case "version", "-v", "--version":
@@ -79,16 +86,17 @@ func printUsage() {
 	fmt.Println("Usage: yunge <command> [flags]")
 	fmt.Println()
 	fmt.Println("Commands:")
-	fmt.Println("  serve              Start Web UI, REST API, capture workers, and FTS5 indexer")
-	fmt.Println("  capture <url>      Capture a single article immediately via L1 static pipeline")
-	fmt.Println("  discover <url>     Run Dry-Run site or GitHub repo article discovery")
-	fmt.Println("  rebuild-index      Rebuild meta.sqlite and search.sqlite from vault/ (hot + cold)")
-	fmt.Println("  gc                 Garbage-collect unreferenced CAS blobs under vault/_blobs/")
-	fmt.Println("  pack-cold          Pack older hot articles into seekable Zstd .vpack cold storage")
-	fmt.Println("  import-bookmarks   Enqueue URLs from a Netscape bookmarks.html file")
-	fmt.Println("  mcp                Run MCP server over stdio (JSON-RPC 2.0 on stdin/stdout)")
-	fmt.Println("  healthcheck        Probe local /healthz endpoint (for Docker healthcheck)")
-	fmt.Println("  version            Print build version and commit")
+	fmt.Println("  serve                 Start multi-user Web UI, REST API, capture workers, and FTS5 indexer")
+	fmt.Println("  reset-admin-password  Reset the singleton administrator password and revoke admin sessions & API tokens")
+	fmt.Println("  capture <url>         Capture a single article immediately via L1 static pipeline")
+	fmt.Println("  discover <url>        Run Dry-Run site or GitHub repo article discovery")
+	fmt.Println("  rebuild-index         Rebuild meta.sqlite and search.sqlite from vault/ (hot + cold)")
+	fmt.Println("  gc                    Garbage-collect unreferenced CAS blobs under vault/_blobs/")
+	fmt.Println("  pack-cold             Pack older hot articles into seekable Zstd .vpack cold storage")
+	fmt.Println("  import-bookmarks      Enqueue URLs from a Netscape bookmarks.html file")
+	fmt.Println("  mcp                   Run MCP server over stdio (JSON-RPC 2.0 on stdin/stdout)")
+	fmt.Println("  healthcheck           Probe local /healthz endpoint (for Docker healthcheck)")
+	fmt.Println("  version               Print build version and commit")
 }
 
 func loadRuntime(configFile string) (config.Config, *slog.Logger, io.Closer, error) {
@@ -117,65 +125,71 @@ func runServe(args []string) error {
 		defer func() { _ = closer.Close() }()
 	}
 
-	logger.Info("starting yunge", "version", buildinfo.Version, "commit", buildinfo.Commit, "config", cfg.Redacted())
-
-	if err := vault.Init(cfg.DataDir); err != nil {
-		return fmt.Errorf("init vault: %w", err)
+	logger.Info("starting yunge (multi-user)", "version", buildinfo.Version, "commit", buildinfo.Commit, "config", cfg.Redacted())
+	if cfg.APIToken != "" {
+		logger.Warn("YUNGE_API_TOKEN is deprecated in multi-user mode and ignored for authentication; create personal API tokens in /account")
 	}
-	metaDB, err := meta.Open(cfg.MetaDBPath())
+
+	if err := os.MkdirAll(cfg.DBDir, 0o755); err != nil {
+		return fmt.Errorf("create db dir: %w", err)
+	}
+	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
+		return fmt.Errorf("create data dir: %w", err)
+	}
+	sysDB, err := system.Open(cfg.SystemDBPath())
 	if err != nil {
-		return fmt.Errorf("open meta db: %w", err)
+		return fmt.Errorf("open system db: %w", err)
 	}
-	defer func() { _ = metaDB.Close() }()
+	defer func() { _ = sysDB.Close() }()
 
-	searchDB, err := search.Open(cfg.SearchDBPath())
-	if err != nil {
-		return fmt.Errorf("open search db: %w", err)
+	if cfg.ResetAdminPassword != "" {
+		if err := applyEnvAdminPasswordReset(context.Background(), sysDB, cfg.ResetAdminPassword, logger); err != nil {
+			return err
+		}
 	}
-	defer func() { _ = searchDB.Close() }()
 
-	transcoder := media.NewTranscoder(cfg.CWebPPath, cfg.Gif2WebPPath, logger)
-	mediaStore := media.NewStore(cfg.DataDir, metaDB, transcoder, logger)
-	pipeline := capture.NewPipeline(cfg.DataDir, metaDB, mediaStore, cfg.RendererURL, cfg.UserAgent, logger)
-	sched := queue.NewScheduler(metaDB)
-	disc := discovery.NewEngine(metaDB, mediaStore, sched, cfg.DataDir, cfg.UserAgent, logger)
-	disc.SetGitHubToken(cfg.GitHubToken)
-	runner := queue.NewRunner(sched, pipeline, metaDB, searchDB, cfg.DataDir, cfg.Workers, logger)
-	pipeline.SetOnArchived(runner.NotifyFTS)
-
-	// Wire discover_site background jobs so incremental sync auto-enqueues new articles.
-	runner.SetDiscoverFunc(func(ctx context.Context, targetURL, siteID string) (int, error) {
-		view, dErr := disc.Discover(ctx, targetURL)
-		if dErr != nil {
-			return 0, dErr
-		}
-		if siteID != "" {
-			if s, sErr := metaDB.GetSite(ctx, siteID); sErr == nil && s.SyncEnabled {
-				res, cErr := disc.Commit(ctx, view.BatchID, discovery.CommitRequest{
-					GroupID:     s.GroupID,
-					SyncEnabled: true,
-				})
-				if cErr != nil {
-					return 0, cErr
-				}
-				return res.EnqueuedCount, nil
-			}
-		}
-		return 0, nil
+	sched := queue.NewScheduler(sysDB)
+	tenantMgr, err := tenant.NewManager(tenant.Options{
+		DBDir:        cfg.DBDir,
+		DataDir:      cfg.DataDir,
+		SysDB:        sysDB,
+		Scheduler:    sched,
+		RendererURL:  cfg.RendererURL,
+		UserAgent:    cfg.UserAgent,
+		GitHubToken:  cfg.GitHubToken,
+		CWebPPath:    cfg.CWebPPath,
+		Gif2WebPPath: cfg.Gif2WebPPath,
+		MCPReadOnly:  cfg.MCPReadOnly,
+		Logger:       logger,
 	})
+	if err != nil {
+		return fmt.Errorf("init tenant manager: %w", err)
+	}
+
+	runner := queue.NewMultiTenantRunner(sched, tenant.QueueAdapter{Manager: tenantMgr}, cfg.Workers, logger)
+	runner.SetPruneHook(func(pCtx context.Context) {
+		if pruned, pErr := sysDB.PruneExpiredSessions(pCtx); pErr != nil {
+			logger.Warn("prune expired sessions failed", "err", pErr)
+		} else if pruned > 0 {
+			logger.Info("pruned expired sessions", "count", pruned)
+		}
+	})
+	tenantMgr.SetRunner(runner)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
 	runner.Start(ctx)
 
-	srv, err := server.New(metaDB, searchDB, sched, runner, pipeline, disc, cfg.DataDir, cfg.APIToken, logger)
+	srv, err := server.NewMultiUser(sysDB, tenantMgr, sched, runner, server.MultiUserConfig{
+		MCPReadOnly: cfg.MCPReadOnly,
+	}, logger)
 	if err != nil {
 		stop()
 		runner.Wait()
+		tenantMgr.Close()
 		return err
 	}
-	srv.SetMCPReadOnly(cfg.MCPReadOnly)
 
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
@@ -199,6 +213,7 @@ func runServe(args []string) error {
 	case serveErr := <-errCh:
 		stop()
 		runner.Wait()
+		tenantMgr.Close()
 		return serveErr
 	case <-ctx.Done():
 		logger.Info("shutting down gracefully")
@@ -208,18 +223,180 @@ func runServe(args []string) error {
 			logger.Warn("http shutdown error", "err", err)
 		}
 		runner.Wait()
+		tenantMgr.Close()
 		return nil
 	}
+}
+
+func applyEnvAdminPasswordReset(ctx context.Context, sysDB *system.DB, newPassword string, logger *slog.Logger) error {
+	admin, err := sysDB.GetAdmin(ctx)
+	if errors.Is(err, system.ErrNotFound) {
+		logger.Warn("YUNGE_RESET_ADMIN_PASSWORD is set but no admin account exists yet; complete /setup first and remove this env var")
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("lookup admin for password reset: %w", err)
+	}
+	pwHash, err := auth.HashPassword(newPassword)
+	if err != nil {
+		return fmt.Errorf("YUNGE_RESET_ADMIN_PASSWORD invalid: %w", err)
+	}
+	if err := sysDB.ResetUserPasswordRevokeAll(ctx, admin.ID, pwHash); err != nil {
+		return fmt.Errorf("reset admin password via env: %w", err)
+	}
+	logger.Warn("ADMIN PASSWORD HAS BEEN RESET via YUNGE_RESET_ADMIN_PASSWORD and all existing admin sessions and API tokens were revoked; REMOVE YUNGE_RESET_ADMIN_PASSWORD IMMEDIATELY and restart!",
+		"admin_username", admin.Username)
+	return nil
+}
+
+func runResetAdminPassword(args []string) error {
+	fs := flag.NewFlagSet("reset-admin-password", flag.ContinueOnError)
+	cfgFile := fs.String("config", "", "optional YAML config file path")
+	password := fs.String("password", "", "new password (prefer --password-stdin or interactive prompt)")
+	passwordStdin := fs.Bool("password-stdin", false, "read new password from stdin")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, _, closer, err := loadRuntime(*cfgFile)
+	if err != nil {
+		return err
+	}
+	if closer != nil {
+		defer func() { _ = closer.Close() }()
+	}
+	sysDB, err := system.Open(cfg.SystemDBPath())
+	if err != nil {
+		return fmt.Errorf("open system db: %w", err)
+	}
+	defer func() { _ = sysDB.Close() }()
+
+	admin, err := sysDB.GetAdmin(context.Background())
+	if errors.Is(err, system.ErrNotFound) {
+		return fmt.Errorf("no admin account exists yet; visit /setup in browser to initialize")
+	}
+	if err != nil {
+		return fmt.Errorf("lookup admin: %w", err)
+	}
+
+	newPW := *password
+	if *passwordStdin {
+		raw, rErr := io.ReadAll(io.LimitReader(os.Stdin, 512))
+		if rErr != nil {
+			return fmt.Errorf("read password from stdin: %w", rErr)
+		}
+		newPW = strings.TrimRight(string(raw), "\r\n")
+	} else if newPW == "" {
+		fmt.Printf("Resetting password for admin user %q.\n", admin.Username)
+		fmt.Print("Enter new password (min 8 chars): ")
+		reader := bufio.NewReader(os.Stdin)
+		line, rErr := reader.ReadString('\n')
+		if rErr != nil && !errors.Is(rErr, io.EOF) {
+			return fmt.Errorf("read password: %w", rErr)
+		}
+		newPW = strings.TrimRight(line, "\r\n")
+	}
+
+	pwHash, err := auth.HashPassword(newPW)
+	if err != nil {
+		return err
+	}
+	if err := sysDB.ResetUserPasswordRevokeAll(context.Background(), admin.ID, pwHash); err != nil {
+		return fmt.Errorf("update admin password: %w", err)
+	}
+	fmt.Printf("Admin password reset successfully for username %q. All existing admin sessions and API tokens have been revoked.\n", admin.Username)
+	return nil
+}
+
+type targetWorkspace struct {
+	userID   string
+	dbDir    string
+	vaultDir string
+	sysDB    *system.DB
+}
+
+func (tw targetWorkspace) close() {
+	if tw.sysDB != nil {
+		_ = tw.sysDB.Close()
+	}
+}
+
+func (tw targetWorkspace) metaDBPath() string   { return filepath.Join(tw.dbDir, "meta.sqlite") }
+func (tw targetWorkspace) searchDBPath() string { return filepath.Join(tw.dbDir, "search.sqlite") }
+
+func resolveCLIWorkspace(cfg config.Config, userSelector string) (targetWorkspace, error) {
+	sel := strings.TrimSpace(userSelector)
+	if sel == "" {
+		// Fall back to legacy root paths when --user is omitted and root meta.sqlite exists.
+		if _, err := os.Stat(cfg.MetaDBPath()); err == nil {
+			return targetWorkspace{dbDir: cfg.DBDir, vaultDir: cfg.DataDir}, nil
+		}
+		if _, err := os.Stat(cfg.SystemDBPath()); err == nil {
+			return targetWorkspace{}, fmt.Errorf("multi-user mode requires --user <username_or_id>")
+		}
+		return targetWorkspace{dbDir: cfg.DBDir, vaultDir: cfg.DataDir}, nil
+	}
+	sysDB, err := system.Open(cfg.SystemDBPath())
+	if err != nil {
+		return targetWorkspace{}, fmt.Errorf("open system db: %w", err)
+	}
+	ctx := context.Background()
+	u, err := sysDB.GetUserByUsername(ctx, sel)
+	if errors.Is(err, system.ErrNotFound) {
+		u, err = sysDB.GetUserByID(ctx, sel)
+	}
+	if err != nil {
+		_ = sysDB.Close()
+		return targetWorkspace{}, fmt.Errorf("user %q not found: %w", sel, err)
+	}
+	if u.Role != auth.RoleUser {
+		_ = sysDB.Close()
+		return targetWorkspace{}, fmt.Errorf("user %q is an admin account and has no archive workspace", u.Username)
+	}
+	if u.Disabled {
+		_ = sysDB.Close()
+		return targetWorkspace{}, fmt.Errorf("user %q is disabled", u.Username)
+	}
+	return targetWorkspace{
+		userID:   u.ID,
+		dbDir:    filepath.Join(cfg.DBDir, "users", u.ID),
+		vaultDir: filepath.Join(cfg.DataDir, "users", u.ID),
+		sysDB:    sysDB,
+	}, nil
+}
+
+func resolveAllUserWorkspaces(cfg config.Config) ([]targetWorkspace, func(), error) {
+	sysDB, err := system.Open(cfg.SystemDBPath())
+	if err != nil {
+		return nil, nil, fmt.Errorf("open system db: %w", err)
+	}
+	users, err := sysDB.ListUsers(context.Background())
+	if err != nil {
+		_ = sysDB.Close()
+		return nil, nil, err
+	}
+	var out []targetWorkspace
+	for _, u := range users {
+		if u.Role != auth.RoleUser {
+			continue
+		}
+		out = append(out, targetWorkspace{
+			userID:   u.ID,
+			dbDir:    filepath.Join(cfg.DBDir, "users", u.ID),
+			vaultDir: filepath.Join(cfg.DataDir, "users", u.ID),
+		})
+	}
+	return out, func() { _ = sysDB.Close() }, nil
 }
 
 func runCapture(args []string) error {
 	fs := flag.NewFlagSet("capture", flag.ContinueOnError)
 	cfgFile := fs.String("config", "", "optional YAML config file path")
+	userSel := fs.String("user", "", "target username or user ID (required in multi-user mode)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() < 1 {
-		return fmt.Errorf("missing target URL: yunge capture <url>")
+		return fmt.Errorf("missing target URL: yunge capture [--user <name>] <url>")
 	}
 	targetURL := strings.TrimSpace(fs.Arg(0))
 
@@ -230,32 +407,37 @@ func runCapture(args []string) error {
 	if closer != nil {
 		defer func() { _ = closer.Close() }()
 	}
+	tw, err := resolveCLIWorkspace(cfg, *userSel)
+	if err != nil {
+		return err
+	}
+	defer tw.close()
 
-	if err := vault.Init(cfg.DataDir); err != nil {
+	if err := vault.Init(tw.vaultDir); err != nil {
 		return fmt.Errorf("init vault: %w", err)
 	}
-	metaDB, err := meta.Open(cfg.MetaDBPath())
+	metaDB, err := meta.Open(tw.metaDBPath())
 	if err != nil {
 		return fmt.Errorf("open meta db: %w", err)
 	}
 	defer func() { _ = metaDB.Close() }()
 
-	searchDB, err := search.Open(cfg.SearchDBPath())
+	searchDB, err := search.Open(tw.searchDBPath())
 	if err != nil {
 		return fmt.Errorf("open search db: %w", err)
 	}
 	defer func() { _ = searchDB.Close() }()
 
 	transcoder := media.NewTranscoder(cfg.CWebPPath, cfg.Gif2WebPPath, logger)
-	mediaStore := media.NewStore(cfg.DataDir, metaDB, transcoder, logger)
-	pipeline := capture.NewPipeline(cfg.DataDir, metaDB, mediaStore, cfg.RendererURL, cfg.UserAgent, logger)
+	mediaStore := media.NewStore(tw.vaultDir, metaDB, transcoder, logger)
+	pipeline := capture.NewPipeline(tw.vaultDir, metaDB, mediaStore, cfg.RendererURL, cfg.UserAgent, logger)
 
 	res, err := pipeline.CaptureURL(context.Background(), targetURL, "manual", meta.NewID())
 	if err != nil {
 		return err
 	}
 
-	runner := queue.NewRunner(queue.NewScheduler(metaDB), pipeline, metaDB, searchDB, cfg.DataDir, 1, logger)
+	runner := queue.NewRunner(queue.NewScheduler(metaDB), pipeline, metaDB, searchDB, tw.vaultDir, 1, logger)
 	if _, idxErr := runner.IndexPendingFTS(context.Background(), 5); idxErr != nil {
 		logger.Warn("fts index after cli capture failed", "err", idxErr)
 	}
@@ -272,13 +454,14 @@ func runCapture(args []string) error {
 func runDiscover(args []string) error {
 	fs := flag.NewFlagSet("discover", flag.ContinueOnError)
 	cfgFile := fs.String("config", "", "optional YAML config file path")
+	userSel := fs.String("user", "", "target username or user ID (required in multi-user mode)")
 	recursiveGH := fs.Bool("recursive-github-tree", false, "recursively discover subdirectory .md files via GitHub Trees API")
 	entryOnly := fs.Bool("entry-page-only", false, "discover links only from the submitted entry page/column")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() < 1 {
-		return fmt.Errorf("missing target URL: yunge discover [-entry-page-only] [-recursive-github-tree] <url>")
+		return fmt.Errorf("missing target URL: yunge discover [--user <name>] [-entry-page-only] [-recursive-github-tree] <url>")
 	}
 	targetURL := strings.TrimSpace(fs.Arg(0))
 
@@ -289,18 +472,29 @@ func runDiscover(args []string) error {
 	if closer != nil {
 		defer func() { _ = closer.Close() }()
 	}
-	if err := vault.Init(cfg.DataDir); err != nil {
+	tw, err := resolveCLIWorkspace(cfg, *userSel)
+	if err != nil {
 		return err
 	}
-	metaDB, err := meta.Open(cfg.MetaDBPath())
+	defer tw.close()
+	if err := vault.Init(tw.vaultDir); err != nil {
+		return err
+	}
+	metaDB, err := meta.Open(tw.metaDBPath())
 	if err != nil {
 		return err
 	}
 	defer func() { _ = metaDB.Close() }()
 
 	transcoder := media.NewTranscoder(cfg.CWebPPath, cfg.Gif2WebPPath, logger)
-	mediaStore := media.NewStore(cfg.DataDir, metaDB, transcoder, logger)
-	disc := discovery.NewEngine(metaDB, mediaStore, queue.NewScheduler(metaDB), cfg.DataDir, cfg.UserAgent, logger)
+	mediaStore := media.NewStore(tw.vaultDir, metaDB, transcoder, logger)
+	var sched *queue.Scheduler
+	if tw.sysDB != nil {
+		sched = queue.NewScheduler(tw.sysDB).WithUser(tw.userID)
+	} else {
+		sched = queue.NewScheduler(metaDB)
+	}
+	disc := discovery.NewEngine(metaDB, mediaStore, sched, tw.vaultDir, cfg.UserAgent, logger)
 	disc.SetGitHubToken(cfg.GitHubToken)
 
 	view, err := disc.DiscoverWithOptions(context.Background(), targetURL, discovery.DiscoverOptions{
@@ -320,6 +514,8 @@ func runDiscover(args []string) error {
 func runGC(args []string) error {
 	fs := flag.NewFlagSet("gc", flag.ContinueOnError)
 	cfgFile := fs.String("config", "", "optional YAML config file path")
+	userSel := fs.String("user", "", "target username or user ID")
+	allUsers := fs.Bool("all-users", false, "run GC across all normal user workspaces")
 	dryRun := fs.Bool("dry-run", false, "report unreferenced blobs without deleting")
 	graceHours := fs.Int("grace-hours", 24, "minimum blob age in hours before deletion")
 	if err := fs.Parse(args); err != nil {
@@ -332,24 +528,54 @@ func runGC(args []string) error {
 	if closer != nil {
 		defer func() { _ = closer.Close() }()
 	}
-	metaDB, err := meta.Open(cfg.MetaDBPath())
+	if *allUsers {
+		targets, cleanup, err := resolveAllUserWorkspaces(cfg)
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+		for _, tw := range targets {
+			if _, err := os.Stat(tw.metaDBPath()); err != nil {
+				continue
+			}
+			if err := gcOneWorkspace(tw, *graceHours, *dryRun); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	tw, err := resolveCLIWorkspace(cfg, *userSel)
+	if err != nil {
+		return err
+	}
+	defer tw.close()
+	return gcOneWorkspace(tw, *graceHours, *dryRun)
+}
+
+func gcOneWorkspace(tw targetWorkspace, graceHours int, dryRun bool) error {
+	metaDB, err := meta.Open(tw.metaDBPath())
 	if err != nil {
 		return err
 	}
 	defer func() { _ = metaDB.Close() }()
 
-	stats, err := vault.RunGC(context.Background(), cfg.DataDir, metaDB, *graceHours, *dryRun)
+	stats, err := vault.RunGC(context.Background(), tw.vaultDir, metaDB, graceHours, dryRun)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("GC complete (dry_run=%v): referenced=%d scanned=%d deleted=%d reclaimed_bytes=%d\n",
-		stats.DryRun, stats.ReferencedBlobs, stats.ScannedFiles, stats.DeletedFiles, stats.ReclaimedBytes)
+	label := "root"
+	if tw.userID != "" {
+		label = tw.userID
+	}
+	fmt.Printf("[%s] GC complete (dry_run=%v): referenced=%d scanned=%d deleted=%d reclaimed_bytes=%d\n",
+		label, stats.DryRun, stats.ReferencedBlobs, stats.ScannedFiles, stats.DeletedFiles, stats.ReclaimedBytes)
 	return nil
 }
 
 func runPackCold(args []string) error {
 	fs := flag.NewFlagSet("pack-cold", flag.ContinueOnError)
 	cfgFile := fs.String("config", "", "optional YAML config file path")
+	userSel := fs.String("user", "", "target username or user ID (required in multi-user mode)")
 	dryRun := fs.Bool("dry-run", false, "report articles eligible for cold packing without modifying vault")
 	olderDays := fs.Int("days", 90, "pack hot articles older than this many days")
 	if err := fs.Parse(args); err != nil {
@@ -362,13 +588,18 @@ func runPackCold(args []string) error {
 	if closer != nil {
 		defer func() { _ = closer.Close() }()
 	}
-	metaDB, err := meta.Open(cfg.MetaDBPath())
+	tw, err := resolveCLIWorkspace(cfg, *userSel)
+	if err != nil {
+		return err
+	}
+	defer tw.close()
+	metaDB, err := meta.Open(tw.metaDBPath())
 	if err != nil {
 		return err
 	}
 	defer func() { _ = metaDB.Close() }()
 
-	stats, err := vault.PackCold(context.Background(), cfg.DataDir, metaDB, *olderDays, *dryRun)
+	stats, err := vault.PackCold(context.Background(), tw.vaultDir, metaDB, *olderDays, *dryRun)
 	if err != nil {
 		return err
 	}
@@ -380,11 +611,12 @@ func runPackCold(args []string) error {
 func runImportBookmarks(args []string) error {
 	fs := flag.NewFlagSet("import-bookmarks", flag.ContinueOnError)
 	cfgFile := fs.String("config", "", "optional YAML config file path")
+	userSel := fs.String("user", "", "target username or user ID (required in multi-user mode)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() < 1 {
-		return fmt.Errorf("missing path: yunge import-bookmarks <bookmarks.html>")
+		return fmt.Errorf("missing path: yunge import-bookmarks [--user <name>] <bookmarks.html>")
 	}
 	path := fs.Arg(0)
 	f, err := os.Open(path)
@@ -403,13 +635,24 @@ func runImportBookmarks(args []string) error {
 	if closer != nil {
 		defer func() { _ = closer.Close() }()
 	}
-	metaDB, err := meta.Open(cfg.MetaDBPath())
+	tw, err := resolveCLIWorkspace(cfg, *userSel)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = metaDB.Close() }()
+	defer tw.close()
 
-	sched := queue.NewScheduler(metaDB)
+	var sched *queue.Scheduler
+	if tw.sysDB != nil {
+		sched = queue.NewScheduler(tw.sysDB).WithUser(tw.userID)
+	} else {
+		metaDB, err := meta.Open(tw.metaDBPath())
+		if err != nil {
+			return err
+		}
+		defer func() { _ = metaDB.Close() }()
+		sched = queue.NewScheduler(metaDB)
+	}
+
 	queued := 0
 	for _, it := range items {
 		if _, err := sched.Enqueue(context.Background(), "capture_static", it.URL, "", "", queue.PrioritySiteHarvest); err == nil {
@@ -423,6 +666,8 @@ func runImportBookmarks(args []string) error {
 func runRebuildIndex(args []string) error {
 	fs := flag.NewFlagSet("rebuild-index", flag.ContinueOnError)
 	cfgFile := fs.String("config", "", "optional YAML config file path")
+	userSel := fs.String("user", "", "target username or user ID")
+	allUsers := fs.Bool("all-users", false, "rebuild indexes for all normal user workspaces")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -433,17 +678,41 @@ func runRebuildIndex(args []string) error {
 	if closer != nil {
 		defer func() { _ = closer.Close() }()
 	}
+	if *allUsers {
+		targets, cleanup, err := resolveAllUserWorkspaces(cfg)
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+		for _, tw := range targets {
+			if _, err := os.Stat(tw.vaultDir); err != nil {
+				continue
+			}
+			if err := rebuildOneWorkspace(tw, logger); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	tw, err := resolveCLIWorkspace(cfg, *userSel)
+	if err != nil {
+		return err
+	}
+	defer tw.close()
+	return rebuildOneWorkspace(tw, logger)
+}
 
-	if err := vault.Init(cfg.DataDir); err != nil {
+func rebuildOneWorkspace(tw targetWorkspace, logger *slog.Logger) error {
+	if err := vault.Init(tw.vaultDir); err != nil {
 		return fmt.Errorf("init vault: %w", err)
 	}
-	if err := os.MkdirAll(cfg.DBDir, 0o755); err != nil {
+	if err := os.MkdirAll(tw.dbDir, 0o755); err != nil {
 		return fmt.Errorf("create db dir: %w", err)
 	}
 
 	// Build into temporary databases so a failed rebuild never wipes existing indexes.
-	tmpMetaPath := cfg.MetaDBPath() + ".rebuild"
-	tmpSearchPath := cfg.SearchDBPath() + ".rebuild"
+	tmpMetaPath := tw.metaDBPath() + ".rebuild"
+	tmpSearchPath := tw.searchDBPath() + ".rebuild"
 	removeSQLiteFiles(tmpMetaPath)
 	removeSQLiteFiles(tmpSearchPath)
 
@@ -458,7 +727,7 @@ func runRebuildIndex(args []string) error {
 		return fmt.Errorf("open temp search db: %w", err)
 	}
 
-	stats, err := vault.RebuildIndex(context.Background(), cfg.DataDir, metaDB, searchDB, logger)
+	stats, err := vault.RebuildIndex(context.Background(), tw.vaultDir, metaDB, searchDB, logger)
 	if err != nil {
 		_ = searchDB.Close()
 		_ = metaDB.Close()
@@ -477,15 +746,19 @@ func runRebuildIndex(args []string) error {
 		return fmt.Errorf("close temp meta db: %w", err)
 	}
 
-	if err := replaceSQLiteFile(tmpMetaPath, cfg.MetaDBPath()); err != nil {
+	if err := replaceSQLiteFile(tmpMetaPath, tw.metaDBPath()); err != nil {
 		return fmt.Errorf("swap rebuilt meta db: %w", err)
 	}
-	if err := replaceSQLiteFile(tmpSearchPath, cfg.SearchDBPath()); err != nil {
+	if err := replaceSQLiteFile(tmpSearchPath, tw.searchDBPath()); err != nil {
 		return fmt.Errorf("swap rebuilt search db: %w", err)
 	}
 
-	fmt.Printf("Rebuild complete: groups=%d sites=%d articles=%d blobs=%d collections=%d skipped=%d\n",
-		stats.Groups, stats.Sites, stats.Articles, stats.Blobs, stats.Collections, stats.Skipped)
+	label := "root"
+	if tw.userID != "" {
+		label = tw.userID
+	}
+	fmt.Printf("[%s] Rebuild complete: groups=%d sites=%d articles=%d blobs=%d collections=%d skipped=%d\n",
+		label, stats.Groups, stats.Sites, stats.Articles, stats.Blobs, stats.Collections, stats.Skipped)
 	return nil
 }
 
@@ -538,6 +811,7 @@ func runHealthcheck(args []string) error {
 func runMCP(args []string) error {
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
 	cfgFile := fs.String("config", "", "optional YAML config file path")
+	userSel := fs.String("user", "", "target username or user ID (required in multi-user mode)")
 	readOnly := fs.Bool("read-only", false, "disable MCP write tools")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -550,28 +824,38 @@ func runMCP(args []string) error {
 	if closer != nil {
 		defer func() { _ = closer.Close() }()
 	}
-	if err := vault.Init(cfg.DataDir); err != nil {
+	tw, err := resolveCLIWorkspace(cfg, *userSel)
+	if err != nil {
+		return err
+	}
+	defer tw.close()
+	if err := vault.Init(tw.vaultDir); err != nil {
 		return fmt.Errorf("init vault: %w", err)
 	}
-	metaDB, err := meta.Open(cfg.MetaDBPath())
+	metaDB, err := meta.Open(tw.metaDBPath())
 	if err != nil {
 		return fmt.Errorf("open meta db: %w", err)
 	}
 	defer func() { _ = metaDB.Close() }()
 
-	searchDB, err := search.Open(cfg.SearchDBPath())
+	searchDB, err := search.Open(tw.searchDBPath())
 	if err != nil {
 		return fmt.Errorf("open search db: %w", err)
 	}
 	defer func() { _ = searchDB.Close() }()
 
 	transcoder := media.NewTranscoder(cfg.CWebPPath, cfg.Gif2WebPPath, logger)
-	mediaStore := media.NewStore(cfg.DataDir, metaDB, transcoder, logger)
-	pipeline := capture.NewPipeline(cfg.DataDir, metaDB, mediaStore, cfg.RendererURL, cfg.UserAgent, logger)
-	sched := queue.NewScheduler(metaDB)
-	disc := discovery.NewEngine(metaDB, mediaStore, sched, cfg.DataDir, cfg.UserAgent, logger)
+	mediaStore := media.NewStore(tw.vaultDir, metaDB, transcoder, logger)
+	pipeline := capture.NewPipeline(tw.vaultDir, metaDB, mediaStore, cfg.RendererURL, cfg.UserAgent, logger)
+	var sched *queue.Scheduler
+	if tw.sysDB != nil {
+		sched = queue.NewScheduler(tw.sysDB).WithUser(tw.userID)
+	} else {
+		sched = queue.NewScheduler(metaDB)
+	}
+	disc := discovery.NewEngine(metaDB, mediaStore, sched, tw.vaultDir, cfg.UserAgent, logger)
 	disc.SetGitHubToken(cfg.GitHubToken)
-	runner := queue.NewRunner(sched, pipeline, metaDB, searchDB, cfg.DataDir, 1, logger)
+	runner := queue.NewRunner(sched, pipeline, metaDB, searchDB, tw.vaultDir, 1, logger)
 	pipeline.SetOnArchived(runner.NotifyFTS)
 
 	mcpSrv := mcp.New(mcp.Deps{
@@ -582,7 +866,7 @@ func runMCP(args []string) error {
 		Runner:       runner,
 		Pipeline:     pipeline,
 		Discovery:    disc,
-		VaultDir:     cfg.DataDir,
+		VaultDir:     tw.vaultDir,
 		ReadOnly:     cfg.MCPReadOnly || *readOnly,
 		SyncFTS:      true,
 		Logger:       logger,

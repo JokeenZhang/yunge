@@ -255,6 +255,7 @@ type ArticleRevisionBlobRef struct {
 // CrawlJob represents a persistent asynchronous task row.
 type CrawlJob struct {
 	ID             int64  `json:"id"`
+	UserID         string `json:"user_id,omitempty"`
 	JobType        string `json:"job_type"`
 	ArticleID      string `json:"article_id,omitempty"`
 	SiteID         string `json:"site_id,omitempty"`

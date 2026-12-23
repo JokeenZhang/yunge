@@ -28,6 +28,14 @@ type DB struct {
 // Open initializes meta.sqlite with WAL mode, foreign keys, busy timeout,
 // bounded page cache, and runs idempotent schema migrations.
 func Open(path string) (*DB, error) {
+	return OpenWithMaxReadConns(path, 4)
+}
+
+// OpenWithMaxReadConns initializes meta.sqlite with a caller-specified reader pool size.
+func OpenWithMaxReadConns(path string, maxRead int) (*DB, error) {
+	if maxRead < 1 {
+		maxRead = 1
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, fmt.Errorf("create meta db dir: %w", err)
 	}
@@ -44,8 +52,8 @@ func Open(path string) (*DB, error) {
 		_ = writeDB.Close()
 		return nil, fmt.Errorf("open meta read db: %w", err)
 	}
-	readDB.SetMaxOpenConns(4)
-	readDB.SetMaxIdleConns(4)
+	readDB.SetMaxOpenConns(maxRead)
+	readDB.SetMaxIdleConns(maxRead)
 
 	d := &DB{
 		path:  path,
@@ -61,6 +69,21 @@ func Open(path string) (*DB, error) {
 		return nil, err
 	}
 	return d, nil
+}
+
+// OpenReadOnly opens an existing meta.sqlite strictly read-only without running migrations
+// or opening a writer pool (used for admin metadata inspection and OPML export).
+func OpenReadOnly(path string) (*DB, error) {
+	readDB, err := sql.Open("sqlite", buildDSN(path, false))
+	if err != nil {
+		return nil, fmt.Errorf("open meta read-only db: %w", err)
+	}
+	readDB.SetMaxOpenConns(1)
+	readDB.SetMaxIdleConns(1)
+	return &DB{
+		path: path,
+		read: readDB,
+	}, nil
 }
 
 // Close closes both read and write pools.

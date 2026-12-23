@@ -10,36 +10,50 @@
 - **低内存稳跑与冷层治理**：双 SQLite（`meta.sqlite` + `search.sqlite` FTS5 trigram）显式限制页缓存，配合 `GOMEMLIMIT=384MiB`、`GOGC=50` 及短生命周期 `cwebp`/`gif2webp` 子进程；支持 `yunge pack-cold` 按站/年将旧文章打包为 O(1) 随机读取的 Zstd `.vpack` 及 `yunge gc` 离线 CAS 回收。
 - **安全防线与 100% 离线 Web UI**：Socket 级 `net.Dialer.Control` 防 SSRF（防 DNS Rebinding）、逐跳重定向校验、HTML/XML SVG 去毒、响应/解压/像素炸弹限制、`clean.html` CSP 沙箱预览、零外链 CDN 内嵌 UI（智能视图、博主分组与专属时间轴主页、专题合集、双模式阅读器、便携 ZIP 导出、书签导入）。
 
+## 多用户与权限架构
+
+- **首次初始化**：启动后访问 `/setup` 创建系统**唯一管理员**账号（数据库部分唯一索引硬锁仅允许 1 个管理员，完成后 `/setup` 永久关闭且不开放公开注册）。
+- **角色隔离**：
+  - **管理员（`/admin`）**：管理普通用户（创建/禁用/重置密码/删除）、查看全员追踪博主并批量导出 OPML 2.0、管理全局抓取队列（含暂停/恢复），**不具备**个人阅读/抓取/剪藏权限。
+  - **普通用户（`/`）**：各自拥有独立物理隔离的 Vault（`vault/users/<id>/`）与双 SQLite（`db/users/<id>/{meta,search}.sqlite`），使用个人 API 密钥（PAT，在「账号与 API 密钥」创建）接入 Chrome 扩展、`/mcp` 与 REST API。
+- **历史单用户数据迁入**：若根目录存在旧版 `meta.sqlite` 与 `sites/`，管理员登录后可在 `/admin` 或创建首个普通用户时一键原子迁入该账号（平时浏览与抓取零检测开销）。
+- **NAS Docker 重置管理员密码**（双方式，均会自动吊销旧管理员会话）：
+  - CLI 主推：`docker exec -it yunge yunge reset-admin-password`
+  - 环境变量兜底：临时设置 `YUNGE_RESET_ADMIN_PASSWORD=<新密码>` 重启容器生效，日志告警提示后务必立即删除该环境变量并再次重启。
+
 ## CLI 子命令
 
 ```bash
-# 启动 Web UI + REST API + 抓取队列 + FTS5 异步索引器
-YUNGE_API_TOKEN=change-me ./yunge serve
+# 启动多用户 Web UI + REST API + 全局抓取队列 + FTS5 异步索引器
+./yunge serve
 
-# 立即剪藏单篇文章
-./yunge capture https://example.com/posts/hello
+# 重置唯一管理员密码（同时吊销全部管理员会话）
+./yunge reset-admin-password
+
+# 立即剪藏单篇文章（多用户模式传 --user <用户名或ID>）
+./yunge capture --user alice https://example.com/posts/hello
 
 # 对博客主页或 GitHub 仓库执行 Dry-Run 发现
-./yunge discover https://github.com/leavesczy/AndroidGuide/tree/master
+./yunge discover --user alice https://github.com/leavesczy/AndroidGuide/tree/master
 
-# 无损重建 meta.sqlite 与 search.sqlite（临时库构建完原子替换）
-./yunge rebuild-index
+# 无损重建 meta.sqlite 与 search.sqlite（支持 --user 或 --all-users）
+./yunge rebuild-index --all-users
 
 # 冷归档打包（默认超过 90 天）
-./yunge pack-cold -days 90 -dry-run
+./yunge pack-cold --user alice -days 90 -dry-run
 
-# 离线 CAS 垃圾回收
-./yunge gc -grace-hours 24 -dry-run
+# 离线 CAS 垃圾回收（支持 --user 或 --all-users）
+./yunge gc --all-users -grace-hours 24 -dry-run
 
 # 从 Netscape bookmarks.html 导入待抓队列
-./yunge import-bookmarks bookmarks.html
+./yunge import-bookmarks --user alice bookmarks.html
 
 # 探测本机 /healthz（Docker healthcheck）
 ./yunge healthcheck
 
 # 以 stdio 模式运行 MCP Server（日志仅走 stderr，stdout 为纯净 JSON-RPC）
-./yunge mcp
-./yunge mcp -read-only
+./yunge mcp --user alice
+./yunge mcp --user alice -read-only
 
 # 查看构建版本号与提交短哈希
 ./yunge version
@@ -47,7 +61,7 @@ YUNGE_API_TOKEN=change-me ./yunge serve
 
 ## MCP 接入
 
-芸阁内置纯 Go（零第三方 SDK 依赖）Model Context Protocol 服务器，同时支持 **Streamable HTTP**（`POST /mcp`，与 `yunge serve` 同端口并复用 `YUNGE_API_TOKEN` 鉴权）与本地 **stdio**（`yunge mcp`）。
+芸阁内置纯 Go（零第三方 SDK 依赖）Model Context Protocol 服务器，同时支持 **Streamable HTTP**（`POST /mcp`，与 `yunge serve` 同端口并复用普通用户个人 API 密钥 `yg_...` 鉴权）与本地 **stdio**（`yunge mcp --user <name>`）。
 
 - **只读开关**：设置环境变量 `YUNGE_MCP_READONLY=1`、YAML 字段 `mcp_read_only: true` 或 CLI 参数 `-read-only`，即可在 `tools/list` 中隐藏并在 `tools/call` 中拒绝写工具（`yunge_capture_url`、`yunge_update_article`、`yunge_restore_revision`、`yunge_discover_site`）。
 - **只读工具**：`yunge_search`、`yunge_get_article`、`yunge_list_articles`、`yunge_list_sites`、`yunge_list_authors`、`yunge_list_collections`、`yunge_list_tags`、`yunge_get_revisions`、`yunge_diff_revisions`。
@@ -91,7 +105,7 @@ Streamable HTTP 客户端配置示例：
 
 ```bash
 cp deploy/.env.example deploy/.env
-# 编辑 deploy/.env，填入 YUNGE_API_TOKEN，并分别指定固态盘 DB 与机械盘 vault 路径
+# 编辑 deploy/.env，分别指定固态盘 DB 与机械盘 vault 路径（多用户模式无需填写 YUNGE_API_TOKEN，启动后访问 /setup 初始化）
 mkdir -p /volume1/ssd-docker/yunge/db /volume2/archives/yunge/vault
 # 容器以非 root UID/GID 1000:1000 运行，首次空库部署前确保两个目录均可写
 chown -R 1000:1000 /volume1/ssd-docker/yunge/db /volume2/archives/yunge/vault

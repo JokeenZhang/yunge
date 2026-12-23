@@ -21,7 +21,10 @@ services:
       - YUNGE_DB_DIR=/data/db
       - YUNGE_DATA_DIR=/data/vault
       - YUNGE_LOG_FILE=${YUNGE_LOG_FILE:-}
-      - YUNGE_API_TOKEN=${YUNGE_API_TOKEN:?YUNGE_API_TOKEN is required}
+      # Legacy single-user token (optional / deprecated in multi-user mode; use /setup and per-user API tokens).
+      - YUNGE_API_TOKEN=${YUNGE_API_TOKEN:-}
+      # Emergency one-shot admin password reset (remove immediately after restart succeeds).
+      - YUNGE_RESET_ADMIN_PASSWORD=${YUNGE_RESET_ADMIN_PASSWORD:-}
       - YUNGE_MCP_READONLY=${YUNGE_MCP_READONLY:-0}
       # Set to http://yunge-renderer:3000 when running with --profile browser.
       - YUNGE_RENDERER_URL=${YUNGE_RENDERER_URL:-}

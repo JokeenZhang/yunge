@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/yunge-org/yunge/internal/capture"
 	"github.com/yunge-org/yunge/internal/db/meta"
 	"github.com/yunge-org/yunge/internal/queue"
 )
@@ -403,5 +404,94 @@ func TestDiscoveryLargeBatchInsertAndCommit(t *testing.T) {
 	counts, err := sched.GetJobStatusCounts(context.Background())
 	if err != nil || counts.Queued != 260 {
 		t.Fatalf("expected 260 queued jobs, got %+v err=%v", counts, err)
+	}
+}
+
+func TestExtractSiteTitle(t *testing.T) {
+	cases := []struct {
+		name     string
+		html     string
+		entryURL string
+		want     string
+	}{
+		{
+			name:     "prefers og:site_name over archive title",
+			html:     `<html><head><meta property="og:site_name" content="Tony Bai"><title>归档 | Tony Bai</title></head></html>`,
+			entryURL: "https://tonybai.com/archives/",
+			want:     "Tony Bai",
+		},
+		{
+			name:     "prefers application-name when og:site_name absent",
+			html:     `<html><head><meta name="application-name" content="Example Blog"><title>Posts - Example Blog</title></head></html>`,
+			entryURL: "https://example.com/posts/",
+			want:     "Example Blog",
+		},
+		{
+			name:     "strips archive prefix on non-root path",
+			html:     `<html><head><title>归档 | Tony Bai</title></head></html>`,
+			entryURL: "https://tonybai.com/archives/",
+			want:     "Tony Bai",
+		},
+		{
+			name:     "strips English archives prefix on non-root path",
+			html:     `<html><head><title>Archives - Go Notes</title></head></html>`,
+			entryURL: "https://example.com/archives",
+			want:     "Go Notes",
+		},
+		{
+			name:     "keeps root homepage title intact",
+			html:     `<html><head><title>Blog | Coding & Thinking</title></head></html>`,
+			entryURL: "https://example.com/",
+			want:     "Blog | Coding & Thinking",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := extractSiteTitle(tc.html, tc.entryURL); got != tc.want {
+				t.Fatalf("extractSiteTitle() = %q; want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDiscoverPreservesExistingCustomSiteTitle(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/archives/":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><head><title>归档 | Wrong Name</title></head><body><main><a href="/2025/01/post-1/">Post 1</a></main></body></html>`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	metaDB, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+
+	_, host, _ := capture.CanonicalizeURL(srv.URL)
+	if _, err := metaDB.UpsertSite(context.Background(), meta.Site{
+		SiteKey: host,
+		Host:    host,
+		Title:   "My Custom Name",
+		BaseURL: srv.URL,
+		Mode:    "tracked",
+	}); err != nil {
+		t.Fatalf("seed site: %v", err)
+	}
+
+	eng := NewEngine(metaDB, nil, queue.NewScheduler(metaDB), filepath.Join(dir, "vault"), "YungeTest/1.0", nil)
+	eng.SetHTTPClient(srv.Client())
+
+	view, err := eng.Discover(context.Background(), srv.URL+"/archives/")
+	if err != nil {
+		t.Fatalf("discover: %v", err)
+	}
+	if view.Site.Title != "My Custom Name" {
+		t.Fatalf("expected existing custom site title preserved, got %q", view.Site.Title)
 	}
 }

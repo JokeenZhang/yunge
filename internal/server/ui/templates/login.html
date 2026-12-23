@@ -16,6 +16,18 @@
   <div class="login-wrap">
     <div class="card login-card">
       <h1 style="margin:0 0 6px; font-size:22px;">芸阁 Yunge</h1>
+      {{if .MultiUser}}
+      <p class="muted" style="margin:0 0 16px;">请输入账号与密码登录。</p>
+      {{if .Error}}
+      <div class="flash flash-err">{{.Error}}</div>
+      {{end}}
+      <form method="post" action="/login" style="display:flex; flex-direction:column; gap:10px;">
+        <input type="text" name="username" placeholder="用户名" autocomplete="username" autofocus required>
+        <input type="password" name="password" placeholder="密码" autocomplete="current-password" required>
+        <button type="submit" class="btn btn-primary">登录</button>
+      </form>
+      <p class="muted" style="margin:14px 0 0; font-size:12px;">不开放自助注册，如需账号请联系管理员创建。</p>
+      {{else}}
       <p class="muted" style="margin:0 0 16px;">请输入 <code>YUNGE_API_TOKEN</code> 登录管理与阅读界面。</p>
       {{if .Error}}
       <div class="flash flash-err">{{.Error}}</div>
@@ -24,6 +36,7 @@
         <input type="password" name="token" placeholder="API Token" autofocus required>
         <button type="submit" class="btn btn-primary">登录</button>
       </form>
+      {{end}}
     </div>
   </div>
 </body>

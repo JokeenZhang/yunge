@@ -2,9 +2,7 @@ package ui
 
 import (
 	"context"
-	"crypto/sha256"
 	"embed"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"html/template"
@@ -14,9 +12,9 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"time"
 	"unicode/utf8"
 
+	"github.com/yunge-org/yunge/internal/auth"
 	"github.com/yunge-org/yunge/internal/capture"
 	"github.com/yunge-org/yunge/internal/connectors"
 	"github.com/yunge-org/yunge/internal/db/meta"
@@ -25,6 +23,7 @@ import (
 	"github.com/yunge-org/yunge/internal/discovery"
 	"github.com/yunge-org/yunge/internal/globalsearch"
 	"github.com/yunge-org/yunge/internal/logging"
+	"github.com/yunge-org/yunge/internal/opml"
 	"github.com/yunge-org/yunge/internal/queue"
 	"github.com/yunge-org/yunge/internal/security"
 	"github.com/yunge-org/yunge/internal/triage"
@@ -45,6 +44,7 @@ type Handler struct {
 	discovery    *discovery.Engine
 	vaultDir     string
 	authEnabled  bool
+	multiUser    bool
 	logger       *slog.Logger
 	templates    map[string]*template.Template
 	staticFS     http.Handler
@@ -70,6 +70,9 @@ type SidebarData struct {
 	ActiveColID    string
 	ActiveTag      string
 	AuthEnabled    bool
+	MultiUser      bool
+	Username       string
+	DisplayName    string
 }
 
 // SearchItem pairs an article with an optional FTS snippet and cover thumbnail URL.
@@ -112,135 +115,30 @@ func NewHandler(
 	authEnabled bool,
 	logger *slog.Logger,
 ) (*Handler, error) {
-	if logger == nil {
-		logger = slog.Default()
-	}
-	funcMap := template.FuncMap{
-		"shortDate": func(raw string) string {
-			if len(raw) >= 10 {
-				return raw[:10]
-			}
-			return raw
-		},
-		"shortDateTime": func(raw string) string {
-			if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
-				return t.Local().Format("01-02 15:04")
-			}
-			if t, err := time.Parse(time.RFC3339, raw); err == nil {
-				return t.Local().Format("01-02 15:04")
-			}
-			if len(raw) >= 16 {
-				return raw[5:10] + " " + raw[11:16]
-			}
-			return raw
-		},
-		"siteInitial": func(title string) string {
-			s := strings.TrimSpace(title)
-			if s == "" {
-				return "?"
-			}
-			r := []rune(s)
-			return strings.ToUpper(string(r[0]))
-		},
-		"joinCSV": func(vals []string) string {
-			return strings.Join(vals, ", ")
-		},
-		"hasString": func(vals []string, target string) bool {
-			for _, v := range vals {
-				if v == target {
-					return true
-				}
-			}
-			return false
-		},
-		"readLabel": func(status string) string {
-			switch status {
-			case "read":
-				return "已读"
-			case "reading":
-				return "阅读中"
-			default:
-				return "未读"
-			}
-		},
-		"archiveLabel": func(status string) string {
-			switch status {
-			case "archived":
-				return "已归档"
-			case "partial":
-				return "部分缺图"
-			case "needs_manual":
-				return "抓取不完整"
-			case "failed":
-				return "失败"
-			default:
-				return "待处理"
-			}
-		},
-		"archiveDesc": func(status string) string {
-			switch status {
-			case "archived":
-				return "已完整归档：正文通过质量检测，配图全部或无图正常保存"
-			case "partial":
-				return "部分缺图：正文通过质量检测，但有少量（≤50%）配图下载失败，可尝试重抓"
-			case "needs_manual":
-				return "抓取不完整：未通过自动质量门禁（如反爬拦截词、SPA空壳、正文不足200字或超半数图片失败），建议用浏览器模式重抓或插件剪藏"
-			case "failed":
-				return "抓取失败：请求异常或解析失败，可查看队列或重试"
-			default:
-				return "待处理：尚未完成抓取"
-			}
-		},
-		"originLabel": func(status string) string {
-			switch status {
-			case "alive":
-				return "原站可访问"
-			case "redirected":
-				return "原站已重定向"
-			case "dead_404":
-				return "原站已失联 (404)"
-			case "dead_dns":
-				return "原站域名失效"
-			default:
-				return "未检测"
-			}
-		},
-		"triageLabel": triage.ReasonLabel,
-	}
-
-	pages := []string{"list.html", "search.html", "article.html", "history.html", "jobs.html", "sites.html", "site_home.html", "discover.html", "import.html", "login.html"}
-	tmpls := make(map[string]*template.Template, len(pages))
-	for _, p := range pages {
-		files := []string{"templates/layout.html", "templates/" + p}
-		if p == "login.html" {
-			files = []string{"templates/login.html"}
-		}
-		t, err := template.New(p).Funcs(funcMap).ParseFS(embeddedFS, files...)
-		if err != nil {
-			return nil, fmt.Errorf("parse template %s: %w", p, err)
-		}
-		tmpls[p] = t
-	}
-
-	sub, err := fs.Sub(embeddedFS, "static")
+	assets, err := LoadSharedAssets(logger)
 	if err != nil {
 		return nil, err
 	}
-	hasher := sha256.New()
-	if err := fs.WalkDir(sub, ".", func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil || d.IsDir() {
-			return walkErr
-		}
-		if raw, rErr := fs.ReadFile(sub, path); rErr == nil {
-			hasher.Write([]byte(path))
-			hasher.Write(raw)
-		}
-		return nil
-	}); err != nil {
-		logger.Warn("compute static etag failed", "err", err)
-	}
-	staticETag := `W/"` + hex.EncodeToString(hasher.Sum(nil)[:8]) + `"`
+	return NewHandlerWithAssets(assets, metaDB, searchDB, scheduler, runner, pipeline, disc, vaultDir, authEnabled, false, logger), nil
+}
 
+// NewHandlerWithAssets constructs a UI Handler reusing pre-parsed SharedAssets across tenants.
+func NewHandlerWithAssets(
+	assets *SharedAssets,
+	metaDB *meta.DB,
+	searchDB *search.DB,
+	scheduler *queue.Scheduler,
+	runner *queue.Runner,
+	pipeline *capture.Pipeline,
+	disc *discovery.Engine,
+	vaultDir string,
+	authEnabled bool,
+	multiUser bool,
+	logger *slog.Logger,
+) *Handler {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	return &Handler{
 		metaDB:       metaDB,
 		searchDB:     searchDB,
@@ -251,12 +149,13 @@ func NewHandler(
 		discovery:    disc,
 		vaultDir:     vaultDir,
 		authEnabled:  authEnabled,
+		multiUser:    multiUser,
 		logger:       logger,
-		templates:    tmpls,
-		staticFS:     http.FileServer(http.FS(sub)),
-		staticSub:    sub,
-		staticETag:   staticETag,
-	}, nil
+		templates:    assets.Templates,
+		staticFS:     assets.StaticFS,
+		staticSub:    assets.StaticSub,
+		staticETag:   assets.StaticETag,
+	}
 }
 
 // SetGlobalSearch overrides the shared global search service instance.
@@ -1374,8 +1273,8 @@ func (h *Handler) ArticleUpdate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "failed syncing meta.json", http.StatusInternalServerError)
 		return
 	}
-	if (patch.Tags != nil || patch.UserNote != nil) && h.runner != nil {
-		h.runner.NotifyFTS()
+	if patch.Tags != nil || patch.UserNote != nil {
+		h.notifyFTS()
 	}
 	http.Redirect(w, r, "/articles/"+id+"?msg="+urlQueryEscape("笔记已保存"), http.StatusSeeOther)
 }
@@ -1450,14 +1349,15 @@ func (h *Handler) JobsPage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.exec(w, "jobs.html", map[string]any{
-		"Title":          "抓取队列 · 芸阁",
-		"Sidebar":        sidebar,
-		"Jobs":           page.Items,
-		"Counts":         page.Counts,
-		"Hosts":          page.Hosts,
-		"ActiveHosts":    activeHosts,
-		"CompletedHosts": completedHosts,
-		"Paused":         page.Paused,
+		"Title":           "抓取队列 · 芸阁",
+		"Sidebar":         sidebar,
+		"Jobs":            page.Items,
+		"Counts":          page.Counts,
+		"Hosts":           page.Hosts,
+		"ActiveHosts":     activeHosts,
+		"CompletedHosts":  completedHosts,
+		"Paused":          page.Paused,
+		"CanControlQueue": !h.multiUser,
 		"ActiveStatus":   status,
 		"ActiveHost":    host,
 		"SearchQ":       searchQ,
@@ -1610,7 +1510,10 @@ func (h *Handler) RetryDeadSubmit(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) PauseJobsSubmit(w http.ResponseWriter, r *http.Request) {
 	_ = r.ParseForm()
 	ret := r.FormValue("return_to")
-	if err := h.scheduler.SetPaused(r.Context(), true); err != nil {
+	if err := h.scheduler.SetPaused(r.Context(), true); errors.Is(err, queue.ErrQueueForbidden) {
+		http.Error(w, "仅管理员可暂停全局抓取队列", http.StatusForbidden)
+		return
+	} else if err != nil {
 		h.logger.Error("ui pause queue failed", "err", err)
 		http.Redirect(w, r, appendQueryMsg(safeJobsBaseURL(ret), "err", "暂停队列失败，请查看服务日志"), http.StatusSeeOther)
 		return
@@ -1622,7 +1525,10 @@ func (h *Handler) PauseJobsSubmit(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) ResumeJobsSubmit(w http.ResponseWriter, r *http.Request) {
 	_ = r.ParseForm()
 	ret := r.FormValue("return_to")
-	if err := h.scheduler.SetPaused(r.Context(), false); err != nil {
+	if err := h.scheduler.SetPaused(r.Context(), false); errors.Is(err, queue.ErrQueueForbidden) {
+		http.Error(w, "仅管理员可恢复全局抓取队列", http.StatusForbidden)
+		return
+	} else if err != nil {
 		h.logger.Error("ui resume queue failed", "err", err)
 		http.Redirect(w, r, appendQueryMsg(safeJobsBaseURL(ret), "err", "恢复队列失败，请查看服务日志"), http.StatusSeeOther)
 		return
@@ -1793,9 +1699,59 @@ func (h *Handler) DeleteCollectionSubmit(w http.ResponseWriter, r *http.Request)
 	http.Redirect(w, r, "/manage?msg="+urlQueryEscape("已删除合集"), http.StatusSeeOther)
 }
 
+// ExportOPMLSubmit handles GET /manage/opml/export returning the current user's tracked bloggers as OPML 2.0.
+func (h *Handler) ExportOPMLSubmit(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	groups, err := h.metaDB.ListSiteGroups(ctx)
+	if err != nil {
+		h.logger.Error("ui export opml: list site groups failed", "err", err)
+		http.Error(w, "读取博主分组失败", http.StatusInternalServerError)
+		return
+	}
+	sites, err := h.metaDB.ListSites(ctx, "tracked")
+	if err != nil {
+		h.logger.Error("ui export opml: list tracked sites failed", "err", err)
+		http.Error(w, "读取追踪博主失败", http.StatusInternalServerError)
+		return
+	}
+	var username, displayName string
+	if p, ok := auth.PrincipalFromContext(ctx); ok {
+		username = p.Username
+		displayName = p.EffectiveDisplayName()
+	}
+	raw, err := opml.MarshalUser(opml.UserSubscriptions{
+		Username:    username,
+		DisplayName: displayName,
+		Groups:      groups,
+		Sites:       sites,
+	})
+	if err != nil {
+		h.logger.Error("ui export opml: marshal failed", "err", err)
+		http.Error(w, "生成 OPML 失败", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="yunge-subscriptions.opml"`)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
+}
+
 // DeleteSiteSubmit handles POST /manage/sites/{id}/delete for empty sites only.
 func (h *Handler) DeleteSiteSubmit(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if h.scheduler != nil {
+		active, err := h.scheduler.CountActiveJobsForSite(r.Context(), id)
+		if err != nil {
+			h.logger.Error("ui check active jobs before site delete failed", "site_id", id, "err", err)
+			http.Redirect(w, r, "/manage?err="+urlQueryEscape("删除站点失败：无法校验抓取队列状态"), http.StatusSeeOther)
+			return
+		}
+		if active > 0 {
+			http.Redirect(w, r, "/manage?err="+urlQueryEscape("删除站点失败：仍有进行中的抓取任务"), http.StatusSeeOther)
+			return
+		}
+	}
 	site, gErr := h.metaDB.GetSite(r.Context(), id)
 	if err := h.metaDB.DeleteEmptySite(r.Context(), id); err != nil {
 		http.Redirect(w, r, "/manage?err="+urlQueryEscape("删除站点失败："+err.Error()), http.StatusSeeOther)
@@ -2263,10 +2219,19 @@ func (h *Handler) RestoreRevisionSubmit(w http.ResponseWriter, r *http.Request) 
 		http.Redirect(w, r, "/articles/"+id+"/history?err="+urlQueryEscape("恢复失败："+err.Error())+backQ, http.StatusSeeOther)
 		return
 	}
-	if h.runner != nil {
-		h.runner.NotifyFTS()
-	}
+	h.notifyFTS()
 	http.Redirect(w, r, "/articles/"+id+"/history?msg="+urlQueryEscape(fmt.Sprintf("已将当前版备份为新历史，并恢复版本 #%d", revNo))+backQ, http.StatusSeeOther)
+}
+
+func (h *Handler) notifyFTS() {
+	if h.runner == nil {
+		return
+	}
+	if h.scheduler != nil && h.scheduler.ScopeUserID() != "" {
+		h.runner.NotifyFTSForUser(h.scheduler.ScopeUserID())
+		return
+	}
+	h.runner.NotifyFTS()
 }
 
 // WatchCheckSubmit handles POST /articles/{id}/watch-check.
@@ -2291,6 +2256,13 @@ func (h *Handler) buildSidebar(ctx context.Context, view, siteID, colID, tag str
 	counts, err := h.metaDB.GetViewCounts(ctx)
 	if err != nil {
 		return SidebarData{}, err
+	}
+	if h.multiUser && h.scheduler != nil {
+		if qCount, qErr := h.scheduler.CountActiveJobs(ctx); qErr == nil {
+			counts.QueuedJobs = qCount
+		} else {
+			h.logger.Warn("sidebar count active jobs failed", "err", qErr)
+		}
 	}
 	groups, err := h.metaDB.ListSiteGroups(ctx)
 	if err != nil {
@@ -2325,6 +2297,11 @@ func (h *Handler) buildSidebar(ctx context.Context, view, siteID, colID, tag str
 			Sites: byGroup[g.ID],
 		})
 	}
+	var username, displayName string
+	if p, ok := auth.PrincipalFromContext(ctx); ok {
+		username = p.Username
+		displayName = p.EffectiveDisplayName()
+	}
 	return SidebarData{
 		Counts:         counts,
 		Groups:         navGroups,
@@ -2336,7 +2313,15 @@ func (h *Handler) buildSidebar(ctx context.Context, view, siteID, colID, tag str
 		ActiveColID:    colID,
 		ActiveTag:      tag,
 		AuthEnabled:    h.authEnabled,
+		MultiUser:      h.multiUser,
+		Username:       username,
+		DisplayName:    displayName,
 	}, nil
+}
+
+// BuildSidebar exposes sidebar data construction for server-rendered account pages.
+func (h *Handler) BuildSidebar(ctx context.Context, view string) (SidebarData, error) {
+	return h.buildSidebar(ctx, view, "", "", "")
 }
 
 func (h *Handler) exec(w http.ResponseWriter, name string, data map[string]any) {

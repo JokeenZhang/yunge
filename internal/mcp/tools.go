@@ -612,6 +612,10 @@ func (s *Server) refreshFTS(ctx context.Context) {
 		}
 		return
 	}
+	if s.scheduler != nil && s.scheduler.ScopeUserID() != "" {
+		s.runner.NotifyFTSForUser(s.scheduler.ScopeUserID())
+		return
+	}
 	s.runner.NotifyFTS()
 }
 

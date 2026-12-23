@@ -27,6 +27,7 @@ import (
 	"github.com/yunge-org/yunge/internal/discovery"
 	"github.com/yunge-org/yunge/internal/globalsearch"
 	"github.com/yunge-org/yunge/internal/logging"
+	"github.com/yunge-org/yunge/internal/opml"
 	"github.com/yunge-org/yunge/internal/queue"
 	"github.com/yunge-org/yunge/internal/security"
 	"github.com/yunge-org/yunge/internal/triage"
@@ -82,6 +83,17 @@ func (h *Handler) SetGlobalSearch(gs *globalsearch.Service) {
 	if gs != nil {
 		h.globalSearch = gs
 	}
+}
+
+func (h *Handler) notifyFTS() {
+	if h.runner == nil {
+		return
+	}
+	if h.scheduler != nil && h.scheduler.ScopeUserID() != "" {
+		h.runner.NotifyFTSForUser(h.scheduler.ScopeUserID())
+		return
+	}
+	h.runner.NotifyFTS()
 }
 
 // Healthz returns service liveness, database reachability, and Go runtime memory usage.
@@ -240,9 +252,7 @@ func (h *Handler) IngestClip(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "failed to ingest clip")
 		return
 	}
-	if h.runner != nil {
-		h.runner.NotifyFTS()
-	}
+	h.notifyFTS()
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"article": res.Article,
 	})
@@ -706,8 +716,8 @@ func (h *Handler) UpdateArticle(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "updated database but failed syncing meta.json")
 		return
 	}
-	if (req.Tags != nil || req.UserNote != nil) && h.runner != nil {
-		h.runner.NotifyFTS()
+	if req.Tags != nil || req.UserNote != nil {
+		h.notifyFTS()
 	}
 	writeJSON(w, http.StatusOK, updated)
 }
@@ -738,6 +748,18 @@ func (h *Handler) DeleteArticle(w http.ResponseWriter, r *http.Request) {
 // DeleteSite handles DELETE /api/v1/sites/{id} only when the site has zero archived articles.
 func (h *Handler) DeleteSite(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if h.scheduler != nil {
+		active, err := h.scheduler.CountActiveJobsForSite(r.Context(), id)
+		if err != nil {
+			h.logger.Error("check active jobs before site delete failed", "site_id", id, "err", err)
+			writeError(w, http.StatusInternalServerError, "failed checking active crawl jobs")
+			return
+		}
+		if active > 0 {
+			writeError(w, http.StatusConflict, "site still has active crawl jobs")
+			return
+		}
+	}
 	site, gErr := h.metaDB.GetSite(r.Context(), id)
 	if err := h.metaDB.DeleteEmptySite(r.Context(), id); errors.Is(err, meta.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "site not found")
@@ -752,6 +774,37 @@ func (h *Handler) DeleteSite(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// ExportSitesOPML handles GET /api/v1/sites/opml returning the current user's tracked bloggers as OPML 2.0.
+func (h *Handler) ExportSitesOPML(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	groups, err := h.metaDB.ListSiteGroups(ctx)
+	if err != nil {
+		h.logger.Error("export opml: list site groups failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to list site groups")
+		return
+	}
+	sites, err := h.metaDB.ListSites(ctx, "tracked")
+	if err != nil {
+		h.logger.Error("export opml: list tracked sites failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to list tracked sites")
+		return
+	}
+	raw, err := opml.MarshalUser(opml.UserSubscriptions{
+		Groups: groups,
+		Sites:  sites,
+	})
+	if err != nil {
+		h.logger.Error("export opml: marshal failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to encode opml")
+		return
+	}
+	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="yunge-subscriptions.opml"`)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
 }
 
 // Search handles GET /api/v1/search?q=... using FTS5 trigram (>=3 runes) or LIKE fallback (<3 runes).
@@ -1207,9 +1260,7 @@ func (h *Handler) RestoreArticleRevision(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusInternalServerError, "failed to restore revision")
 		return
 	}
-	if h.runner != nil {
-		h.runner.NotifyFTS()
-	}
+	h.notifyFTS()
 	writeJSON(w, http.StatusOK, updated)
 }
 
@@ -1590,7 +1641,10 @@ func (h *Handler) RetryDeadJobs(w http.ResponseWriter, r *http.Request) {
 
 // PauseJobs handles POST /api/v1/jobs/pause persisting paused=true and stopping new claims.
 func (h *Handler) PauseJobs(w http.ResponseWriter, r *http.Request) {
-	if err := h.scheduler.SetPaused(r.Context(), true); err != nil {
+	if err := h.scheduler.SetPaused(r.Context(), true); errors.Is(err, queue.ErrQueueForbidden) {
+		writeError(w, http.StatusForbidden, "only administrator can pause global queue")
+		return
+	} else if err != nil {
 		h.logger.Error("pause queue failed", "err", err)
 		writeError(w, http.StatusInternalServerError, "failed to pause queue")
 		return
@@ -1601,7 +1655,10 @@ func (h *Handler) PauseJobs(w http.ResponseWriter, r *http.Request) {
 
 // ResumeJobs handles POST /api/v1/jobs/resume persisting paused=false and waking all workers.
 func (h *Handler) ResumeJobs(w http.ResponseWriter, r *http.Request) {
-	if err := h.scheduler.SetPaused(r.Context(), false); err != nil {
+	if err := h.scheduler.SetPaused(r.Context(), false); errors.Is(err, queue.ErrQueueForbidden) {
+		writeError(w, http.StatusForbidden, "only administrator can resume global queue")
+		return
+	} else if err != nil {
 		h.logger.Error("resume queue failed", "err", err)
 		writeError(w, http.StatusInternalServerError, "failed to resume queue")
 		return

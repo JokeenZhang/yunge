@@ -34,6 +34,9 @@
         </a>
         <div style="display:flex; gap:6px; align-items:center;">
           <button type="button" class="btn btn-sm btn-icon" data-theme-toggle title="切换明暗主题" aria-label="切换明暗主题">◐</button>
+          {{if .Sidebar.MultiUser}}
+          <a href="/account" class="btn btn-sm {{if eq .Sidebar.ActiveView "account"}}btn-primary{{end}}" title="账号与 API 密钥（{{.Sidebar.Username}}）" style="max-width:96px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">{{.Sidebar.DisplayName}}</a>
+          {{end}}
           {{if .Sidebar.AuthEnabled}}
           <form method="post" action="/logout">
             <button type="submit" class="btn btn-sm">退出</button>
@@ -131,7 +134,7 @@
       {{end}}
 
       <div class="nav-section">
-        <div class="nav-label">运维管理</div>
+        <div class="nav-label">归档工具</div>
         <a class="nav-item {{if eq .Sidebar.ActiveView "discover"}}active{{end}}" href="/discover">
           <span>整站历史发现</span>
         </a>

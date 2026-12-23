@@ -2,6 +2,7 @@ package queue
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -18,6 +19,22 @@ import (
 // DiscoverFunc executes a discover_site job (injected from cmd/yunge to avoid import cycles).
 type DiscoverFunc func(ctx context.Context, targetURL, siteID string) (int, error)
 
+// TenantHandle exposes the per-user storage and capture dependencies required by workers.
+type TenantHandle struct {
+	UserID   string
+	MetaDB   *meta.DB
+	SearchDB *search.DB
+	Pipeline *capture.Pipeline
+	VaultDir string
+	Discover DiscoverFunc
+}
+
+// TenantResolver lazily opens and reference-counts user workspaces for background workers.
+type TenantResolver interface {
+	Acquire(ctx context.Context, userID string) (TenantHandle, func(), error)
+	ListActiveUserIDs(ctx context.Context) ([]string, error)
+}
+
 // Runner coordinates background capture workers, lease recovery, pruning, origin checks, and async FTS5 indexing.
 type Runner struct {
 	scheduler  *Scheduler
@@ -25,21 +42,30 @@ type Runner struct {
 	metaDB     *meta.DB
 	searchDB   *search.DB
 	vaultDir   string
+	resolver   TenantResolver
 	workers    int
 	logger     *slog.Logger
 	discoverFn DiscoverFunc
+	pruneHook  func(ctx context.Context)
 
 	jobWake chan struct{}
 	ftsWake chan struct{}
+	dirtyMu sync.Mutex
+	dirty   map[string]struct{}
 	wg      sync.WaitGroup
 }
 
-// SetDiscoverFunc registers the callback that executes discover_site jobs.
+// SetDiscoverFunc registers the callback that executes discover_site jobs in single-user mode.
 func (r *Runner) SetDiscoverFunc(fn DiscoverFunc) {
 	r.discoverFn = fn
 }
 
-// NewRunner creates a Runner with bounded worker concurrency.
+// SetPruneHook registers an optional periodic maintenance hook (e.g. expired session pruning).
+func (r *Runner) SetPruneHook(fn func(ctx context.Context)) {
+	r.pruneHook = fn
+}
+
+// NewRunner creates a Runner with bounded worker concurrency for single-user mode.
 func NewRunner(
 	scheduler *Scheduler,
 	pipeline *capture.Pipeline,
@@ -72,6 +98,35 @@ func NewRunner(
 	}
 }
 
+// NewMultiTenantRunner creates a Runner dispatching jobs from a shared Scheduler
+// across dynamically resolved per-user workspaces.
+func NewMultiTenantRunner(
+	scheduler *Scheduler,
+	resolver TenantResolver,
+	workers int,
+	logger *slog.Logger,
+) *Runner {
+	if workers < 1 {
+		workers = 2
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	wakeCap := workers
+	if wakeCap < 2 {
+		wakeCap = 2
+	}
+	return &Runner{
+		scheduler: scheduler,
+		resolver:  resolver,
+		workers:   workers,
+		logger:    logger,
+		jobWake:   make(chan struct{}, wakeCap),
+		ftsWake:   make(chan struct{}, 1),
+		dirty:     make(map[string]struct{}),
+	}
+}
+
 // NotifyJob wakes an idle capture worker immediately after enqueueing.
 func (r *Runner) NotifyJob() {
 	select {
@@ -97,6 +152,19 @@ func (r *Runner) NotifyFTS() {
 	case r.ftsWake <- struct{}{}:
 	default:
 	}
+}
+
+// NotifyFTSForUser marks userID's FTS5 index dirty and wakes the indexer loop.
+func (r *Runner) NotifyFTSForUser(userID string) {
+	if userID != "" {
+		r.dirtyMu.Lock()
+		if r.dirty == nil {
+			r.dirty = make(map[string]struct{})
+		}
+		r.dirty[userID] = struct{}{}
+		r.dirtyMu.Unlock()
+	}
+	r.NotifyFTS()
 }
 
 // Start immediately recovers running jobs interrupted by a prior restart and launches
@@ -169,6 +237,7 @@ func (r *Runner) executeJob(ctx context.Context, workerID string, job meta.Crawl
 	r.logger.Info("job claimed",
 		"worker", workerID,
 		"job_id", job.ID,
+		"user_id", job.UserID,
 		"job_type", job.JobType,
 		"host", job.TargetHost,
 		"attempt", job.Attempt,
@@ -199,9 +268,40 @@ func (r *Runner) executeJob(ctx context.Context, workerID string, job meta.Crawl
 		<-hbDone
 	}
 
+	pipeline := r.pipeline
+	metaDB := r.metaDB
+	vaultDir := r.vaultDir
+	discoverFn := r.discoverFn
+	notifyFTS := r.NotifyFTS
+	if r.resolver != nil {
+		handle, release, err := r.resolver.Acquire(ctx, job.UserID)
+		if err != nil {
+			stopHB()
+			// Preserve job for restart recovery when shutdown cancels Acquire mid-flight.
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				r.logger.Info("tenant acquire interrupted by context cancellation", "job_id", job.ID, "user_id", job.UserID)
+				return
+			}
+			r.logger.Warn("cannot resolve tenant for job; moving to dead_letter",
+				"job_id", job.ID, "user_id", job.UserID, "err", err)
+			job.Attempt = job.MaxAttempts
+			if failErr := r.scheduler.Fail(ctx, job, 0, fmt.Errorf("tenant unavailable: %w", err)); failErr != nil {
+				r.logger.Error("failed recording tenant error", "job_id", job.ID, "err", failErr)
+			}
+			return
+		}
+		defer release()
+		pipeline = handle.Pipeline
+		metaDB = handle.MetaDB
+		vaultDir = handle.VaultDir
+		discoverFn = handle.Discover
+		uid := job.UserID
+		notifyFTS = func() { r.NotifyFTSForUser(uid) }
+	}
+
 	switch job.JobType {
 	case "capture_static":
-		res, err := r.pipeline.CaptureURL(ctx, job.TargetURL, "manual", fmt.Sprintf("%d", job.ID))
+		res, err := pipeline.CaptureURL(ctx, job.TargetURL, "manual", fmt.Sprintf("%d", job.ID))
 		stopHB()
 		if err != nil {
 			r.logger.Warn("capture job failed",
@@ -216,10 +316,10 @@ func (r *Runner) executeJob(ctx context.Context, workerID string, job meta.Crawl
 			return
 		}
 		if res.NeedsBrowserFallback {
-			if _, enqErr := r.scheduler.Enqueue(ctx, "capture_browser", job.TargetURL, job.SiteID, res.Article.ID, PriorityManual); enqErr != nil {
+			if _, enqErr := r.scheduler.EnqueueForUser(ctx, job.UserID, "capture_browser", job.TargetURL, job.SiteID, res.Article.ID, PriorityManual); enqErr != nil {
 				r.logger.Warn("failed enqueueing L2 browser fallback", "job_id", job.ID, "err", enqErr)
 			} else {
-				r.logger.Info("enqueued L2 browser fallback", "job_id", job.ID, "url", logging.RedactURL(job.TargetURL))
+				r.logger.Info("enqueued L2 browser fallback", "job_id", job.ID, "user_id", job.UserID, "url", logging.RedactURL(job.TargetURL))
 				r.NotifyJob()
 			}
 		}
@@ -232,7 +332,7 @@ func (r *Runner) executeJob(ctx context.Context, workerID string, job meta.Crawl
 		if err := r.scheduler.Complete(ctx, job, res.HTTPStatus); err != nil {
 			r.logger.Error("failed completing job", "job_id", job.ID, "err", err)
 		}
-		r.NotifyFTS()
+		notifyFTS()
 
 	case "check_watch":
 		if job.ArticleID == "" {
@@ -240,7 +340,7 @@ func (r *Runner) executeJob(ctx context.Context, workerID string, job meta.Crawl
 			_ = r.scheduler.Fail(ctx, job, 0, fmt.Errorf("check_watch job missing article_id"))
 			return
 		}
-		res, err := r.pipeline.CheckAndCaptureWatched(ctx, job.ArticleID, fmt.Sprintf("%d", job.ID))
+		res, err := pipeline.CheckAndCaptureWatched(ctx, job.ArticleID, fmt.Sprintf("%d", job.ID))
 		stopHB()
 		if err != nil {
 			r.logger.Warn("content watch job failed",
@@ -265,11 +365,11 @@ func (r *Runner) executeJob(ctx context.Context, workerID string, job meta.Crawl
 			r.logger.Error("failed completing watch job", "job_id", job.ID, "err", err)
 		}
 		if !res.Unchanged {
-			r.NotifyFTS()
+			notifyFTS()
 		}
 
 	case "capture_browser":
-		res, err := r.pipeline.CaptureURLBrowser(ctx, job.TargetURL, "manual", fmt.Sprintf("%d", job.ID))
+		res, err := pipeline.CaptureURLBrowser(ctx, job.TargetURL, "manual", fmt.Sprintf("%d", job.ID))
 		stopHB()
 		if err != nil {
 			r.logger.Warn("browser capture job failed",
@@ -292,15 +392,15 @@ func (r *Runner) executeJob(ctx context.Context, workerID string, job meta.Crawl
 		if err := r.scheduler.Complete(ctx, job, res.HTTPStatus); err != nil {
 			r.logger.Error("failed completing browser job", "job_id", job.ID, "err", err)
 		}
-		r.NotifyFTS()
+		notifyFTS()
 
 	case "discover_site":
-		if r.discoverFn == nil {
+		if discoverFn == nil {
 			stopHB()
 			_ = r.scheduler.Fail(ctx, job, 0, fmt.Errorf("discovery engine not configured"))
 			return
 		}
-		enqueued, err := r.discoverFn(ctx, job.TargetURL, job.SiteID)
+		enqueued, err := discoverFn(ctx, job.TargetURL, job.SiteID)
 		stopHB()
 		if err != nil {
 			r.logger.Warn("discover_site job failed", "job_id", job.ID, "err", err)
@@ -316,14 +416,14 @@ func (r *Runner) executeJob(ctx context.Context, workerID string, job meta.Crawl
 		}
 
 	case "check_origin":
-		status, httpCode, err := r.pipeline.CheckOrigin(ctx, job.TargetURL)
+		status, httpCode, err := pipeline.CheckOrigin(ctx, job.TargetURL)
 		stopHB()
 		nowStr := meta.NowRFC3339()
 		if job.ArticleID != "" {
-			if updErr := r.metaDB.UpdateArticleOriginStatus(ctx, job.ArticleID, status, nowStr); updErr != nil {
+			if updErr := metaDB.UpdateArticleOriginStatus(ctx, job.ArticleID, status, nowStr); updErr != nil {
 				r.logger.Warn("update origin status failed", "article_id", job.ArticleID, "err", updErr)
-			} else if art, gErr := r.metaDB.GetArticle(ctx, job.ArticleID); gErr == nil {
-				_ = vault.SyncArticleMeta(r.vaultDir, art)
+			} else if art, gErr := metaDB.GetArticle(ctx, job.ArticleID); gErr == nil {
+				_ = vault.SyncArticleMeta(vaultDir, art)
 			}
 		}
 		if err != nil && status == "unknown" {
@@ -345,6 +445,23 @@ func (r *Runner) executeJob(ctx context.Context, workerID string, job meta.Crawl
 }
 
 func (r *Runner) ftsLoop(ctx context.Context) {
+	// Seed all enabled users once on startup so any fts_indexed=0 edits left behind
+	// by a previous restart are recovered without polling every tenant continuously.
+	if r.resolver != nil {
+		if uids, err := r.resolver.ListActiveUserIDs(ctx); err != nil {
+			r.logger.Warn("fts startup seed: list active users failed", "err", err)
+		} else if len(uids) > 0 {
+			r.dirtyMu.Lock()
+			if r.dirty == nil {
+				r.dirty = make(map[string]struct{}, len(uids))
+			}
+			for _, uid := range uids {
+				r.dirty[uid] = struct{}{}
+			}
+			r.dirtyMu.Unlock()
+		}
+	}
+
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 
@@ -352,13 +469,20 @@ func (r *Runner) ftsLoop(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if n, err := r.IndexPendingFTS(ctx, 20); err != nil {
-			if ctx.Err() != nil {
-				return
+		if r.resolver != nil {
+			more := r.indexDirtyTenantsFTS(ctx)
+			if more {
+				continue
 			}
-			r.logger.Warn("fts indexing pass failed", "err", err)
-		} else if n == 20 {
-			continue
+		} else {
+			if n, err := r.IndexPendingFTS(ctx, 20); err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				r.logger.Warn("fts indexing pass failed", "err", err)
+			} else if n == 20 {
+				continue
+			}
 		}
 
 		select {
@@ -370,22 +494,64 @@ func (r *Runner) ftsLoop(ctx context.Context) {
 	}
 }
 
-// IndexPendingFTS indexes up to limit unindexed articles into search.sqlite.
+func (r *Runner) indexDirtyTenantsFTS(ctx context.Context) bool {
+	r.dirtyMu.Lock()
+	users := make([]string, 0, len(r.dirty))
+	for uid := range r.dirty {
+		users = append(users, uid)
+		delete(r.dirty, uid)
+	}
+	r.dirtyMu.Unlock()
+
+	if len(users) == 0 {
+		return false
+	}
+	more := false
+	for _, uid := range users {
+		if ctx.Err() != nil {
+			return false
+		}
+		handle, release, err := r.resolver.Acquire(ctx, uid)
+		if err != nil {
+			r.logger.Warn("fts index: skip unavailable tenant", "user_id", uid, "err", err)
+			continue
+		}
+		n, idxErr := indexPendingFTSFor(ctx, handle.MetaDB, handle.SearchDB, handle.VaultDir, 20, r.logger)
+		release()
+		if idxErr != nil {
+			r.logger.Warn("fts indexing pass failed for tenant", "user_id", uid, "err", idxErr)
+			continue
+		}
+		if n == 20 {
+			r.dirtyMu.Lock()
+			r.dirty[uid] = struct{}{}
+			r.dirtyMu.Unlock()
+			more = true
+		}
+	}
+	return more
+}
+
+// IndexPendingFTS indexes up to limit unindexed articles into search.sqlite (single-user mode).
 func (r *Runner) IndexPendingFTS(ctx context.Context, limit int) (int, error) {
-	pending, err := r.metaDB.ListPendingFTSArticles(ctx, limit)
+	return indexPendingFTSFor(ctx, r.metaDB, r.searchDB, r.vaultDir, limit, r.logger)
+}
+
+func indexPendingFTSFor(ctx context.Context, metaDB *meta.DB, searchDB *search.DB, vaultDir string, limit int, logger *slog.Logger) (int, error) {
+	pending, err := metaDB.ListPendingFTSArticles(ctx, limit)
 	if err != nil {
 		return 0, err
 	}
 	indexed := 0
 	for _, a := range pending {
-		mdBytes, err := vault.ReadArticleFile(r.vaultDir, a.VaultRelPath, "article.md")
+		mdBytes, err := vault.ReadArticleFile(vaultDir, a.VaultRelPath, "article.md")
 		if err != nil {
 			// Skip without marking fts_indexed=1 so transient IO errors retry on the next pass.
-			r.logger.Warn("fts index: read article.md failed, deferring", "article_id", a.ID, "path", a.VaultRelPath, "err", err)
+			logger.Warn("fts index: read article.md failed, deferring", "article_id", a.ID, "path", a.VaultRelPath, "err", err)
 			continue
 		}
 		body := vault.BuildSearchBody(string(mdBytes), a.UserNote)
-		err = r.searchDB.Upsert(ctx, search.Document{
+		err = searchDB.Upsert(ctx, search.Document{
 			ArticleID: a.ID,
 			SiteHost:  a.SiteHost,
 			Title:     a.Title,
@@ -396,7 +562,7 @@ func (r *Runner) IndexPendingFTS(ctx context.Context, limit int) (int, error) {
 		if err != nil {
 			return indexed, fmt.Errorf("upsert fts doc %s: %w", a.ID, err)
 		}
-		if err := r.metaDB.MarkArticleFTSIndexed(ctx, a.ID); err != nil {
+		if err := metaDB.MarkArticleFTSIndexed(ctx, a.ID); err != nil {
 			return indexed, fmt.Errorf("mark fts_indexed %s: %w", a.ID, err)
 		}
 		indexed++
@@ -404,16 +570,20 @@ func (r *Runner) IndexPendingFTS(ctx context.Context, limit int) (int, error) {
 	return indexed, nil
 }
 
-// EnqueueDueWatchedArticles schedules periodic content-change checks for watched articles.
+// EnqueueDueWatchedArticles schedules periodic content-change checks for watched articles (single-user mode).
 func (r *Runner) EnqueueDueWatchedArticles(ctx context.Context, limit int) (int, error) {
-	due, err := r.metaDB.ListDueWatchedArticles(ctx, time.Now().UTC(), limit)
+	return r.enqueueDueWatchedFor(ctx, "", r.metaDB, limit)
+}
+
+func (r *Runner) enqueueDueWatchedFor(ctx context.Context, userID string, metaDB *meta.DB, limit int) (int, error) {
+	due, err := metaDB.ListDueWatchedArticles(ctx, time.Now().UTC(), limit)
 	if err != nil {
 		return 0, err
 	}
 	enqueued := 0
 	for _, a := range due {
-		if _, err := r.scheduler.Enqueue(ctx, "check_watch", a.CanonicalURL, a.SiteID, a.ID, PriorityContentWatch); err != nil {
-			r.logger.Warn("enqueue content watch check failed", "article_id", a.ID, "err", err)
+		if _, err := r.scheduler.EnqueueForUser(ctx, userID, "check_watch", a.CanonicalURL, a.SiteID, a.ID, PriorityContentWatch); err != nil {
+			r.logger.Warn("enqueue content watch check failed", "user_id", userID, "article_id", a.ID, "err", err)
 			continue
 		}
 		enqueued++
@@ -448,28 +618,90 @@ func (r *Runner) maintenanceLoop(ctx context.Context) {
 			} else if n > 0 {
 				r.logger.Info("pruned old completed crawl jobs", "count", n)
 			}
+			if r.pruneHook != nil {
+				r.pruneHook(ctx)
+			}
 		case <-watchTicker.C:
-			if n, err := r.EnqueueDueWatchedArticles(ctx, 20); err != nil {
-				r.logger.Warn("enqueue due watched articles failed", "err", err)
-			} else if n > 0 {
-				r.logger.Info("enqueued content watch checks", "count", n)
-				r.NotifyJob()
-			}
-		case <-originTicker.C:
-			// Schedule low-priority liveness checks for articles not checked in 30 days.
-			cutoff := time.Now().UTC().AddDate(0, 0, -30).Format(time.RFC3339Nano)
-			stale, err := r.metaDB.ListStaleOriginArticles(ctx, cutoff, 20)
-			if err != nil {
-				r.logger.Warn("list stale origin articles failed", "err", err)
-				continue
-			}
-			for _, a := range stale {
-				if _, enqErr := r.scheduler.Enqueue(ctx, "check_origin", a.OriginalURL, a.SiteID, a.ID, PriorityOriginCheck); enqErr != nil {
-					r.logger.Warn("enqueue origin check failed", "article_id", a.ID, "err", enqErr)
+			if r.resolver != nil {
+				uids, err := r.resolver.ListActiveUserIDs(ctx)
+				if err != nil {
+					r.logger.Warn("list active users for watch checks failed", "err", err)
+					continue
+				}
+				total := 0
+				for _, uid := range uids {
+					h, release, err := r.resolver.Acquire(ctx, uid)
+					if err != nil {
+						r.logger.Warn("watch maintenance: skip unavailable tenant", "user_id", uid, "err", err)
+						continue
+					}
+					n, wErr := r.enqueueDueWatchedFor(ctx, uid, h.MetaDB, 20)
+					release()
+					if wErr != nil {
+						r.logger.Warn("enqueue due watched articles failed", "user_id", uid, "err", wErr)
+						continue
+					}
+					total += n
+				}
+				if total > 0 {
+					r.logger.Info("enqueued content watch checks", "count", total)
+					r.NotifyJob()
+				}
+			} else {
+				if n, err := r.EnqueueDueWatchedArticles(ctx, 20); err != nil {
+					r.logger.Warn("enqueue due watched articles failed", "err", err)
+				} else if n > 0 {
+					r.logger.Info("enqueued content watch checks", "count", n)
+					r.NotifyJob()
 				}
 			}
-			if len(stale) > 0 {
-				r.NotifyJob()
+		case <-originTicker.C:
+			cutoff := time.Now().UTC().AddDate(0, 0, -30).Format(time.RFC3339Nano)
+			if r.resolver != nil {
+				uids, err := r.resolver.ListActiveUserIDs(ctx)
+				if err != nil {
+					r.logger.Warn("list active users for origin checks failed", "err", err)
+					continue
+				}
+				total := 0
+				for _, uid := range uids {
+					h, release, err := r.resolver.Acquire(ctx, uid)
+					if err != nil {
+						r.logger.Warn("origin maintenance: skip unavailable tenant", "user_id", uid, "err", err)
+						continue
+					}
+					stale, sErr := h.MetaDB.ListStaleOriginArticles(ctx, cutoff, 20)
+					release()
+					if sErr != nil {
+						r.logger.Warn("list stale origin articles failed", "user_id", uid, "err", sErr)
+						continue
+					}
+					for _, a := range stale {
+						if _, enqErr := r.scheduler.EnqueueForUser(ctx, uid, "check_origin", a.OriginalURL, a.SiteID, a.ID, PriorityOriginCheck); enqErr != nil {
+							r.logger.Warn("enqueue origin check failed", "user_id", uid, "article_id", a.ID, "err", enqErr)
+							continue
+						}
+						total++
+					}
+				}
+				if total > 0 {
+					r.NotifyJob()
+				}
+			} else {
+				// Schedule low-priority liveness checks for articles not checked in 30 days.
+				stale, err := r.metaDB.ListStaleOriginArticles(ctx, cutoff, 20)
+				if err != nil {
+					r.logger.Warn("list stale origin articles failed", "err", err)
+					continue
+				}
+				for _, a := range stale {
+					if _, enqErr := r.scheduler.Enqueue(ctx, "check_origin", a.OriginalURL, a.SiteID, a.ID, PriorityOriginCheck); enqErr != nil {
+						r.logger.Warn("enqueue origin check failed", "article_id", a.ID, "err", enqErr)
+					}
+				}
+				if len(stale) > 0 {
+					r.NotifyJob()
+				}
 			}
 		}
 	}

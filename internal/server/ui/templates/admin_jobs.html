@@ -1,0 +1,133 @@
+{{define "admin_content"}}
+<div class="topbar">
+  <h2 style="margin:0; font-size:18px;">全局抓取队列</h2>
+  <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
+    {{if .Paused}}
+    <form method="post" action="/admin/jobs/resume">
+      <input type="hidden" name="return_to" value="{{.CurrentURL}}">
+      <button type="submit" class="btn btn-sm btn-primary">▶ 恢复全局队列</button>
+    </form>
+    {{else}}
+    <form method="post" action="/admin/jobs/pause">
+      <input type="hidden" name="return_to" value="{{.CurrentURL}}">
+      <button type="submit" class="btn btn-sm">⏸ 暂停全局队列</button>
+    </form>
+    {{end}}
+    {{if gt .Counts.DeadLetter 0}}
+    <form method="post" action="/admin/jobs/retry-dead">
+      <input type="hidden" name="return_to" value="{{.CurrentURL}}">
+      <input type="hidden" name="user_id" value="{{.ActiveUserID}}">
+      <input type="hidden" name="host" value="{{.ActiveHost}}">
+      <button type="submit" class="btn btn-sm">重试死信 ({{.Counts.DeadLetter}})</button>
+    </form>
+    {{end}}
+    {{if or (gt .Counts.Queued 0) (gt .Counts.Retrying 0)}}
+    <form method="post" action="/admin/jobs/cancel-queued" onsubmit="return confirm('确认取消当前筛选范围内的排队任务？');">
+      <input type="hidden" name="return_to" value="{{.CurrentURL}}">
+      <input type="hidden" name="user_id" value="{{.ActiveUserID}}">
+      <input type="hidden" name="host" value="{{.ActiveHost}}">
+      <button type="submit" class="btn btn-sm btn-danger">取消排队</button>
+    </form>
+    {{end}}
+    {{if or (gt .Counts.Done 0) (gt .Counts.Canceled 0)}}
+    <form method="post" action="/admin/jobs/clear-finished" onsubmit="return confirm('确认清理已完成/已取消的历史记录？');">
+      <input type="hidden" name="return_to" value="{{.CurrentURL}}">
+      <input type="hidden" name="user_id" value="{{.ActiveUserID}}">
+      <input type="hidden" name="host" value="{{.ActiveHost}}">
+      <button type="submit" class="btn btn-sm">清理已完成</button>
+    </form>
+    {{end}}
+    <a class="btn btn-sm" href="{{.CurrentURL}}">刷新</a>
+  </div>
+</div>
+
+{{if .Paused}}
+<div class="flash flash-warn"><strong>全局队列已暂停</strong>：不会认领任何用户的新任务；容器重启后仍保持暂停状态。</div>
+{{end}}
+{{if .Flash}}
+<div class="flash">{{.Flash}}</div>
+{{end}}
+{{if .FlashError}}
+<div class="flash flash-err">{{.FlashError}}</div>
+{{end}}
+
+<form method="get" action="/admin/jobs" class="card" style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:14px; padding:10px 12px;">
+  <select name="user_id" style="max-width:180px;">
+    <option value="">全部用户</option>
+    {{range .Users}}
+    <option value="{{.ID}}" {{if eq $.ActiveUserID .ID}}selected{{end}}>{{.EffectiveDisplayName}} ({{.Username}})</option>
+    {{end}}
+  </select>
+  <select name="status" style="max-width:140px;">
+    <option value="">全部状态 ({{.Counts.All}})</option>
+    <option value="queued" {{if eq .ActiveStatus "queued"}}selected{{end}}>排队中 ({{.Counts.Queued}})</option>
+    <option value="running" {{if eq .ActiveStatus "running"}}selected{{end}}>执行中 ({{.Counts.Running}})</option>
+    <option value="retrying" {{if eq .ActiveStatus "retrying"}}selected{{end}}>重试中 ({{.Counts.Retrying}})</option>
+    <option value="done" {{if eq .ActiveStatus "done"}}selected{{end}}>已完成 ({{.Counts.Done}})</option>
+    <option value="dead_letter" {{if eq .ActiveStatus "dead_letter"}}selected{{end}}>死信 ({{.Counts.DeadLetter}})</option>
+    <option value="canceled" {{if eq .ActiveStatus "canceled"}}selected{{end}}>已取消 ({{.Counts.Canceled}})</option>
+  </select>
+  <input type="text" name="host" value="{{.ActiveHost}}" placeholder="筛选域名" style="max-width:180px;">
+  <input type="text" name="q" value="{{.SearchQ}}" placeholder="搜索 URL 关键字" style="flex:1; min-width:180px;">
+  <button type="submit" class="btn btn-sm btn-primary">筛选</button>
+</form>
+
+<div class="card">
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>ID</th>
+          <th>所属用户</th>
+          <th>类型</th>
+          <th>目标 URL</th>
+          <th>状态</th>
+          <th>尝试</th>
+          <th>错误</th>
+          <th>操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{range .Jobs}}
+        <tr>
+          <td class="muted">#{{.ID}}</td>
+          <td>{{index $.UserNames .UserID}}</td>
+          <td><code>{{.JobType}}</code></td>
+          <td style="max-width:340px; word-break:break-all; font-size:12px;">{{redactURL .TargetURL}}</td>
+          <td><span class="badge">{{.Status}}</span></td>
+          <td class="muted">{{.Attempt}}/{{.MaxAttempts}}</td>
+          <td class="muted" style="max-width:220px; word-break:break-all; font-size:12px;">{{.LastError}}</td>
+          <td>
+            <div style="display:flex; gap:4px;">
+              {{if or (eq .Status "dead_letter") (eq .Status "canceled") (eq .Status "retrying")}}
+              <form method="post" action="/admin/jobs/{{.ID}}/retry">
+                <input type="hidden" name="return_to" value="{{$.CurrentURL}}">
+                <button type="submit" class="btn btn-sm">重试</button>
+              </form>
+              {{end}}
+              {{if or (eq .Status "queued") (eq .Status "retrying")}}
+              <form method="post" action="/admin/jobs/{{.ID}}/cancel">
+                <input type="hidden" name="return_to" value="{{$.CurrentURL}}">
+                <button type="submit" class="btn btn-sm btn-danger">取消</button>
+              </form>
+              {{end}}
+            </div>
+          </td>
+        </tr>
+        {{else}}
+        <tr><td colspan="8" class="muted" style="text-align:center;">暂无符合条件的任务。</td></tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+  {{if gt .TotalPages 1}}
+  <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-top:12px; flex-wrap:wrap;">
+    <span class="muted" style="font-size:12.5px;">第 {{.Page}} / {{.TotalPages}} 页（共 {{.TotalFiltered}} 条）</span>
+    <div style="display:flex; gap:6px;">
+      {{if .HasPrev}}<a class="btn btn-sm" href="{{.PrevPageURL}}">← 上一页</a>{{end}}
+      {{if .HasMore}}<a class="btn btn-sm" href="{{.NextPageURL}}">下一页 →</a>{{end}}
+    </div>
+  </div>
+  {{end}}
+</div>
+{{end}}

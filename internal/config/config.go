@@ -14,20 +14,21 @@ import (
 
 // Config holds runtime configuration for the Yunge core service and CLI.
 type Config struct {
-	ListenAddr   string `yaml:"listen_addr"`
-	DBDir        string `yaml:"db_dir"`
-	DataDir      string `yaml:"data_dir"`
-	APIToken     string `yaml:"api_token"`
-	GitHubToken  string `yaml:"github_token"`
-	RendererURL  string `yaml:"renderer_url"`
-	Workers      int    `yaml:"workers"`
-	LogLevel     string `yaml:"log_level"`
-	LogFormat    string `yaml:"log_format"`
-	LogFile      string `yaml:"log_file"`
-	CWebPPath    string `yaml:"cwebp_path"`
-	Gif2WebPPath string `yaml:"gif2webp_path"`
-	UserAgent    string `yaml:"user_agent"`
-	MCPReadOnly  bool   `yaml:"mcp_read_only"`
+	ListenAddr         string `yaml:"listen_addr"`
+	DBDir              string `yaml:"db_dir"`
+	DataDir            string `yaml:"data_dir"`
+	APIToken           string `yaml:"api_token"`
+	ResetAdminPassword string `yaml:"reset_admin_password"`
+	GitHubToken        string `yaml:"github_token"`
+	RendererURL        string `yaml:"renderer_url"`
+	Workers            int    `yaml:"workers"`
+	LogLevel           string `yaml:"log_level"`
+	LogFormat          string `yaml:"log_format"`
+	LogFile            string `yaml:"log_file"`
+	CWebPPath          string `yaml:"cwebp_path"`
+	Gif2WebPPath       string `yaml:"gif2webp_path"`
+	UserAgent          string `yaml:"user_agent"`
+	MCPReadOnly        bool   `yaml:"mcp_read_only"`
 }
 
 // Default returns safe production-oriented defaults matching the Yunge spec.
@@ -67,6 +68,10 @@ func Load(configPath string) (Config, error) {
 	applyEnvString("YUNGE_DB_DIR", &cfg.DBDir)
 	applyEnvString("YUNGE_DATA_DIR", &cfg.DataDir)
 	applyEnvString("YUNGE_API_TOKEN", &cfg.APIToken)
+	// Preserve leading/trailing whitespace in passwords verbatim.
+	if v, ok := os.LookupEnv("YUNGE_RESET_ADMIN_PASSWORD"); ok {
+		cfg.ResetAdminPassword = v
+	}
 	applyEnvString("YUNGE_GITHUB_TOKEN", &cfg.GitHubToken)
 	applyEnvString("YUNGE_RENDERER_URL", &cfg.RendererURL)
 	applyEnvString("YUNGE_LOG_LEVEL", &cfg.LogLevel)
@@ -114,6 +119,11 @@ func Load(configPath string) (Config, error) {
 	return cfg, nil
 }
 
+// SystemDBPath returns the path to system.sqlite.
+func (c Config) SystemDBPath() string {
+	return filepath.Join(c.DBDir, "system.sqlite")
+}
+
 // MetaDBPath returns the path to meta.sqlite.
 func (c Config) MetaDBPath() string {
 	return filepath.Join(c.DBDir, "meta.sqlite")
@@ -138,20 +148,25 @@ func (c Config) Redacted() map[string]any {
 	if renderer != "" {
 		renderer = logging.RedactURL(renderer)
 	}
+	resetPwStatus := "unset"
+	if c.ResetAdminPassword != "" {
+		resetPwStatus = "configured"
+	}
 	return map[string]any{
-		"listen_addr":   c.ListenAddr,
-		"db_dir":        c.DBDir,
-		"data_dir":      c.DataDir,
-		"api_token":     tokenStatus,
-		"github_token":  ghTokenStatus,
-		"renderer_url":  renderer,
-		"workers":       c.Workers,
-		"log_level":     c.LogLevel,
-		"log_format":    c.LogFormat,
-		"log_file":      c.LogFile,
-		"cwebp_path":    c.CWebPPath,
-		"gif2webp_path": c.Gif2WebPPath,
-		"mcp_read_only": c.MCPReadOnly,
+		"listen_addr":          c.ListenAddr,
+		"db_dir":               c.DBDir,
+		"data_dir":             c.DataDir,
+		"api_token":            tokenStatus,
+		"reset_admin_password": resetPwStatus,
+		"github_token":         ghTokenStatus,
+		"renderer_url":         renderer,
+		"workers":              c.Workers,
+		"log_level":            c.LogLevel,
+		"log_format":           c.LogFormat,
+		"log_file":             c.LogFile,
+		"cwebp_path":           c.CWebPPath,
+		"gif2webp_path":        c.Gif2WebPPath,
+		"mcp_read_only":        c.MCPReadOnly,
 	}
 }
 

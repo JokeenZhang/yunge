@@ -47,6 +47,14 @@ type DB struct {
 
 // Open initializes search.sqlite with WAL mode, bounded cache size, and FTS5 schema.
 func Open(path string) (*DB, error) {
+	return OpenWithMaxReadConns(path, 4)
+}
+
+// OpenWithMaxReadConns initializes search.sqlite with a caller-specified reader pool size.
+func OpenWithMaxReadConns(path string, maxRead int) (*DB, error) {
+	if maxRead < 1 {
+		maxRead = 1
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, fmt.Errorf("create search db dir: %w", err)
 	}
@@ -65,8 +73,8 @@ func Open(path string) (*DB, error) {
 		_ = writeDB.Close()
 		return nil, fmt.Errorf("open search read db: %w", err)
 	}
-	readDB.SetMaxOpenConns(4)
-	readDB.SetMaxIdleConns(4)
+	readDB.SetMaxOpenConns(maxRead)
+	readDB.SetMaxIdleConns(maxRead)
 
 	d := &DB{
 		path:  path,

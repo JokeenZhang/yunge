@@ -35,8 +35,17 @@ const (
 	settingQueuePaused = "queue_paused"
 )
 
+// JobDB abstracts meta.DB (legacy single-user) and system.DB (multi-user global queue).
+type JobDB interface {
+	WritePool() *sql.DB
+	ReadPool() *sql.DB
+	GetSetting(ctx context.Context, key string) (string, bool, error)
+	SetSetting(ctx context.Context, key, value string) error
+}
+
 // EnqueueItem describes a single job entry passed to EnqueueBatch.
 type EnqueueItem struct {
+	UserID    string
 	JobType   string
 	TargetURL string
 	SiteID    string
@@ -44,41 +53,81 @@ type EnqueueItem struct {
 	Priority  int
 }
 
-// Scheduler manages persistent crawl_jobs and per-host concurrency=1 rate limits.
-type Scheduler struct {
-	metaDB  *meta.DB
-	nowFn   func() time.Time
+type schedulerState struct {
 	paused  atomic.Bool
 	pauseMu sync.Mutex
 }
 
-// NewScheduler creates a queue scheduler backed by metaDB and restores persisted pause state.
-func NewScheduler(metaDB *meta.DB) *Scheduler {
-	s := &Scheduler{
-		metaDB: metaDB,
-		nowFn:  func() time.Time { return time.Now().UTC() },
-	}
+// Scheduler manages persistent crawl_jobs and per-host concurrency=1 rate limits.
+// When scopeUserID is non-empty, mutating and read operations are strictly scoped to that user.
+type Scheduler struct {
+	metaDB           JobDB
+	nowFn            func() time.Time
+	state            *schedulerState
+	scopeUserID      string
+	hasArticlesTable bool
+}
+
+// ErrQueueForbidden is returned when a scoped user attempts a global queue control operation.
+var ErrQueueForbidden = errors.New("queue operation forbidden for scoped user")
+
+// NewScheduler creates a queue scheduler backed by db and restores persisted pause state.
+func NewScheduler(metaDB JobDB) *Scheduler {
+	st := &schedulerState{}
+	hasArticles := false
 	if metaDB != nil {
 		val, ok, err := metaDB.GetSetting(context.Background(), settingQueuePaused)
 		if err != nil {
 			slog.Warn("failed reading persisted queue_paused setting; defaulting to running", "err", err)
 		} else if ok && val == "1" {
-			s.paused.Store(true)
+			st.paused.Store(true)
+		}
+		var one int
+		if err := metaDB.ReadPool().QueryRowContext(
+			context.Background(),
+			`SELECT 1 FROM sqlite_master WHERE type='table' AND name='articles' LIMIT 1`,
+		).Scan(&one); err == nil {
+			hasArticles = true
 		}
 	}
-	return s
+	return &Scheduler{
+		metaDB:           metaDB,
+		nowFn:            func() time.Time { return time.Now().UTC() },
+		state:            st,
+		hasArticlesTable: hasArticles,
+	}
+}
+
+// WithUser returns a shallow view of Scheduler strictly scoped to userID,
+// sharing the underlying DB, clock function, and global pause state.
+func (s *Scheduler) WithUser(userID string) *Scheduler {
+	return &Scheduler{
+		metaDB:           s.metaDB,
+		nowFn:            s.nowFn,
+		state:            s.state,
+		scopeUserID:      userID,
+		hasArticlesTable: s.hasArticlesTable,
+	}
+}
+
+// ScopeUserID returns the owning user ID if this Scheduler is user-scoped.
+func (s *Scheduler) ScopeUserID() string {
+	return s.scopeUserID
 }
 
 // IsPaused reports whether claiming new jobs is currently paused.
 func (s *Scheduler) IsPaused() bool {
-	return s.paused.Load()
+	return s.state.paused.Load()
 }
 
-// SetPaused persists and updates the queue pause flag atomically under pauseMu
-// so concurrent toggles never diverge from app_settings.
+// SetPaused persists and updates the global queue pause flag atomically under pauseMu.
+// Scoped user schedulers are forbidden from pausing or resuming the global queue.
 func (s *Scheduler) SetPaused(ctx context.Context, paused bool) error {
-	s.pauseMu.Lock()
-	defer s.pauseMu.Unlock()
+	if s.scopeUserID != "" {
+		return ErrQueueForbidden
+	}
+	s.state.pauseMu.Lock()
+	defer s.state.pauseMu.Unlock()
 	val := "0"
 	if paused {
 		val = "1"
@@ -86,15 +135,24 @@ func (s *Scheduler) SetPaused(ctx context.Context, paused bool) error {
 	if err := s.metaDB.SetSetting(ctx, settingQueuePaused, val); err != nil {
 		return err
 	}
-	s.paused.Store(paused)
+	s.state.paused.Store(paused)
 	return nil
 }
 
 // ErrLeaseLost is returned when Complete/Fail is called by a worker that no longer owns the job lease.
 var ErrLeaseLost = errors.New("job lease lost")
 
-// Enqueue inserts a new job into crawl_jobs if an active duplicate does not already exist.
+// Enqueue inserts a new job into crawl_jobs if an active duplicate does not already exist
+// for the same (user_id, job_type, target_url).
 func (s *Scheduler) Enqueue(ctx context.Context, jobType, targetURL, siteID, articleID string, priority int) (meta.CrawlJob, error) {
+	return s.EnqueueForUser(ctx, s.scopeUserID, jobType, targetURL, siteID, articleID, priority)
+}
+
+// EnqueueForUser inserts a job attributed to userID (overridden by scopeUserID when scoped).
+func (s *Scheduler) EnqueueForUser(ctx context.Context, userID, jobType, targetURL, siteID, articleID string, priority int) (meta.CrawlJob, error) {
+	if s.scopeUserID != "" {
+		userID = s.scopeUserID
+	}
 	u, err := url.Parse(strings.TrimSpace(targetURL))
 	if err != nil || u.Host == "" {
 		return meta.CrawlJob{}, fmt.Errorf("invalid target url %q", targetURL)
@@ -115,9 +173,9 @@ func (s *Scheduler) Enqueue(ctx context.Context, jobType, targetURL, siteID, art
 	err = tx.QueryRowContext(
 		ctx,
 		`SELECT id FROM crawl_jobs
-		 WHERE job_type = ? AND target_url = ? AND status IN ('queued', 'running', 'retrying')
+		 WHERE user_id = ? AND job_type = ? AND target_url = ? AND status IN ('queued', 'running', 'retrying')
 		 ORDER BY id ASC LIMIT 1`,
-		jobType, targetURL,
+		userID, jobType, targetURL,
 	).Scan(&existingID)
 	if err == nil {
 		_ = tx.Commit()
@@ -130,10 +188,10 @@ func (s *Scheduler) Enqueue(ctx context.Context, jobType, targetURL, siteID, art
 	res, err := tx.ExecContext(
 		ctx,
 		`INSERT INTO crawl_jobs (
-			job_type, article_id, site_id, target_url, target_host,
+			user_id, job_type, article_id, site_id, target_url, target_host,
 			priority, status, attempt, max_attempts, run_after, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, 'queued', 0, 3, ?, ?)`,
-		jobType, nullStr(articleID), nullStr(siteID), targetURL, host, priority, nowStr, nowStr,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0, 3, ?, ?)`,
+		userID, jobType, nullStr(articleID), nullStr(siteID), targetURL, host, priority, nowStr, nowStr,
 	)
 	if err != nil {
 		return meta.CrawlJob{}, fmt.Errorf("enqueue job: %w", err)
@@ -156,6 +214,7 @@ func (s *Scheduler) EnqueueBatch(ctx context.Context, items []EnqueueItem) (int,
 		return 0, nil
 	}
 	type preparedItem struct {
+		userID    string
 		jobType   string
 		targetURL string
 		host      string
@@ -163,9 +222,13 @@ func (s *Scheduler) EnqueueBatch(ctx context.Context, items []EnqueueItem) (int,
 		articleID string
 		priority  int
 	}
+	type groupKey struct {
+		userID  string
+		jobType string
+	}
 	dedup := make(map[string]struct{}, len(items))
 	valid := make([]preparedItem, 0, len(items))
-	byType := make(map[string][]string)
+	byGroup := make(map[groupKey][]string)
 
 	for _, it := range items {
 		trimmed := strings.TrimSpace(it.TargetURL)
@@ -173,11 +236,15 @@ func (s *Scheduler) EnqueueBatch(ctx context.Context, items []EnqueueItem) (int,
 		if err != nil || u.Host == "" {
 			continue
 		}
+		uid := it.UserID
+		if s.scopeUserID != "" {
+			uid = s.scopeUserID
+		}
 		jt := strings.TrimSpace(it.JobType)
 		if jt == "" {
 			jt = "capture_static"
 		}
-		key := jt + "\x00" + trimmed
+		key := uid + "\x00" + jt + "\x00" + trimmed
 		if _, dup := dedup[key]; dup {
 			continue
 		}
@@ -187,6 +254,7 @@ func (s *Scheduler) EnqueueBatch(ctx context.Context, items []EnqueueItem) (int,
 			prio = PriorityManual
 		}
 		valid = append(valid, preparedItem{
+			userID:    uid,
 			jobType:   jt,
 			targetURL: trimmed,
 			host:      strings.ToLower(u.Hostname()),
@@ -194,7 +262,8 @@ func (s *Scheduler) EnqueueBatch(ctx context.Context, items []EnqueueItem) (int,
 			articleID: it.ArticleID,
 			priority:  prio,
 		})
-		byType[jt] = append(byType[jt], trimmed)
+		gk := groupKey{userID: uid, jobType: jt}
+		byGroup[gk] = append(byGroup[gk], trimmed)
 	}
 	if len(valid) == 0 {
 		return 0, nil
@@ -207,10 +276,10 @@ func (s *Scheduler) EnqueueBatch(ctx context.Context, items []EnqueueItem) (int,
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// Query existing active jobs in chunks of 200 per job_type to stay well below SQLite variable limits.
+	// Query existing active jobs in chunks of 200 per (user_id, job_type).
 	activeKeys := make(map[string]struct{})
 	const chunk = 200
-	for jt, urls := range byType {
+	for gk, urls := range byGroup {
 		for i := 0; i < len(urls); i += chunk {
 			end := i + chunk
 			if end > len(urls) {
@@ -219,15 +288,15 @@ func (s *Scheduler) EnqueueBatch(ctx context.Context, items []EnqueueItem) (int,
 			sub := urls[i:end]
 			ph := strings.Repeat("?,", len(sub))
 			ph = ph[:len(ph)-1]
-			args := make([]any, 0, len(sub)+1)
-			args = append(args, jt)
+			args := make([]any, 0, len(sub)+2)
+			args = append(args, gk.userID, gk.jobType)
 			for _, u := range sub {
 				args = append(args, u)
 			}
 			rows, err := tx.QueryContext(
 				ctx,
 				`SELECT target_url FROM crawl_jobs
-				 WHERE job_type = ? AND status IN ('queued', 'running', 'retrying')
+				 WHERE user_id = ? AND job_type = ? AND status IN ('queued', 'running', 'retrying')
 				   AND target_url IN (`+ph+`)`,
 				args...,
 			)
@@ -240,7 +309,7 @@ func (s *Scheduler) EnqueueBatch(ctx context.Context, items []EnqueueItem) (int,
 					_ = rows.Close()
 					return 0, fmt.Errorf("scan active duplicate url: %w", err)
 				}
-				activeKeys[jt+"\x00"+existingURL] = struct{}{}
+				activeKeys[gk.userID+"\x00"+gk.jobType+"\x00"+existingURL] = struct{}{}
 			}
 			_ = rows.Close()
 			if err := rows.Err(); err != nil {
@@ -252,9 +321,9 @@ func (s *Scheduler) EnqueueBatch(ctx context.Context, items []EnqueueItem) (int,
 	stmt, err := tx.PrepareContext(
 		ctx,
 		`INSERT INTO crawl_jobs (
-			job_type, article_id, site_id, target_url, target_host,
+			user_id, job_type, article_id, site_id, target_url, target_host,
 			priority, status, attempt, max_attempts, run_after, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, 'queued', 0, 3, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0, 3, ?, ?)`,
 	)
 	if err != nil {
 		return 0, fmt.Errorf("prepare batch enqueue insert: %w", err)
@@ -263,12 +332,12 @@ func (s *Scheduler) EnqueueBatch(ctx context.Context, items []EnqueueItem) (int,
 
 	inserted := 0
 	for _, it := range valid {
-		if _, exists := activeKeys[it.jobType+"\x00"+it.targetURL]; exists {
+		if _, exists := activeKeys[it.userID+"\x00"+it.jobType+"\x00"+it.targetURL]; exists {
 			continue
 		}
 		if _, err := stmt.ExecContext(
 			ctx,
-			it.jobType, nullStr(it.articleID), nullStr(it.siteID), it.targetURL, it.host,
+			it.userID, it.jobType, nullStr(it.articleID), nullStr(it.siteID), it.targetURL, it.host,
 			it.priority, nowStr, nowStr,
 		); err != nil {
 			return 0, fmt.Errorf("batch enqueue insert: %w", err)
@@ -301,7 +370,7 @@ func (s *Scheduler) RenewLease(ctx context.Context, jobID int64, workerID string
 // Claim atomically selects the highest-priority runnable job whose host currently
 // has in_flight = 0 and next_allowed_at <= now. Returns nil, nil when idle or paused.
 func (s *Scheduler) Claim(ctx context.Context, workerID string) (*meta.CrawlJob, error) {
-	if s.paused.Load() {
+	if s.state.paused.Load() {
 		return nil, nil
 	}
 	now := s.nowFn()
@@ -316,7 +385,7 @@ func (s *Scheduler) Claim(ctx context.Context, workerID string) (*meta.CrawlJob,
 
 	const selectQ = `
 SELECT
-	j.id, j.job_type, COALESCE(j.article_id, ''), COALESCE(j.site_id, ''),
+	j.id, j.user_id, j.job_type, COALESCE(j.article_id, ''), COALESCE(j.site_id, ''),
 	j.target_url, j.target_host, j.priority, j.status,
 	j.attempt, j.max_attempts, j.run_after, j.created_at
 FROM crawl_jobs j
@@ -329,7 +398,7 @@ LIMIT 1`
 
 	var job meta.CrawlJob
 	err = tx.QueryRowContext(ctx, selectQ, nowStr, nowStr).Scan(
-		&job.ID, &job.JobType, &job.ArticleID, &job.SiteID,
+		&job.ID, &job.UserID, &job.JobType, &job.ArticleID, &job.SiteID,
 		&job.TargetURL, &job.TargetHost, &job.Priority, &job.Status,
 		&job.Attempt, &job.MaxAttempts, &job.RunAfter, &job.CreatedAt,
 	)
@@ -341,7 +410,7 @@ LIMIT 1`
 	}
 
 	// Re-check pause flag right before claiming to narrow the race with SetPaused(true).
-	if s.paused.Load() {
+	if s.state.paused.Load() {
 		return nil, nil
 	}
 
@@ -645,14 +714,16 @@ func (s *Scheduler) PruneOldDoneJobs(ctx context.Context) (int64, error) {
 // RetryJob resets a dead_letter or canceled job back to queued status.
 func (s *Scheduler) RetryJob(ctx context.Context, id int64) (meta.CrawlJob, error) {
 	nowStr := s.nowFn().Format(time.RFC3339Nano)
-	res, err := s.metaDB.WritePool().ExecContext(
-		ctx,
-		`UPDATE crawl_jobs
+	q := `UPDATE crawl_jobs
 		 SET status = 'queued', attempt = 0, run_after = ?, locked_by = NULL,
 		     lease_expires_at = NULL, finished_at = NULL
-		 WHERE id = ? AND status IN ('dead_letter', 'canceled', 'retrying')`,
-		nowStr, id,
-	)
+		 WHERE id = ? AND status IN ('dead_letter', 'canceled', 'retrying')`
+	args := []any{nowStr, id}
+	if s.scopeUserID != "" {
+		q += ` AND user_id = ?`
+		args = append(args, s.scopeUserID)
+	}
+	res, err := s.metaDB.WritePool().ExecContext(ctx, q, args...)
 	if err != nil {
 		return meta.CrawlJob{}, err
 	}
@@ -662,20 +733,22 @@ func (s *Scheduler) RetryJob(ctx context.Context, id int64) (meta.CrawlJob, erro
 	return s.GetJob(ctx, id)
 }
 
-// GetJob returns a single crawl_jobs row by ID.
+// GetJob returns a single crawl_jobs row by ID (scoped to scopeUserID when set).
 func (s *Scheduler) GetJob(ctx context.Context, id int64) (meta.CrawlJob, error) {
 	var j meta.CrawlJob
 	var statusCode sql.NullInt64
-	err := s.metaDB.ReadPool().QueryRowContext(
-		ctx,
-		`SELECT id, job_type, COALESCE(article_id, ''), COALESCE(site_id, ''),
+	q := `SELECT id, user_id, job_type, COALESCE(article_id, ''), COALESCE(site_id, ''),
 		        target_url, target_host, priority, status, attempt, max_attempts,
 		        run_after, COALESCE(locked_by, ''), COALESCE(lease_expires_at, ''),
 		        last_http_status, last_error, created_at, COALESCE(finished_at, '')
-		 FROM crawl_jobs WHERE id = ?`,
-		id,
-	).Scan(
-		&j.ID, &j.JobType, &j.ArticleID, &j.SiteID,
+		 FROM crawl_jobs WHERE id = ?`
+	args := []any{id}
+	if s.scopeUserID != "" {
+		q += ` AND user_id = ?`
+		args = append(args, s.scopeUserID)
+	}
+	err := s.metaDB.ReadPool().QueryRowContext(ctx, q, args...).Scan(
+		&j.ID, &j.UserID, &j.JobType, &j.ArticleID, &j.SiteID,
 		&j.TargetURL, &j.TargetHost, &j.Priority, &j.Status,
 		&j.Attempt, &j.MaxAttempts, &j.RunAfter, &j.LockedBy,
 		&j.LeaseExpiresAt, &statusCode, &j.LastError, &j.CreatedAt, &j.FinishedAt,
@@ -687,6 +760,36 @@ func (s *Scheduler) GetJob(ctx context.Context, id int64) (meta.CrawlJob, error)
 		j.LastHTTPStatus = int(statusCode.Int64)
 	}
 	return j, err
+}
+
+// CountActiveJobs returns the total count of queued/running/retrying jobs (scoped when applicable).
+func (s *Scheduler) CountActiveJobs(ctx context.Context) (int, error) {
+	q := `SELECT COUNT(*) FROM crawl_jobs WHERE status IN ('queued', 'running', 'retrying')`
+	var args []any
+	if s.scopeUserID != "" {
+		q += ` AND user_id = ?`
+		args = append(args, s.scopeUserID)
+	}
+	var n int
+	if err := s.metaDB.ReadPool().QueryRowContext(ctx, q, args...).Scan(&n); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// CountActiveJobsForSite returns active jobs associated with siteID (scoped when applicable).
+func (s *Scheduler) CountActiveJobsForSite(ctx context.Context, siteID string) (int, error) {
+	q := `SELECT COUNT(*) FROM crawl_jobs WHERE site_id = ? AND status IN ('queued', 'running', 'retrying')`
+	args := []any{siteID}
+	if s.scopeUserID != "" {
+		q += ` AND user_id = ?`
+		args = append(args, s.scopeUserID)
+	}
+	var n int
+	if err := s.metaDB.ReadPool().QueryRowContext(ctx, q, args...).Scan(&n); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 // JobStatusCounts summarizes crawl_jobs counts across all lifecycle states.
@@ -702,6 +805,7 @@ type JobStatusCounts struct {
 
 // JobFilter configures keyset or page-number pagination and filtering for crawl_jobs.
 type JobFilter struct {
+	UserID   string
 	Status   string
 	Host     string
 	Query    string
@@ -757,7 +861,22 @@ var validJobStatuses = map[string]bool{
 
 // GetJobStatusCounts aggregates crawl_jobs row counts grouped by status.
 func (s *Scheduler) GetJobStatusCounts(ctx context.Context) (JobStatusCounts, error) {
-	rows, err := s.metaDB.ReadPool().QueryContext(ctx, `SELECT status, COUNT(*) FROM crawl_jobs GROUP BY status`)
+	return s.GetJobStatusCountsForUser(ctx, s.scopeUserID)
+}
+
+// GetJobStatusCountsForUser aggregates crawl_jobs row counts optionally filtered by userID.
+func (s *Scheduler) GetJobStatusCountsForUser(ctx context.Context, userID string) (JobStatusCounts, error) {
+	if s.scopeUserID != "" {
+		userID = s.scopeUserID
+	}
+	q := `SELECT status, COUNT(*) FROM crawl_jobs`
+	var args []any
+	if userID != "" {
+		q += ` WHERE user_id = ?`
+		args = append(args, userID)
+	}
+	q += ` GROUP BY status`
+	rows, err := s.metaDB.ReadPool().QueryContext(ctx, q, args...)
 	if err != nil {
 		return JobStatusCounts{}, err
 	}
@@ -791,10 +910,22 @@ func (s *Scheduler) GetJobStatusCounts(ctx context.Context) (JobStatusCounts, er
 
 // GetHostJobSummaries aggregates crawl_jobs progress per target_host and identifies the active or next job.
 func (s *Scheduler) GetHostJobSummaries(ctx context.Context) ([]HostJobSummary, error) {
-	rows, err := s.metaDB.ReadPool().QueryContext(
-		ctx,
-		`SELECT target_host, status, COUNT(*) FROM crawl_jobs GROUP BY target_host, status`,
-	)
+	return s.GetHostJobSummariesForUser(ctx, s.scopeUserID)
+}
+
+// GetHostJobSummariesForUser aggregates host progress optionally filtered by userID.
+func (s *Scheduler) GetHostJobSummariesForUser(ctx context.Context, userID string) ([]HostJobSummary, error) {
+	if s.scopeUserID != "" {
+		userID = s.scopeUserID
+	}
+	q := `SELECT target_host, status, COUNT(*) FROM crawl_jobs`
+	var args []any
+	if userID != "" {
+		q += ` WHERE user_id = ?`
+		args = append(args, userID)
+	}
+	q += ` GROUP BY target_host, status`
+	rows, err := s.metaDB.ReadPool().QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -849,11 +980,13 @@ func (s *Scheduler) GetHostJobSummaries(ctx context.Context) ([]HostJobSummary, 
 		if hs.ActiveCount > 0 {
 			since5m := s.nowFn().Add(-5 * time.Minute).Format(time.RFC3339)
 			var done5m int
-			if err := s.metaDB.ReadPool().QueryRowContext(
-				ctx,
-				`SELECT COUNT(*) FROM crawl_jobs WHERE target_host = ? AND status = 'done' AND finished_at >= ?`,
-				hs.Host, since5m,
-			).Scan(&done5m); err == nil && done5m > 0 {
+			dq := `SELECT COUNT(*) FROM crawl_jobs WHERE target_host = ? AND status = 'done' AND finished_at >= ?`
+			dargs := []any{hs.Host, since5m}
+			if userID != "" {
+				dq += ` AND user_id = ?`
+				dargs = append(dargs, userID)
+			}
+			if err := s.metaDB.ReadPool().QueryRowContext(ctx, dq, dargs...).Scan(&done5m); err == nil && done5m > 0 {
 				hs.DoneLast5Min = done5m
 				eta := (hs.ActiveCount*5 + done5m - 1) / done5m
 				if eta < 1 {
@@ -863,15 +996,14 @@ func (s *Scheduler) GetHostJobSummaries(ctx context.Context) ([]HostJobSummary, 
 			}
 			var curID int64
 			var curURL, curStatus string
-			err := s.metaDB.ReadPool().QueryRowContext(
-				ctx,
-				`SELECT id, target_url, status
-				 FROM crawl_jobs
-				 WHERE target_host = ? AND status IN ('running', 'retrying', 'queued')
-				 ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'retrying' THEN 1 ELSE 2 END, priority ASC, id ASC
-				 LIMIT 1`,
-				hs.Host,
-			).Scan(&curID, &curURL, &curStatus)
+			cq := `SELECT id, target_url, status FROM crawl_jobs WHERE target_host = ? AND status IN ('running', 'retrying', 'queued')`
+			cargs := []any{hs.Host}
+			if userID != "" {
+				cq += ` AND user_id = ?`
+				cargs = append(cargs, userID)
+			}
+			cq += ` ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'retrying' THEN 1 ELSE 2 END, priority ASC, id ASC LIMIT 1`
+			err := s.metaDB.ReadPool().QueryRowContext(ctx, cq, cargs...).Scan(&curID, &curURL, &curStatus)
 			if err == nil {
 				hs.CurrentJobID = curID
 				hs.CurrentURL = curURL
@@ -907,11 +1039,15 @@ func (s *Scheduler) ListJobsPage(ctx context.Context, f JobFilter) (JobListPage,
 	if f.Limit > 200 {
 		f.Limit = 200
 	}
-	counts, err := s.GetJobStatusCounts(ctx)
+	effectiveUser := strings.TrimSpace(f.UserID)
+	if s.scopeUserID != "" {
+		effectiveUser = s.scopeUserID
+	}
+	counts, err := s.GetJobStatusCountsForUser(ctx, effectiveUser)
 	if err != nil {
 		return JobListPage{}, err
 	}
-	hosts, err := s.GetHostJobSummaries(ctx)
+	hosts, err := s.GetHostJobSummariesForUser(ctx, effectiveUser)
 	if err != nil {
 		return JobListPage{}, err
 	}
@@ -930,14 +1066,18 @@ func (s *Scheduler) ListJobsPage(ctx context.Context, f JobFilter) (JobListPage,
 		return page, nil
 	}
 
-	const selectCols = `
-SELECT j.id, j.job_type,
-       CASE
+	articleIDExpr := `COALESCE(j.article_id, '')`
+	if s.hasArticlesTable {
+		articleIDExpr = `CASE
          WHEN j.article_id IS NOT NULL AND j.article_id != '' THEN j.article_id
          WHEN j.status = 'done' AND j.job_type IN ('capture_static', 'capture_browser') THEN
            COALESCE((SELECT a.id FROM articles a WHERE a.canonical_url = j.target_url LIMIT 1), '')
          ELSE ''
-       END,
+       END`
+	}
+	selectCols := `
+SELECT j.id, j.user_id, j.job_type,
+       ` + articleIDExpr + `,
        COALESCE(j.site_id, ''),
        j.target_url, j.target_host, j.priority, j.status, j.attempt, j.max_attempts,
        j.run_after, COALESCE(j.locked_by, ''), COALESCE(j.lease_expires_at, ''),
@@ -946,6 +1086,10 @@ FROM crawl_jobs j`
 
 	var baseWhere []string
 	var baseArgs []any
+	if effectiveUser != "" {
+		baseWhere = append(baseWhere, "j.user_id = ?")
+		baseArgs = append(baseArgs, effectiveUser)
+	}
 	if status != "" {
 		baseWhere = append(baseWhere, "j.status = ?")
 		baseArgs = append(baseArgs, status)
@@ -1026,7 +1170,7 @@ FROM crawl_jobs j`
 			var j meta.CrawlJob
 			var statusCode sql.NullInt64
 			if err := rows.Scan(
-				&j.ID, &j.JobType, &j.ArticleID, &j.SiteID,
+				&j.ID, &j.UserID, &j.JobType, &j.ArticleID, &j.SiteID,
 				&j.TargetURL, &j.TargetHost, &j.Priority, &j.Status,
 				&j.Attempt, &j.MaxAttempts, &j.RunAfter, &j.LockedBy,
 				&j.LeaseExpiresAt, &statusCode, &j.LastError, &j.CreatedAt, &j.FinishedAt,
@@ -1083,7 +1227,7 @@ FROM crawl_jobs j`
 		var j meta.CrawlJob
 		var statusCode sql.NullInt64
 		if err := rows.Scan(
-			&j.ID, &j.JobType, &j.ArticleID, &j.SiteID,
+			&j.ID, &j.UserID, &j.JobType, &j.ArticleID, &j.SiteID,
 			&j.TargetURL, &j.TargetHost, &j.Priority, &j.Status,
 			&j.Attempt, &j.MaxAttempts, &j.RunAfter, &j.LockedBy,
 			&j.LeaseExpiresAt, &statusCode, &j.LastError, &j.CreatedAt, &j.FinishedAt,
@@ -1157,16 +1301,18 @@ FROM crawl_jobs j`
 	return page, nil
 }
 
-// CancelJob cancels a single queued or retrying job.
+// CancelJob cancels a single queued or retrying job (scoped to scopeUserID when set).
 func (s *Scheduler) CancelJob(ctx context.Context, id int64) (meta.CrawlJob, error) {
 	nowStr := s.nowFn().Format(time.RFC3339Nano)
-	res, err := s.metaDB.WritePool().ExecContext(
-		ctx,
-		`UPDATE crawl_jobs
+	q := `UPDATE crawl_jobs
 		 SET status = 'canceled', locked_by = NULL, lease_expires_at = NULL, finished_at = ?
-		 WHERE id = ? AND status IN ('queued', 'retrying')`,
-		nowStr, id,
-	)
+		 WHERE id = ? AND status IN ('queued', 'retrying')`
+	args := []any{nowStr, id}
+	if s.scopeUserID != "" {
+		q += ` AND user_id = ?`
+		args = append(args, s.scopeUserID)
+	}
+	res, err := s.metaDB.WritePool().ExecContext(ctx, q, args...)
 	if err != nil {
 		return meta.CrawlJob{}, err
 	}
@@ -1176,60 +1322,71 @@ func (s *Scheduler) CancelJob(ctx context.Context, id int64) (meta.CrawlJob, err
 	return s.GetJob(ctx, id)
 }
 
-// CancelQueuedJobs cancels all queued or retrying jobs, optionally scoped to one host.
+// CancelQueuedJobs cancels all queued or retrying jobs, optionally scoped to one host (and user when scoped).
 func (s *Scheduler) CancelQueuedJobs(ctx context.Context, host string) (int64, error) {
+	return s.CancelQueuedJobsForUser(ctx, s.scopeUserID, host)
+}
+
+// CancelQueuedJobsForUser cancels queued/retrying jobs optionally filtered by userID and host.
+func (s *Scheduler) CancelQueuedJobsForUser(ctx context.Context, userID, host string) (int64, error) {
+	if s.scopeUserID != "" {
+		userID = s.scopeUserID
+	}
 	nowStr := s.nowFn().Format(time.RFC3339Nano)
 	host = strings.TrimSpace(host)
-	var res sql.Result
-	var err error
-	if host != "" {
-		res, err = s.metaDB.WritePool().ExecContext(
-			ctx,
-			`UPDATE crawl_jobs
-			 SET status = 'canceled', locked_by = NULL, lease_expires_at = NULL, finished_at = ?
-			 WHERE target_host = ? AND status IN ('queued', 'retrying')`,
-			nowStr, host,
-		)
-	} else {
-		res, err = s.metaDB.WritePool().ExecContext(
-			ctx,
-			`UPDATE crawl_jobs
-			 SET status = 'canceled', locked_by = NULL, lease_expires_at = NULL, finished_at = ?
-			 WHERE status IN ('queued', 'retrying')`,
-			nowStr,
-		)
+	where := []string{"status IN ('queued', 'retrying')"}
+	args := []any{nowStr}
+	if userID != "" {
+		where = append(where, "user_id = ?")
+		args = append(args, userID)
 	}
+	if host != "" {
+		where = append(where, "target_host = ?")
+		args = append(args, host)
+	}
+	res, err := s.metaDB.WritePool().ExecContext(
+		ctx,
+		`UPDATE crawl_jobs
+		 SET status = 'canceled', locked_by = NULL, lease_expires_at = NULL, finished_at = ?
+		 WHERE `+strings.Join(where, " AND "),
+		args...,
+	)
 	if err != nil {
 		return 0, err
 	}
 	return res.RowsAffected()
 }
 
-// RetryAllDeadJobs resets all dead_letter jobs back to queued, optionally scoped to one host.
+// RetryAllDeadJobs resets all dead_letter jobs back to queued, optionally scoped to one host (and user when scoped).
 func (s *Scheduler) RetryAllDeadJobs(ctx context.Context, host string) (int64, error) {
+	return s.RetryAllDeadJobsForUser(ctx, s.scopeUserID, host)
+}
+
+// RetryAllDeadJobsForUser resets dead_letter jobs optionally filtered by userID and host.
+func (s *Scheduler) RetryAllDeadJobsForUser(ctx context.Context, userID, host string) (int64, error) {
+	if s.scopeUserID != "" {
+		userID = s.scopeUserID
+	}
 	nowStr := s.nowFn().Format(time.RFC3339Nano)
 	host = strings.TrimSpace(host)
-	var res sql.Result
-	var err error
-	if host != "" {
-		res, err = s.metaDB.WritePool().ExecContext(
-			ctx,
-			`UPDATE crawl_jobs
-			 SET status = 'queued', attempt = 0, run_after = ?, locked_by = NULL,
-			     lease_expires_at = NULL, last_error = '', finished_at = NULL
-			 WHERE target_host = ? AND status = 'dead_letter'`,
-			nowStr, host,
-		)
-	} else {
-		res, err = s.metaDB.WritePool().ExecContext(
-			ctx,
-			`UPDATE crawl_jobs
-			 SET status = 'queued', attempt = 0, run_after = ?, locked_by = NULL,
-			     lease_expires_at = NULL, last_error = '', finished_at = NULL
-			 WHERE status = 'dead_letter'`,
-			nowStr,
-		)
+	where := []string{"status = 'dead_letter'"}
+	args := []any{nowStr}
+	if userID != "" {
+		where = append(where, "user_id = ?")
+		args = append(args, userID)
 	}
+	if host != "" {
+		where = append(where, "target_host = ?")
+		args = append(args, host)
+	}
+	res, err := s.metaDB.WritePool().ExecContext(
+		ctx,
+		`UPDATE crawl_jobs
+		 SET status = 'queued', attempt = 0, run_after = ?, locked_by = NULL,
+		     lease_expires_at = NULL, last_error = '', finished_at = NULL
+		 WHERE `+strings.Join(where, " AND "),
+		args...,
+	)
 	if err != nil {
 		return 0, err
 	}
@@ -1238,21 +1395,30 @@ func (s *Scheduler) RetryAllDeadJobs(ctx context.Context, host string) (int64, e
 
 // ClearFinishedJobs deletes done and canceled rows from crawl_jobs without touching archived articles.
 func (s *Scheduler) ClearFinishedJobs(ctx context.Context, host string) (int64, error) {
-	host = strings.TrimSpace(host)
-	var res sql.Result
-	var err error
-	if host != "" {
-		res, err = s.metaDB.WritePool().ExecContext(
-			ctx,
-			`DELETE FROM crawl_jobs WHERE target_host = ? AND status IN ('done', 'canceled')`,
-			host,
-		)
-	} else {
-		res, err = s.metaDB.WritePool().ExecContext(
-			ctx,
-			`DELETE FROM crawl_jobs WHERE status IN ('done', 'canceled')`,
-		)
+	return s.ClearFinishedJobsForUser(ctx, s.scopeUserID, host)
+}
+
+// ClearFinishedJobsForUser deletes done/canceled jobs optionally filtered by userID and host.
+func (s *Scheduler) ClearFinishedJobsForUser(ctx context.Context, userID, host string) (int64, error) {
+	if s.scopeUserID != "" {
+		userID = s.scopeUserID
 	}
+	host = strings.TrimSpace(host)
+	where := []string{"status IN ('done', 'canceled')"}
+	var args []any
+	if userID != "" {
+		where = append(where, "user_id = ?")
+		args = append(args, userID)
+	}
+	if host != "" {
+		where = append(where, "target_host = ?")
+		args = append(args, host)
+	}
+	res, err := s.metaDB.WritePool().ExecContext(
+		ctx,
+		`DELETE FROM crawl_jobs WHERE `+strings.Join(where, " AND "),
+		args...,
+	)
 	if err != nil {
 		return 0, err
 	}

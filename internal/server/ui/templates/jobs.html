@@ -2,16 +2,18 @@
 <div class="topbar">
   <h2 style="margin:0; font-size:18px;">抓取队列</h2>
   <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
-    {{if .Paused}}
-    <form method="post" action="/jobs/resume">
-      <input type="hidden" name="return_to" value="{{.CurrentURL}}">
-      <button type="submit" class="btn btn-sm btn-primary">▶ 恢复队列</button>
-    </form>
-    {{else}}
-    <form method="post" action="/jobs/pause">
-      <input type="hidden" name="return_to" value="{{.CurrentURL}}">
-      <button type="submit" class="btn btn-sm">⏸ 暂停队列</button>
-    </form>
+    {{if .CanControlQueue}}
+      {{if .Paused}}
+      <form method="post" action="/jobs/resume">
+        <input type="hidden" name="return_to" value="{{.CurrentURL}}">
+        <button type="submit" class="btn btn-sm btn-primary">▶ 恢复队列</button>
+      </form>
+      {{else}}
+      <form method="post" action="/jobs/pause">
+        <input type="hidden" name="return_to" value="{{.CurrentURL}}">
+        <button type="submit" class="btn btn-sm">⏸ 暂停队列</button>
+      </form>
+      {{end}}
     {{end}}
     {{if gt .Counts.DeadLetter 0}}
     <form method="post" action="/jobs/retry-dead">
@@ -38,11 +40,15 @@
 
 {{if .Paused}}
 <div class="flash flash-warn" style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+  {{if .CanControlQueue}}
   <span><strong>队列已暂停</strong>：不会认领新任务（正在抓取的当前任务会平稳结束）；容器重启后仍会保持暂停状态。</span>
   <form method="post" action="/jobs/resume" style="margin:0;">
     <input type="hidden" name="return_to" value="{{.CurrentURL}}">
     <button type="submit" class="btn btn-sm btn-primary">立即恢复</button>
   </form>
+  {{else}}
+  <span><strong>全局队列已由管理员暂停</strong>：你的新任务暂缓执行（正在抓取的当前任务会平稳结束），恢复后自动继续。</span>
+  {{end}}
 </div>
 {{end}}
 

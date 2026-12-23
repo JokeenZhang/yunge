@@ -1,0 +1,712 @@
+package tenant
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sync"
+	"time"
+
+	"github.com/yunge-org/yunge/internal/auth"
+	"github.com/yunge-org/yunge/internal/capture"
+	"github.com/yunge-org/yunge/internal/db/meta"
+	"github.com/yunge-org/yunge/internal/db/search"
+	"github.com/yunge-org/yunge/internal/db/system"
+	"github.com/yunge-org/yunge/internal/discovery"
+	"github.com/yunge-org/yunge/internal/globalsearch"
+	"github.com/yunge-org/yunge/internal/mcp"
+	"github.com/yunge-org/yunge/internal/media"
+	"github.com/yunge-org/yunge/internal/opml"
+	"github.com/yunge-org/yunge/internal/queue"
+	"github.com/yunge-org/yunge/internal/server/api"
+	"github.com/yunge-org/yunge/internal/server/ui"
+	"github.com/yunge-org/yunge/internal/vault"
+)
+
+const (
+	defaultMaxOpenTenants = 8
+	defaultIdleTTL        = 15 * time.Minute
+)
+
+var (
+	// ErrTenantUnavailable is returned when a user does not exist, is not a normal user, or is disabled.
+	ErrTenantUnavailable = errors.New("tenant workspace unavailable")
+	// ErrManagerClosed is returned when acquiring after Manager.Close has been called.
+	ErrManagerClosed = errors.New("tenant manager closed")
+
+	safeUserIDRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+)
+
+// Options configures shared runtime dependencies for per-user workspaces.
+type Options struct {
+	DBDir        string
+	DataDir      string
+	SysDB        *system.DB
+	Scheduler    *queue.Scheduler
+	Assets       *ui.SharedAssets
+	RendererURL  string
+	UserAgent    string
+	GitHubToken  string
+	CWebPPath    string
+	Gif2WebPPath string
+	MCPReadOnly  bool
+	MaxOpen      int
+	IdleTTL      time.Duration
+	Logger       *slog.Logger
+}
+
+// Workspace bundles all isolated storage and HTTP/MCP handlers for one normal user.
+type Workspace struct {
+	UserID       string
+	DBDir        string
+	VaultDir     string
+	MetaDB       *meta.DB
+	SearchDB     *search.DB
+	GlobalSearch *globalsearch.Service
+	MediaStore   *media.Store
+	Pipeline     *capture.Pipeline
+	Scheduler    *queue.Scheduler
+	Discovery    *discovery.Engine
+	API          *api.Handler
+	UI           *ui.Handler
+	MCP          *mcp.Server
+	MCPReadOnly  *mcp.Server
+}
+
+func (w *Workspace) close() {
+	if w.SearchDB != nil {
+		_ = w.SearchDB.Close()
+	}
+	if w.MetaDB != nil {
+		_ = w.MetaDB.Close()
+	}
+}
+
+// UserStats holds read-only archive summary counts for the admin overview table.
+type UserStats struct {
+	User         system.User
+	TrackedSites int
+	TotalSites   int
+	Articles     int
+	TotalBytes   int64
+}
+
+type tenantEntry struct {
+	ws          *Workspace
+	refs        int
+	lastUsed    time.Time
+	evictOnZero bool
+}
+
+type openingCall struct {
+	done chan struct{}
+	err  error
+}
+
+// Manager lazily opens, reference-counts, and LRU-evicts per-user workspaces.
+type Manager struct {
+	opts      Options
+	logger    *slog.Logger
+	maxOpen   int
+	idleTTL   time.Duration
+	transcode *media.Transcoder
+
+	mu         sync.Mutex
+	cond       *sync.Cond
+	migrateMu  sync.Mutex
+	closed     bool
+	entries    map[string]*tenantEntry
+	opening    map[string]*openingCall
+	exclusive  map[string]bool
+	activeRefs map[string]int
+	runner     *queue.Runner
+}
+
+// NewManager creates a Manager backed by opts.
+func NewManager(opts Options) (*Manager, error) {
+	if opts.SysDB == nil {
+		return nil, fmt.Errorf("tenant manager requires SysDB")
+	}
+	if opts.Scheduler == nil {
+		return nil, fmt.Errorf("tenant manager requires Scheduler")
+	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	assets := opts.Assets
+	if assets == nil {
+		var err error
+		assets, err = ui.LoadSharedAssets(logger)
+		if err != nil {
+			return nil, fmt.Errorf("load shared ui assets: %w", err)
+		}
+		opts.Assets = assets
+	}
+	maxOpen := opts.MaxOpen
+	if maxOpen < 1 {
+		maxOpen = defaultMaxOpenTenants
+	}
+	idleTTL := opts.IdleTTL
+	if idleTTL <= 0 {
+		idleTTL = defaultIdleTTL
+	}
+	m := &Manager{
+		opts:       opts,
+		logger:     logger,
+		maxOpen:    maxOpen,
+		idleTTL:    idleTTL,
+		transcode:  media.NewTranscoder(opts.CWebPPath, opts.Gif2WebPPath, logger),
+		entries:    make(map[string]*tenantEntry),
+		opening:    make(map[string]*openingCall),
+		exclusive:  make(map[string]bool),
+		activeRefs: make(map[string]int),
+	}
+	m.cond = sync.NewCond(&m.mu)
+	return m, nil
+}
+
+// SetRunner attaches the shared background Runner so workspaces notify FTS/jobs cleanly.
+func (m *Manager) SetRunner(r *queue.Runner) {
+	m.mu.Lock()
+	m.runner = r
+	m.mu.Unlock()
+}
+
+// Assets returns the shared UI assets cache.
+func (m *Manager) Assets() *ui.SharedAssets {
+	return m.opts.Assets
+}
+
+// DBDir returns the root database directory.
+func (m *Manager) DBDir() string { return m.opts.DBDir }
+
+// DataDir returns the root vault directory.
+func (m *Manager) DataDir() string { return m.opts.DataDir }
+
+// RendererEnabled reports whether the isolated L2 Playwright renderer is configured.
+func (m *Manager) RendererEnabled() bool {
+	return m.opts.RendererURL != ""
+}
+
+// UserPaths returns (dbDir, vaultDir) for a validated userID.
+func (m *Manager) UserPaths(userID string) (string, string, error) {
+	if !safeUserIDRE.MatchString(userID) {
+		return "", "", fmt.Errorf("invalid user id %q", userID)
+	}
+	return filepath.Join(m.opts.DBDir, "users", userID), filepath.Join(m.opts.DataDir, "users", userID), nil
+}
+
+// Acquire returns a reference-counted Workspace for userID and its release callback.
+// Concurrent cold-opens for the same userID are single-flighted to prevent SQLite migration races.
+func (m *Manager) Acquire(ctx context.Context, userID string) (*Workspace, func(), error) {
+	if !safeUserIDRE.MatchString(userID) {
+		return nil, nil, ErrTenantUnavailable
+	}
+	u, err := m.opts.SysDB.GetUserByID(ctx, userID)
+	if err != nil || u.Disabled || u.Role != auth.RoleUser {
+		return nil, nil, ErrTenantUnavailable
+	}
+
+	for {
+		m.mu.Lock()
+		if m.closed {
+			m.mu.Unlock()
+			return nil, nil, ErrManagerClosed
+		}
+		if m.exclusive[userID] {
+			m.mu.Unlock()
+			return nil, nil, ErrTenantUnavailable
+		}
+		if ent, ok := m.entries[userID]; ok {
+			ent.refs++
+			ent.lastUsed = time.Now()
+			m.activeRefs[userID]++
+			m.mu.Unlock()
+			return ent.ws, m.makeRelease(userID, ent), nil
+		}
+		if call, inFlight := m.opening[userID]; inFlight {
+			m.mu.Unlock()
+			select {
+			case <-call.done:
+				if call.err != nil {
+					return nil, nil, call.err
+				}
+				continue
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+		}
+		call := &openingCall{done: make(chan struct{})}
+		m.opening[userID] = call
+		runner := m.runner
+		m.mu.Unlock()
+
+		ws, openErr := m.openWorkspace(userID, runner)
+
+		// Re-check user state after cold-open I/O to close disable/delete TOCTOU window.
+		if openErr == nil {
+			recheck, rErr := m.opts.SysDB.GetUserByID(ctx, userID)
+			if rErr != nil || recheck.Disabled || recheck.Role != auth.RoleUser {
+				ws.close()
+				openErr = ErrTenantUnavailable
+			}
+		}
+
+		var toClose []*Workspace
+		m.mu.Lock()
+		delete(m.opening, userID)
+		call.err = openErr
+		if openErr != nil {
+			close(call.done)
+			m.cond.Broadcast()
+			m.mu.Unlock()
+			return nil, nil, openErr
+		}
+		if m.closed {
+			call.err = ErrManagerClosed
+			close(call.done)
+			m.cond.Broadcast()
+			m.mu.Unlock()
+			ws.close()
+			return nil, nil, ErrManagerClosed
+		}
+		if m.exclusive[userID] {
+			call.err = ErrTenantUnavailable
+			close(call.done)
+			m.cond.Broadcast()
+			m.mu.Unlock()
+			ws.close()
+			return nil, nil, ErrTenantUnavailable
+		}
+		ent := &tenantEntry{
+			ws:       ws,
+			refs:     1,
+			lastUsed: time.Now(),
+		}
+		m.entries[userID] = ent
+		m.activeRefs[userID]++
+		toClose = m.evictLocked(userID)
+		close(call.done)
+		m.cond.Broadcast()
+		m.mu.Unlock()
+
+		for _, old := range toClose {
+			old.close()
+		}
+		return ent.ws, m.makeRelease(userID, ent), nil
+	}
+}
+
+func (m *Manager) makeRelease(userID string, ent *tenantEntry) func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			var toClose []*Workspace
+			m.mu.Lock()
+			ent.refs--
+			ent.lastUsed = time.Now()
+			m.activeRefs[userID]--
+			if m.activeRefs[userID] <= 0 {
+				delete(m.activeRefs, userID)
+			}
+			if ent.refs == 0 && ent.evictOnZero {
+				toClose = append(toClose, ent.ws)
+			}
+			if ent.refs == 0 && len(m.entries) > m.maxOpen {
+				toClose = append(toClose, m.evictLocked("")...)
+			}
+			m.cond.Broadcast()
+			m.mu.Unlock()
+			for _, ws := range toClose {
+				ws.close()
+			}
+		})
+	}
+}
+
+// beginExclusive blocks new Acquire calls for userID, evicts its cached workspace,
+// and waits until all in-flight cold-opens and active references drain to zero.
+func (m *Manager) beginExclusive(userID string) func() {
+	var closeNow *Workspace
+	m.mu.Lock()
+	m.exclusive[userID] = true
+	if ent, ok := m.entries[userID]; ok {
+		delete(m.entries, userID)
+		if ent.refs == 0 {
+			closeNow = ent.ws
+		} else {
+			ent.evictOnZero = true
+		}
+	}
+	for {
+		_, stillOpening := m.opening[userID]
+		if !stillOpening && m.activeRefs[userID] == 0 {
+			break
+		}
+		m.cond.Wait()
+	}
+	m.mu.Unlock()
+	if closeNow != nil {
+		closeNow.close()
+	}
+	return func() {
+		m.mu.Lock()
+		delete(m.exclusive, userID)
+		m.cond.Broadcast()
+		m.mu.Unlock()
+	}
+}
+
+func (m *Manager) evictLocked(keepUserID string) []*Workspace {
+	now := time.Now()
+	var toClose []*Workspace
+	for uid, ent := range m.entries {
+		if uid == keepUserID || ent.refs > 0 {
+			continue
+		}
+		if now.Sub(ent.lastUsed) >= m.idleTTL {
+			delete(m.entries, uid)
+			toClose = append(toClose, ent.ws)
+		}
+	}
+	for len(m.entries) > m.maxOpen {
+		var oldestUID string
+		var oldest *tenantEntry
+		for uid, ent := range m.entries {
+			if uid == keepUserID || ent.refs > 0 {
+				continue
+			}
+			if oldest == nil || ent.lastUsed.Before(oldest.lastUsed) {
+				oldestUID = uid
+				oldest = ent
+			}
+		}
+		if oldest == nil {
+			break
+		}
+		delete(m.entries, oldestUID)
+		toClose = append(toClose, oldest.ws)
+	}
+	return toClose
+}
+
+// Evict removes userID's workspace from cache and closes its DB pools once all active references finish.
+func (m *Manager) Evict(userID string) {
+	var closeNow *Workspace
+	m.mu.Lock()
+	if ent, ok := m.entries[userID]; ok {
+		delete(m.entries, userID)
+		if ent.refs == 0 {
+			closeNow = ent.ws
+		} else {
+			ent.evictOnZero = true
+		}
+	}
+	m.mu.Unlock()
+	if closeNow != nil {
+		closeNow.close()
+	}
+}
+
+// RemoveUserData waits for all active references on userID to drain, blocks new acquisitions,
+// and deletes its DB and Vault directories on disk cleanly.
+func (m *Manager) RemoveUserData(userID string) error {
+	dbDir, vaultDir, err := m.UserPaths(userID)
+	if err != nil {
+		return err
+	}
+	endExcl := m.beginExclusive(userID)
+	defer endExcl()
+	if err := os.RemoveAll(dbDir); err != nil {
+		return fmt.Errorf("remove user db dir: %w", err)
+	}
+	if err := os.RemoveAll(vaultDir); err != nil {
+		return fmt.Errorf("remove user vault dir: %w", err)
+	}
+	return nil
+}
+
+// Close closes all open workspace database pools cleanly.
+func (m *Manager) Close() {
+	m.mu.Lock()
+	m.closed = true
+	var toClose []*Workspace
+	for uid, ent := range m.entries {
+		delete(m.entries, uid)
+		if ent.refs == 0 {
+			toClose = append(toClose, ent.ws)
+		} else {
+			ent.evictOnZero = true
+		}
+	}
+	m.mu.Unlock()
+	for _, ws := range toClose {
+		ws.close()
+	}
+}
+
+func (m *Manager) openWorkspace(userID string, runner *queue.Runner) (*Workspace, error) {
+	dbDir, vaultDir, err := m.UserPaths(userID)
+	if err != nil {
+		return nil, err
+	}
+	if err := vault.Init(vaultDir); err != nil {
+		return nil, fmt.Errorf("init user vault %s: %w", userID, err)
+	}
+	metaDB, err := meta.OpenWithMaxReadConns(filepath.Join(dbDir, "meta.sqlite"), 2)
+	if err != nil {
+		return nil, fmt.Errorf("open user meta db %s: %w", userID, err)
+	}
+	searchDB, err := search.OpenWithMaxReadConns(filepath.Join(dbDir, "search.sqlite"), 2)
+	if err != nil {
+		_ = metaDB.Close()
+		return nil, fmt.Errorf("open user search db %s: %w", userID, err)
+	}
+
+	userSched := m.opts.Scheduler.WithUser(userID)
+	mediaStore := media.NewStore(vaultDir, metaDB, m.transcode, m.logger)
+	pipeline := capture.NewPipeline(vaultDir, metaDB, mediaStore, m.opts.RendererURL, m.opts.UserAgent, m.logger)
+	if runner != nil {
+		uid := userID
+		pipeline.SetOnArchived(func() { runner.NotifyFTSForUser(uid) })
+	}
+	disc := discovery.NewEngine(metaDB, mediaStore, userSched, vaultDir, m.opts.UserAgent, m.logger)
+	disc.SetGitHubToken(m.opts.GitHubToken)
+	gs := globalsearch.New(metaDB, searchDB, m.logger)
+
+	apiH := api.NewHandler(metaDB, searchDB, userSched, runner, pipeline, disc, vaultDir, m.logger)
+	apiH.SetGlobalSearch(gs)
+
+	uiH := ui.NewHandlerWithAssets(m.opts.Assets, metaDB, searchDB, userSched, runner, pipeline, disc, vaultDir, true, true, m.logger)
+	uiH.SetGlobalSearch(gs)
+
+	mcpDeps := mcp.Deps{
+		MetaDB:       metaDB,
+		SearchDB:     searchDB,
+		GlobalSearch: gs,
+		Scheduler:    userSched,
+		Runner:       runner,
+		Pipeline:     pipeline,
+		Discovery:    disc,
+		VaultDir:     vaultDir,
+		ReadOnly:     m.opts.MCPReadOnly,
+		Logger:       m.logger,
+	}
+	mcpFull := mcp.New(mcpDeps)
+	mcpRODeps := mcpDeps
+	mcpRODeps.ReadOnly = true
+	mcpRO := mcp.New(mcpRODeps)
+
+	return &Workspace{
+		UserID:       userID,
+		DBDir:        dbDir,
+		VaultDir:     vaultDir,
+		MetaDB:       metaDB,
+		SearchDB:     searchDB,
+		GlobalSearch: gs,
+		MediaStore:   mediaStore,
+		Pipeline:     pipeline,
+		Scheduler:    userSched,
+		Discovery:    disc,
+		API:          apiH,
+		UI:           uiH,
+		MCP:          mcpFull,
+		MCPReadOnly:  mcpRO,
+	}, nil
+}
+
+// QueueAdapter wraps Manager to satisfy queue.TenantResolver without import cycles.
+type QueueAdapter struct {
+	Manager *Manager
+}
+
+// Acquire resolves userID into a queue.TenantHandle bound to that user's isolated stores.
+func (a QueueAdapter) Acquire(ctx context.Context, userID string) (queue.TenantHandle, func(), error) {
+	ws, release, err := a.Manager.Acquire(ctx, userID)
+	if err != nil {
+		return queue.TenantHandle{}, nil, err
+	}
+	discFn := func(dCtx context.Context, targetURL, siteID string) (int, error) {
+		view, dErr := ws.Discovery.Discover(dCtx, targetURL)
+		if dErr != nil {
+			return 0, dErr
+		}
+		if siteID != "" {
+			if s, sErr := ws.MetaDB.GetSite(dCtx, siteID); sErr == nil && s.SyncEnabled {
+				res, cErr := ws.Discovery.Commit(dCtx, view.BatchID, discovery.CommitRequest{
+					GroupID:     s.GroupID,
+					SyncEnabled: true,
+				})
+				if cErr != nil {
+					return 0, cErr
+				}
+				return res.EnqueuedCount, nil
+			}
+		}
+		return 0, nil
+	}
+	return queue.TenantHandle{
+		UserID:   ws.UserID,
+		MetaDB:   ws.MetaDB,
+		SearchDB: ws.SearchDB,
+		Pipeline: ws.Pipeline,
+		VaultDir: ws.VaultDir,
+		Discover: discFn,
+	}, release, nil
+}
+
+// ListActiveUserIDs returns all enabled normal user IDs for background watch/origin maintenance.
+func (a QueueAdapter) ListActiveUserIDs(ctx context.Context) ([]string, error) {
+	users, err := a.Manager.opts.SysDB.ListEnabledNormalUsers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(users))
+	for _, u := range users {
+		out = append(out, u.ID)
+	}
+	return out, nil
+}
+
+// CollectUserStats gathers read-only metadata counts for every normal user.
+func (m *Manager) CollectUserStats(ctx context.Context) ([]UserStats, error) {
+	users, err := m.opts.SysDB.ListUsers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]UserStats, 0, len(users))
+	for _, u := range users {
+		if u.Role != auth.RoleUser {
+			continue
+		}
+		st := UserStats{User: u}
+		if dbDir, _, pErr := m.UserPaths(u.ID); pErr == nil {
+			if _, statErr := os.Stat(filepath.Join(dbDir, "meta.sqlite")); statErr == nil {
+				m.fillUserStats(ctx, u, &st)
+			}
+		}
+		out = append(out, st)
+	}
+	return out, nil
+}
+
+func (m *Manager) openReadOnlyCachedOrDisk(ctx context.Context, userID string) (*meta.DB, func(), bool) {
+	// Reuse already-open cached entry without triggering cold-open or LRU thrashing.
+	m.mu.Lock()
+	if ent, ok := m.entries[userID]; ok {
+		ent.refs++
+		ent.lastUsed = time.Now()
+		m.activeRefs[userID]++
+		ws := ent.ws
+		m.mu.Unlock()
+		return ws.MetaDB, m.makeRelease(userID, ent), true
+	}
+	if m.exclusive[userID] {
+		m.mu.Unlock()
+		return nil, nil, false
+	}
+	// Reserve an active reference before dropping m.mu so beginExclusive waits for disk reads too.
+	m.activeRefs[userID]++
+	m.mu.Unlock()
+
+	releaseRef := func() {
+		m.mu.Lock()
+		m.activeRefs[userID]--
+		if m.activeRefs[userID] <= 0 {
+			delete(m.activeRefs, userID)
+		}
+		m.cond.Broadcast()
+		m.mu.Unlock()
+	}
+
+	dbDir, _, err := m.UserPaths(userID)
+	if err != nil {
+		releaseRef()
+		return nil, nil, false
+	}
+	metaPath := filepath.Join(dbDir, "meta.sqlite")
+	if _, statErr := os.Stat(metaPath); statErr != nil {
+		releaseRef()
+		return nil, nil, false
+	}
+	mdb, err := meta.OpenReadOnly(metaPath)
+	if err != nil {
+		releaseRef()
+		m.logger.Warn("open read-only meta.sqlite failed", "user_id", userID, "err", err)
+		return nil, nil, false
+	}
+	return mdb, func() {
+		_ = mdb.Close()
+		releaseRef()
+	}, true
+}
+
+func (m *Manager) fillUserStats(ctx context.Context, u system.User, st *UserStats) {
+	mdb, cleanup, ok := m.openReadOnlyCachedOrDisk(ctx, u.ID)
+	if !ok {
+		return
+	}
+	defer cleanup()
+	m.queryMetaStats(ctx, u.ID, mdb, st)
+}
+
+func (m *Manager) queryMetaStats(ctx context.Context, userID string, mdb *meta.DB, st *UserStats) {
+	if err := mdb.ReadPool().QueryRowContext(ctx, `SELECT COUNT(*) FROM sites WHERE mode = 'tracked'`).Scan(&st.TrackedSites); err != nil {
+		m.logger.Warn("stats: count tracked sites failed", "user_id", userID, "err", err)
+	}
+	if err := mdb.ReadPool().QueryRowContext(ctx, `SELECT COUNT(*) FROM sites`).Scan(&st.TotalSites); err != nil {
+		m.logger.Warn("stats: count total sites failed", "user_id", userID, "err", err)
+	}
+	if err := mdb.ReadPool().QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(total_size_bytes), 0) FROM articles`).Scan(&st.Articles, &st.TotalBytes); err != nil {
+		m.logger.Warn("stats: count articles failed", "user_id", userID, "err", err)
+	}
+}
+
+// CollectAllSubscriptions gathers tracked blogger metadata (no article bodies) for OPML export.
+func (m *Manager) CollectAllSubscriptions(ctx context.Context, onlyUserID string) ([]opml.UserSubscriptions, error) {
+	users, err := m.opts.SysDB.ListUsers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []opml.UserSubscriptions
+	for _, u := range users {
+		if u.Role != auth.RoleUser {
+			continue
+		}
+		if onlyUserID != "" && u.ID != onlyUserID {
+			continue
+		}
+		sub := opml.UserSubscriptions{
+			UserID:      u.ID,
+			Username:    u.Username,
+			DisplayName: u.EffectiveDisplayName(),
+		}
+		m.fillUserSubscriptions(ctx, u, &sub)
+		out = append(out, sub)
+	}
+	return out, nil
+}
+
+func (m *Manager) fillUserSubscriptions(ctx context.Context, u system.User, sub *opml.UserSubscriptions) {
+	mdb, cleanup, ok := m.openReadOnlyCachedOrDisk(ctx, u.ID)
+	if !ok {
+		return
+	}
+	defer cleanup()
+
+	if groups, err := mdb.ListSiteGroups(ctx); err != nil {
+		m.logger.Warn("subscriptions: list site groups failed", "user_id", u.ID, "err", err)
+	} else {
+		sub.Groups = groups
+	}
+	if sites, err := mdb.ListSites(ctx, "tracked"); err != nil {
+		m.logger.Warn("subscriptions: list tracked sites failed", "user_id", u.ID, "err", err)
+	} else {
+		sub.Sites = sites
+	}
+}
