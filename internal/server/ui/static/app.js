@@ -1029,6 +1029,45 @@
     }
   }
 
+  function setupReaderBackNavigation() {
+    var key = "yunge_last_list_url";
+    var path = location.pathname || "/";
+    if (path === "/" || path.indexOf("/sites/") === 0 || path === "/search") {
+      try {
+        var params = new URLSearchParams(location.search || "");
+        params.delete("msg");
+        params.delete("err");
+        var clean = path + (params.toString() ? "?" + params.toString() : "");
+        sessionStorage.setItem(key, clean);
+      } catch (err) {
+        if (window.console && typeof window.console.warn === "function") {
+          window.console.warn("store back url failed:", err);
+        }
+      }
+    }
+    var backBtn = document.getElementById("reader-back-btn");
+    var delInput = document.getElementById("article-delete-return-to");
+    if (!backBtn && !delInput) {
+      return;
+    }
+    var saved = "";
+    try {
+      saved = sessionStorage.getItem(key) || "";
+    } catch (err) {
+      if (window.console && typeof window.console.warn === "function") {
+        window.console.warn("read back url failed:", err);
+      }
+    }
+    if (saved && saved.charAt(0) === "/" && saved.indexOf("//") !== 0 && saved.indexOf("/\\") !== 0 && saved.indexOf("/articles/") !== 0) {
+      if (backBtn) {
+        backBtn.setAttribute("href", saved);
+      }
+      if (delInput) {
+        delInput.value = saved;
+      }
+    }
+  }
+
   function setupBackupUIPrefsButtons() {
     var pushBtn = document.getElementById("ui-prefs-push-btn");
     var pullBtn = document.getElementById("ui-prefs-pull-btn");
@@ -1085,6 +1124,7 @@
     setupFontSizeControl();
     setupListViewSwitch();
     setupInternalLinkToggle();
+    setupReaderBackNavigation();
     setupBackupUIPrefsButtons();
     setupTriageDryRun();
     setupDiffWorkbench();
@@ -1218,7 +1258,7 @@
       }
       appendGroup("博主 / 站点", (data.sites || []).slice(0, 4).map(function (s) {
         return {
-          href: "/sites/" + encodeURIComponent(s.id),
+          href: "/sites/" + encodeURIComponent(s.short_id || s.id),
           title: s.title || s.host,
           meta: (s.host || "") + " · " + (s.article_count || 0) + " 篇"
         };
@@ -1252,7 +1292,7 @@
         if (art.author) bits.push(art.author);
         if (art.published_at) bits.push(String(art.published_at).slice(0, 10));
         return {
-          href: "/articles/" + encodeURIComponent(art.id || ""),
+          href: "/articles/" + encodeURIComponent(art.short_id || art.id || ""),
           title: art.title || "(无标题)",
           meta: bits.join(" · "),
           snippet: hit.snippet || ""
@@ -1449,10 +1489,6 @@
           params.set(k, val);
         }
       });
-      var back = root.getAttribute("data-back-url");
-      if (back && !params.has("back")) {
-        params.set("back", back);
-      }
       location.href = location.pathname + "?" + params.toString();
     }
 

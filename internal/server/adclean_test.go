@@ -57,7 +57,7 @@ func TestAdCleanNonDestructiveToggleAndRules(t *testing.T) {
 
 	// Default ON: reader hides promo block and shows badge.
 	r1 := httptest.NewRecorder()
-	h.ServeHTTP(r1, httptest.NewRequest(http.MethodGet, "/articles/"+art.ID, nil))
+	h.ServeHTTP(r1, httptest.NewRequest(http.MethodGet, "/articles/"+art.PublicID(), nil))
 	if r1.Code != http.StatusOK || strings.Contains(r1.Body.String(), "回复关键词领取资料") || !strings.Contains(r1.Body.String(), "已净化") {
 		t.Fatalf("expected promo cleaned on article page: code=%d body_has_promo=%v", r1.Code, strings.Contains(r1.Body.String(), "回复关键词领取资料"))
 	}
@@ -88,7 +88,7 @@ func TestAdCleanNonDestructiveToggleAndRules(t *testing.T) {
 		t.Fatalf("expected ad_clean_disabled persisted in meta.json: %s err=%v", string(metaRaw), err)
 	}
 	r2 := httptest.NewRecorder()
-	h.ServeHTTP(r2, httptest.NewRequest(http.MethodGet, "/articles/"+art.ID, nil))
+	h.ServeHTTP(r2, httptest.NewRequest(http.MethodGet, "/articles/"+art.PublicID(), nil))
 	if !strings.Contains(r2.Body.String(), "回复关键词领取资料") || !strings.Contains(r2.Body.String(), "广告净化已关闭") {
 		t.Fatalf("expected original promo visible after turning ad clean off")
 	}

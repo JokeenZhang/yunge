@@ -29,8 +29,9 @@ import (
 
 // ArticleLinkTarget describes a local archived article matched by URL hash.
 type ArticleLinkTarget struct {
-	ID    string
-	Title string
+	ID      string
+	ShortID string
+	Title   string
 }
 
 // LinkResolver batch-resolves canonical URL hashes to archived articles.
@@ -40,7 +41,6 @@ type LinkResolver func(hashes []string) map[string]ArticleLinkTarget
 type RenderOptions struct {
 	ArticleID    string
 	ArticleTitle string
-	BackQuery    string
 	ResolveLinks LinkResolver
 }
 
@@ -665,10 +665,11 @@ func postProcessRenderedHTML(rawHTML string, opts RenderOptions) (string, []TOCE
 			if !found {
 				continue
 			}
-			internalHref := "/articles/" + matched.ID
-			if opts.BackQuery != "" {
-				internalHref += "?back=" + url.QueryEscape(opts.BackQuery)
+			targetPubID := matched.ShortID
+			if targetPubID == "" {
+				targetPubID = matched.ID
 			}
+			internalHref := "/articles/" + targetPubID
 			if lc.fragment != "" {
 				internalHref += "#" + lc.fragment
 			}

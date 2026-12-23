@@ -30,6 +30,7 @@ type Manifest struct {
 // SiteMeta is the on-disk source-of-truth file vault/sites/<site_key>/site.json.
 type SiteMeta struct {
 	ID                string          `json:"id"`
+	ShortID           string          `json:"short_id,omitempty"`
 	SiteKey           string          `json:"site_key"`
 	Host              string          `json:"host"`
 	GroupName         string          `json:"group_name,omitempty"`
@@ -65,6 +66,7 @@ type BlobEntry struct {
 // ArticleMeta is the on-disk source-of-truth file <article_dir>/meta.json.
 type ArticleMeta struct {
 	ID            string      `json:"id"`
+	ShortID       string      `json:"short_id,omitempty"`
 	SiteKey       string      `json:"site_key"`
 	SiteHost      string      `json:"site_host"`
 	SiteTitle     string      `json:"site_title,omitempty"`
@@ -398,6 +400,9 @@ func SyncArticleMeta(vaultDir string, a meta.Article) error {
 	am.LastChangedAt = a.LastChangedAt
 	am.WatchEnabled = a.WatchEnabled
 	am.AdCleanDisabled = !a.AdCleanEnabled
+	if a.ShortID != "" {
+		am.ShortID = a.ShortID
+	}
 	am.UpdatedAt = meta.NowRFC3339()
 
 	return writeJSONAtomic(vaultDir, metaPath, am)
@@ -422,6 +427,7 @@ func SyncSiteMeta(vaultDir string, s meta.Site, groupName, groupIcon string) err
 	}
 	sm := SiteMeta{
 		ID:                s.ID,
+		ShortID:           s.ShortID,
 		SiteKey:           s.SiteKey,
 		Host:              s.Host,
 		GroupName:         groupName,

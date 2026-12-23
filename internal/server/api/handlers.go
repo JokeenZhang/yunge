@@ -814,12 +814,12 @@ func (h *Handler) DeleteArticle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if h.searchDB != nil {
-		if delErr := h.searchDB.Delete(r.Context(), id); delErr != nil {
-			h.logger.Warn("delete fts entry failed", "article_id", id, "err", delErr)
+		if delErr := h.searchDB.Delete(r.Context(), art.ID); delErr != nil {
+			h.logger.Warn("delete fts entry failed", "article_id", art.ID, "err", delErr)
 		}
 	}
 	if delErr := vault.DeleteArticleDir(h.vaultDir, art.VaultRelPath); delErr != nil {
-		h.logger.Warn("delete vault article dir failed", "article_id", id, "path", art.VaultRelPath, "err", delErr)
+		h.logger.Warn("delete vault article dir failed", "article_id", art.ID, "path", art.VaultRelPath, "err", delErr)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -827,10 +827,20 @@ func (h *Handler) DeleteArticle(w http.ResponseWriter, r *http.Request) {
 // DeleteSite handles DELETE /api/v1/sites/{id} only when the site has zero archived articles.
 func (h *Handler) DeleteSite(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	site, err := h.metaDB.GetSite(r.Context(), id)
+	if errors.Is(err, meta.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "site not found")
+		return
+	}
+	if err != nil {
+		h.logger.Error("load site before delete failed", "site_id", id, "err", err)
+		writeError(w, http.StatusInternalServerError, "failed loading site")
+		return
+	}
 	if h.scheduler != nil {
-		active, err := h.scheduler.CountActiveJobsForSite(r.Context(), id)
+		active, err := h.scheduler.CountActiveJobsForSite(r.Context(), site.ID)
 		if err != nil {
-			h.logger.Error("check active jobs before site delete failed", "site_id", id, "err", err)
+			h.logger.Error("check active jobs before site delete failed", "site_id", site.ID, "err", err)
 			writeError(w, http.StatusInternalServerError, "failed checking active crawl jobs")
 			return
 		}
@@ -839,18 +849,15 @@ func (h *Handler) DeleteSite(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	site, gErr := h.metaDB.GetSite(r.Context(), id)
-	if err := h.metaDB.DeleteEmptySite(r.Context(), id); errors.Is(err, meta.ErrNotFound) {
+	if err := h.metaDB.DeleteEmptySite(r.Context(), site.ID); errors.Is(err, meta.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "site not found")
 		return
 	} else if err != nil {
 		writeError(w, http.StatusConflict, err.Error())
 		return
 	}
-	if gErr == nil {
-		if delErr := vault.DeleteEmptySiteMeta(h.vaultDir, site.SiteKey); delErr != nil {
-			h.logger.Warn("delete empty site.json failed", "site_id", id, "site_key", site.SiteKey, "err", delErr)
-		}
+	if delErr := vault.DeleteEmptySiteMeta(h.vaultDir, site.SiteKey); delErr != nil {
+		h.logger.Warn("delete empty site.json failed", "site_id", site.ID, "site_key", site.SiteKey, "err", delErr)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

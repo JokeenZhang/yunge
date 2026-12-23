@@ -62,6 +62,7 @@ type SiteGroup struct {
 // Site represents a blog or host tracked by Yunge.
 type Site struct {
 	ID                  string     `json:"id"`
+	ShortID             string     `json:"short_id,omitempty"`
 	SiteKey             string     `json:"site_key"`
 	Host                string     `json:"host"`
 	GroupID             string     `json:"group_id"`
@@ -89,9 +90,18 @@ type Site struct {
 	UpdatedAt           string     `json:"updated_at"`
 }
 
+// PublicID returns the canonical short_id for external URLs, falling back to ID.
+func (s Site) PublicID() string {
+	if s.ShortID != "" {
+		return s.ShortID
+	}
+	return s.ID
+}
+
 // Article represents an archived or queued article record in meta.sqlite.
 type Article struct {
 	ID                  string   `json:"id"`
+	ShortID             string   `json:"short_id,omitempty"`
 	SiteID              string   `json:"site_id"`
 	SiteKey             string   `json:"site_key,omitempty"`
 	SiteHost            string   `json:"site_host,omitempty"`
@@ -135,6 +145,14 @@ type Article struct {
 	Tags                []string `json:"tags,omitempty"`
 	CollectionIDs       []string `json:"collection_ids,omitempty"`
 	CollectionNames     []string `json:"collection_names,omitempty"`
+}
+
+// PublicID returns the canonical short_id for external URLs, falling back to ID.
+func (a Article) PublicID() string {
+	if a.ShortID != "" {
+		return a.ShortID
+	}
+	return a.ID
 }
 
 // ArticleFilter controls cursor-paginated queries over articles.
@@ -229,9 +247,18 @@ type ArticleBlobRef struct {
 // ArticleLinkTarget identifies an archived article matched by canonical URL hash.
 type ArticleLinkTarget struct {
 	ID      string `json:"id"`
+	ShortID string `json:"short_id,omitempty"`
 	SiteID  string `json:"site_id"`
 	Title   string `json:"title"`
 	URLHash string `json:"url_hash"`
+}
+
+// PublicID returns the canonical short_id for external URLs, falling back to ID.
+func (t ArticleLinkTarget) PublicID() string {
+	if t.ShortID != "" {
+		return t.ShortID
+	}
+	return t.ID
 }
 
 // ArticleRevision stores metadata for a historical article snapshot on disk.

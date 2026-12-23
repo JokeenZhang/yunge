@@ -65,7 +65,7 @@
 <div class="card article-collection" style="padding:0;">
     {{range .Items}}
     <div class="article-row" data-article-row="{{.Article.ID}}">
-      <a class="article-link" href="/articles/{{.Article.ID}}?back={{$.BackQuery}}">
+      <a class="article-link" href="/articles/{{.Article.PublicID}}">
         {{if .CoverURL}}
         <div class="article-cover-wrap"><img class="article-cover" src="{{.CoverURL}}" alt="" loading="lazy"></div>
         {{end}}

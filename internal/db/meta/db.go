@@ -72,6 +72,10 @@ func OpenWithMaxReadConns(path string, maxRead int) (*DB, error) {
 		_ = d.Close()
 		return nil, err
 	}
+	if err := d.EnsureShortIDs(context.Background()); err != nil {
+		_ = d.Close()
+		return nil, err
+	}
 	return d, nil
 }
 

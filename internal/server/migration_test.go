@@ -120,17 +120,18 @@ func TestSiteDomainMigrationNewOriginBadgeAndRebuild(t *testing.T) {
 	}, "---\ntitle: Migrated Post\n---\n\n新域名发布文章。", "<article><p>新域名发布文章。</p></article>"); err != nil {
 		t.Fatalf("write new-origin article: %v", err)
 	}
-	if _, err := metaDB.UpsertArticle(ctx, meta.Article{
+	newArt, err := metaDB.UpsertArticle(ctx, meta.Article{
 		ID: newID, SiteID: origSite.ID, OriginalURL: "https://new-blog.example.net/2", CanonicalURL: "https://new-blog.example.net/2",
 		URLHash: "new00223", Title: "Migrated Post", ArchiveStatus: "archived", VaultRelPath: newRel,
 		SourceHost: "new-blog.example.net", IsNewOrigin: true,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("upsert new-origin article: %v", err)
 	}
 
 	// Filter site home by new_origin -> shows Migrated Post and hides Legacy Post.
 	siteRec := httptest.NewRecorder()
-	h.ServeHTTP(siteRec, httptest.NewRequest(http.MethodGet, "/sites/"+origSite.ID+"?filter=new_origin", nil))
+	h.ServeHTTP(siteRec, httptest.NewRequest(http.MethodGet, "/sites/"+origSite.PublicID()+"?filter=new_origin", nil))
 	if siteRec.Code != http.StatusOK || !strings.Contains(siteRec.Body.String(), "Migrated Post") || strings.Contains(siteRec.Body.String(), "Legacy Post") {
 		t.Fatalf("new_origin filter mismatch: code=%d", siteRec.Code)
 	}
@@ -140,7 +141,7 @@ func TestSiteDomainMigrationNewOriginBadgeAndRebuild(t *testing.T) {
 
 	// Article page shows 新地址 badge.
 	artRec := httptest.NewRecorder()
-	h.ServeHTTP(artRec, httptest.NewRequest(http.MethodGet, "/articles/"+newID, nil))
+	h.ServeHTTP(artRec, httptest.NewRequest(http.MethodGet, "/articles/"+newArt.PublicID(), nil))
 	if artRec.Code != http.StatusOK || !strings.Contains(artRec.Body.String(), "新地址") {
 		t.Fatalf("expected 新地址 badge on article.html: %d", artRec.Code)
 	}

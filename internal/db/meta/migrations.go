@@ -386,4 +386,14 @@ CREATE INDEX IF NOT EXISTS idx_articles_new_origin
 	ON articles(site_id, is_new_origin) WHERE is_new_origin = 1;
 `,
 	},
+	{
+		version: 13,
+		sql: `
+-- Unique 10-character lowercase Hex short IDs for clean, non-colliding public URLs.
+ALTER TABLE sites ADD COLUMN short_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE articles ADD COLUMN short_id TEXT NOT NULL DEFAULT '';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_sites_short_id ON sites(short_id) WHERE short_id != '';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_articles_short_id ON articles(short_id) WHERE short_id != '';
+`,
+	},
 }

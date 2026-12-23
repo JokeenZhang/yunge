@@ -264,11 +264,11 @@
     <div style="border:1px solid var(--border); border-radius:8px; padding:12px;">
       <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px; flex-wrap:wrap;">
         <div>
-          <a href="/sites/{{.ID}}" style="font-weight:600; color:var(--accent);">{{.Title}}</a>
+          <a href="/sites/{{.PublicID}}" style="font-weight:600; color:var(--accent);">{{.Title}}</a>
           <span class="muted" style="font-size:12px; margin-left:6px;">{{.Host}}{{if .PreviousHosts}}（曾用：{{joinCSV .PreviousHosts}}）{{end}} · {{.TotalArticleCount}} 篇</span>
         </div>
         <div style="display:flex; gap:6px; align-items:center;">
-          <a class="btn btn-sm" href="/sites/{{.ID}}">查看文章</a>
+          <a class="btn btn-sm" href="/sites/{{.PublicID}}">查看文章</a>
           {{if eq .TotalArticleCount 0}}
           <form method="post" action="/manage/sites/{{.ID}}/delete" onsubmit="return confirm('确认删除这个 0 篇内容的空站点？');">
             <button type="submit" class="btn btn-sm btn-danger">删除空站</button>

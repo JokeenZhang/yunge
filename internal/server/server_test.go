@@ -247,7 +247,7 @@ func TestAuthHealthzAndAPI(t *testing.T) {
 	}
 
 	// Reader HTML renders TOC and has zero external CDN links.
-	uiReq := httptest.NewRequest(http.MethodGet, "/articles/"+art.ID, nil)
+	uiReq := httptest.NewRequest(http.MethodGet, "/articles/"+art.PublicID(), nil)
 	uiReq.Header.Set("Authorization", "Bearer secret-token-123")
 	uiRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(uiRec, uiReq)
@@ -262,7 +262,7 @@ func TestAuthHealthzAndAPI(t *testing.T) {
 	}
 
 	// Blogger dedicated home page renders cleanly.
-	siteReq := httptest.NewRequest(http.MethodGet, "/sites/"+site.ID, nil)
+	siteReq := httptest.NewRequest(http.MethodGet, "/sites/"+site.PublicID(), nil)
 	siteReq.Header.Set("Authorization", "Bearer secret-token-123")
 	siteRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(siteRec, siteReq)
@@ -579,22 +579,21 @@ func TestJobsPaginationAndStatusFilterHTTP(t *testing.T) {
 			t.Fatalf("seed site article %d: %v", i, err)
 		}
 	}
-	siteReq := httptest.NewRequest(http.MethodGet, "/sites/"+site.ID, nil)
+	siteReq := httptest.NewRequest(http.MethodGet, "/sites/"+site.PublicID(), nil)
 	siteRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(siteRec, siteReq)
 	siteBody := siteRec.Body.String()
 	if siteRec.Code != http.StatusOK || !strings.Contains(siteBody, "2024 (55)") || !strings.Contains(siteBody, "2025 (1)") || !strings.Contains(siteBody, `title="下一页"`) {
 		t.Fatalf("GET /sites/{id} missing year tabs or pagination")
 	}
-	wantBack := "?back=%2fsites%2f" + site.ID
-	if !strings.Contains(siteBody, wantBack) || strings.Contains(strings.ToLower(siteBody), "%252fsites%252f") {
-		t.Fatalf("expected single-encoded back query %q without double-encoding on /sites/{id}", wantBack)
+	if strings.Contains(siteBody, "?back=") {
+		t.Fatalf("expected no ?back= query parameter on /sites/%s", site.PublicID())
 	}
-	artBackReq := httptest.NewRequest(http.MethodGet, "/articles/"+keptArt.ID+wantBack, nil)
+	artBackReq := httptest.NewRequest(http.MethodGet, "/articles/"+keptArt.PublicID(), nil)
 	artBackRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(artBackRec, artBackReq)
-	if artBackRec.Code != http.StatusOK || !strings.Contains(artBackRec.Body.String(), `href="/sites/`+site.ID+`"`) {
-		t.Fatalf("expected article back button to preserve /sites/%s", site.ID)
+	if artBackRec.Code != http.StatusOK || !strings.Contains(artBackRec.Body.String(), `id="reader-back-btn"`) || !strings.Contains(artBackRec.Body.String(), `href="/sites/`+site.PublicID()+`"`) {
+		t.Fatalf("expected article fallback back button to point to /sites/%s", site.PublicID())
 	}
 }
 
@@ -827,7 +826,7 @@ func TestHardeningBoundariesAndSiteScopedSearch(t *testing.T) {
 	_ = searchDB.Upsert(ctx, search.Document{ArticleID: artA24.ID, SiteHost: "github.com", Title: artA24.Title, BodyText: "Compose older notes"})
 	_ = searchDB.Upsert(ctx, search.Document{ArticleID: artB25.ID, SiteHost: "github.com", Title: artB25.Title, BodyText: "Compose from repo B"})
 
-	siteSearchReq := httptest.NewRequest(http.MethodGet, "/sites/"+repoA.ID+"?q=Compose", nil)
+	siteSearchReq := httptest.NewRequest(http.MethodGet, "/sites/"+repoA.PublicID()+"?q=Compose", nil)
 	siteSearchRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(siteSearchRec, siteSearchReq)
 	body := siteSearchRec.Body.String()
@@ -835,7 +834,7 @@ func TestHardeningBoundariesAndSiteScopedSearch(t *testing.T) {
 		t.Fatalf("cross-repo FTS leak or missing hit on /sites/{id}?q=Compose")
 	}
 
-	siteYearSearchReq := httptest.NewRequest(http.MethodGet, "/sites/"+repoA.ID+"?q=Compose&year=2025", nil)
+	siteYearSearchReq := httptest.NewRequest(http.MethodGet, "/sites/"+repoA.PublicID()+"?q=Compose&year=2025", nil)
 	siteYearSearchRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(siteYearSearchRec, siteYearSearchReq)
 	yrBody := siteYearSearchRec.Body.String()
@@ -954,7 +953,7 @@ func TestMultiViewCoversAndFullLibraryInternalLinks(t *testing.T) {
 	}
 
 	// Blogger home page renders view switcher, cover thumbnail, and excerpt container.
-	siteReq := httptest.NewRequest(http.MethodGet, "/sites/"+siteA.ID, nil)
+	siteReq := httptest.NewRequest(http.MethodGet, "/sites/"+siteA.PublicID(), nil)
 	siteRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(siteRec, siteReq)
 	siteBody := siteRec.Body.String()
@@ -966,7 +965,7 @@ func TestMultiViewCoversAndFullLibraryInternalLinks(t *testing.T) {
 
 	// Article reader rewrites cross-site archived link (with trailing-slash normalization + #fragment)
 	// and renders the live toggle with match count.
-	artReq := httptest.NewRequest(http.MethodGet, "/articles/"+artA.ID+"?back=%2F%3Fview%3Dall", nil)
+	artReq := httptest.NewRequest(http.MethodGet, "/articles/"+artA.PublicID(), nil)
 	artRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(artRec, artReq)
 	artBody := artRec.Body.String()
@@ -974,7 +973,7 @@ func TestMultiViewCoversAndFullLibraryInternalLinks(t *testing.T) {
 		`id="internal-links-toggle"`,
 		`本篇已关联 1 处已归档文章`,
 		`data-internal-link="1"`,
-		`/articles/` + artB.ID + `?back=%2F%3Fview%3Dall#details`,
+		`/articles/` + artB.PublicID() + `#details`,
 		`data-original-href="https://siteb.example.com/posts/target-post#details"`,
 		`href="https://outside.example.org/page" target="_blank" rel="noopener noreferrer"`,
 	} {
@@ -987,7 +986,7 @@ func TestMultiViewCoversAndFullLibraryInternalLinks(t *testing.T) {
 	cleanReq := httptest.NewRequest(http.MethodGet, "/vault/clean/"+artA.ID+"/a/b/clean.html", nil)
 	cleanRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(cleanRec, cleanReq)
-	if !strings.Contains(cleanRec.Body.String(), `https://siteb.example.com/posts/target-post#details`) || strings.Contains(cleanRec.Body.String(), `/articles/`+artB.ID) {
+	if !strings.Contains(cleanRec.Body.String(), `https://siteb.example.com/posts/target-post#details`) || strings.Contains(cleanRec.Body.String(), `/articles/`+artB.PublicID()) {
 		t.Fatalf("clean.html must stay unmodified, got: %s", cleanRec.Body.String())
 	}
 	diskMD, err := os.ReadFile(filepath.Join(vaultDir, filepath.FromSlash(relDirA), "article.md"))
@@ -1228,9 +1227,9 @@ func TestArticleRevisionsAPIAndHistoryUI(t *testing.T) {
 
 	// Reader, home, and site pages surface revision count badge & history entry.
 	artRec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(artRec, httptest.NewRequest(http.MethodGet, "/articles/"+art.ID, nil))
+	srv.Handler().ServeHTTP(artRec, httptest.NewRequest(http.MethodGet, "/articles/"+art.PublicID(), nil))
 	artBody := artRec.Body.String()
-	for _, want := range []string{"历史版本 (1)", `data-ajax-watch="` + art.ID + `"`, "/articles/" + art.ID + "/watch-check"} {
+	for _, want := range []string{"历史版本 (1)", `data-ajax-watch="` + art.ID + `"`, "/articles/" + art.PublicID() + "/watch-check"} {
 		if !strings.Contains(artBody, want) {
 			t.Fatalf("GET /articles/{id} missing %q", want)
 		}
@@ -1241,7 +1240,7 @@ func TestArticleRevisionsAPIAndHistoryUI(t *testing.T) {
 		t.Fatalf("GET / missing revision badge")
 	}
 	siteRec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(siteRec, httptest.NewRequest(http.MethodGet, "/sites/"+site.ID, nil))
+	srv.Handler().ServeHTTP(siteRec, httptest.NewRequest(http.MethodGet, "/sites/"+site.PublicID(), nil))
 	if !strings.Contains(siteRec.Body.String(), "1 版历史") {
 		t.Fatalf("GET /sites/{id} missing revision badge")
 	}
@@ -1255,7 +1254,7 @@ func TestArticleRevisionsAPIAndHistoryUI(t *testing.T) {
 
 	// History workbench renders escaped diff content (no raw <script> injection) and all 3 modes.
 	histRec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(histRec, httptest.NewRequest(http.MethodGet, "/articles/"+art.ID+"/history?from=1&to=current&mode=side", nil))
+	srv.Handler().ServeHTTP(histRec, httptest.NewRequest(http.MethodGet, "/articles/"+art.PublicID()+"/history?from=1&to=current&mode=side", nil))
 	histBody := histRec.Body.String()
 	if histRec.Code != http.StatusOK {
 		t.Fatalf("GET /articles/{id}/history status=%d", histRec.Code)
@@ -1614,7 +1613,7 @@ func TestGlobalSearchAPIAndUI(t *testing.T) {
 	if authorUIRec.Code != http.StatusOK || !strings.Contains(authorUIRec.Body.String(), "作者：Ferris") {
 		t.Fatalf("/?author=Ferris unexpected status=%d", authorUIRec.Code)
 	}
-	artUIReq := httptest.NewRequest(http.MethodGet, "/articles/"+art.ID, nil)
+	artUIReq := httptest.NewRequest(http.MethodGet, "/articles/"+art.PublicID(), nil)
 	artUIReq.AddCookie(cookie)
 	artUIRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(artUIRec, artUIReq)
@@ -1837,12 +1836,12 @@ func TestGzipStaticCachingAndLegacySearch(t *testing.T) {
 	if uiHomeRec.Code != http.StatusOK || !strings.Contains(uiHomeRec.Body.String(), "Perf Two Stage Search") || !strings.Contains(uiHomeRec.Body.String(), "<mark>") {
 		t.Fatalf("unexpected /?q=perfsearch response: code=%d", uiHomeRec.Code)
 	}
-	uiSiteSearch := httptest.NewRequest(http.MethodGet, "/sites/"+site.ID+"?q=perfsearch", nil)
+	uiSiteSearch := httptest.NewRequest(http.MethodGet, "/sites/"+site.PublicID()+"?q=perfsearch", nil)
 	uiSiteSearch.AddCookie(cookie)
 	uiSiteRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(uiSiteRec, uiSiteSearch)
 	if uiSiteRec.Code != http.StatusOK || !strings.Contains(uiSiteRec.Body.String(), "Perf Two Stage Search") {
-		t.Fatalf("unexpected /sites/%s?q=perfsearch response: code=%d", site.ID, uiSiteRec.Code)
+		t.Fatalf("unexpected /sites/%s?q=perfsearch response: code=%d", site.PublicID(), uiSiteRec.Code)
 	}
 }
 
@@ -1935,7 +1934,7 @@ func TestQueuePauseAndUIExperienceOptimizations(t *testing.T) {
 	}, "---\ntitle: UX Post\n---\n\n正文内容。\n", "<p>正文内容。</p>"); err != nil {
 		t.Fatalf("write article: %v", err)
 	}
-	if _, err := metaDB.UpsertArticle(ctx, meta.Article{
+	art, err := metaDB.UpsertArticle(ctx, meta.Article{
 		ID:            artID,
 		SiteID:        site.ID,
 		OriginalURL:   "https://ux.example.com/p1",
@@ -1945,7 +1944,8 @@ func TestQueuePauseAndUIExperienceOptimizations(t *testing.T) {
 		ArchiveStatus: "needs_manual",
 		CaptureEngine: "static",
 		VaultRelPath:  relDir,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("upsert article: %v", err)
 	}
 
@@ -1981,19 +1981,19 @@ func TestQueuePauseAndUIExperienceOptimizations(t *testing.T) {
 
 	// Site home page and article page omit unread filters/buttons.
 	siteRec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(siteRec, httptest.NewRequest(http.MethodGet, "/sites/"+site.ID, nil))
+	srv.Handler().ServeHTTP(siteRec, httptest.NewRequest(http.MethodGet, "/sites/"+site.PublicID(), nil))
 	if strings.Contains(siteRec.Body.String(), "仅看未读") || strings.Contains(siteRec.Body.String(), "data-ajax-read=") {
 		t.Fatalf("/sites/{id} still contains unread controls")
 	}
 	artRec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(artRec, httptest.NewRequest(http.MethodGet, "/articles/"+artID, nil))
+	srv.Handler().ServeHTTP(artRec, httptest.NewRequest(http.MethodGet, "/articles/"+art.PublicID(), nil))
 	if strings.Contains(artRec.Body.String(), "阅读状态") || strings.Contains(artRec.Body.String(), "data-ajax-read-set=") {
 		t.Fatalf("/articles/{id} still contains read_status controls")
 	}
 
 	// O6: empty history page explains current archived version (HEAD) and offers watch-check button.
 	histRec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(histRec, httptest.NewRequest(http.MethodGet, "/articles/"+artID+"/history", nil))
+	srv.Handler().ServeHTTP(histRec, httptest.NewRequest(http.MethodGet, "/articles/"+art.PublicID()+"/history", nil))
 	histBody := histRec.Body.String()
 	if histRec.Code != http.StatusOK || !strings.Contains(histBody, "当前版（初始归档版）") || !strings.Contains(histBody, "立即检测正文变更") {
 		t.Fatalf("unexpected empty history page: code=%d", histRec.Code)

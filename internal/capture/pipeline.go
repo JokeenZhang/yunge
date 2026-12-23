@@ -426,8 +426,13 @@ func (p *Pipeline) processAndStore(
 	}
 	sourceHost := strings.ToLower(strings.TrimSpace(host))
 
+	shortID := existing.ShortID
+	if shortID == "" {
+		shortID = meta.DeriveShortID(urlHash, 0)
+	}
 	am := vault.ArticleMeta{
 		ID:            artID,
+		ShortID:       shortID,
 		SiteKey:       site.SiteKey,
 		SiteHost:      site.Host,
 		SiteTitle:     site.Title,
@@ -507,6 +512,7 @@ func (p *Pipeline) processAndStore(
 
 	saved, err := p.metaDB.UpsertArticle(ctx, meta.Article{
 		ID:                  artID,
+		ShortID:             shortID,
 		SiteID:              site.ID,
 		OriginalURL:         rawURL,
 		CanonicalURL:        canonURL,
@@ -578,8 +584,8 @@ func (p *Pipeline) processAndStore(
 		)
 	}
 
-	// If a concurrent manual triage lock won inside UpsertArticle or revision metadata updated, sync disk meta.json.
-	if revisionCreated || (saved.TriageSource == "manual" && (saved.TriageSource != am.TriageSource || saved.TriageStatus != am.TriageStatus)) {
+	// If a concurrent manual triage lock won, revision metadata updated, or short_id resolved a collision, sync disk meta.json.
+	if revisionCreated || (saved.ShortID != "" && saved.ShortID != am.ShortID) || (saved.TriageSource == "manual" && (saved.TriageSource != am.TriageSource || saved.TriageStatus != am.TriageStatus)) {
 		if syncErr := vault.SyncArticleMeta(p.vaultDir, saved); syncErr != nil {
 			p.logger.Warn("failed syncing updated article metadata to meta.json", "article_id", saved.ID, "err", syncErr)
 		}
@@ -843,6 +849,7 @@ func (p *Pipeline) RestoreRevision(ctx context.Context, articleID string, revNo 
 	}
 	am := vault.ArticleMeta{
 		ID:            art.ID,
+		ShortID:       art.ShortID,
 		SiteKey:       site.SiteKey,
 		SiteHost:      site.Host,
 		SiteTitle:     site.Title,

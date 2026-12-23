@@ -124,6 +124,7 @@ func RebuildIndex(ctx context.Context, vaultDir string, metaDB *meta.DB, searchD
 			}
 			site := meta.Site{
 				ID:                sm.ID,
+				ShortID:           sm.ShortID,
 				SiteKey:           sm.SiteKey,
 				Host:              sm.Host,
 				GroupID:           groupID,
@@ -221,6 +222,7 @@ func RebuildIndex(ctx context.Context, vaultDir string, metaDB *meta.DB, searchD
 
 			art, err := metaDB.UpsertArticle(ctx, meta.Article{
 				ID:             am.ID,
+				ShortID:        am.ShortID,
 				SiteID:         siteID,
 				OriginalURL:    am.OriginalURL,
 				CanonicalURL:   am.CanonicalURL,
@@ -416,6 +418,7 @@ func RebuildIndex(ctx context.Context, vaultDir string, metaDB *meta.DB, searchD
 				}
 				art, err := metaDB.UpsertArticle(ctx, meta.Article{
 					ID:             am.ID,
+					ShortID:        am.ShortID,
 					SiteID:         siteID,
 					OriginalURL:    am.OriginalURL,
 					CanonicalURL:   am.CanonicalURL,
@@ -538,6 +541,9 @@ func RebuildIndex(ctx context.Context, vaultDir string, metaDB *meta.DB, searchD
 		}
 	}
 
+	if err := metaDB.EnsureShortIDs(ctx); err != nil {
+		return stats, fmt.Errorf("ensure short_ids after rebuild: %w", err)
+	}
 	logger.Info("rebuild-index completed",
 		"groups", stats.Groups,
 		"sites", stats.Sites,

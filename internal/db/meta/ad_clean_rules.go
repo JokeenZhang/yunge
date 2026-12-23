@@ -156,6 +156,9 @@ func (d *DB) GetAdCleanRule(ctx context.Context, id string) (AdCleanRule, error)
 
 // SetArticleAdCleanEnabled explicitly persists an article's ad_clean_enabled flag (used by rebuild-index).
 func (d *DB) SetArticleAdCleanEnabled(ctx context.Context, articleID string, enabled bool) error {
+	if resolved, err := d.ResolveArticleID(ctx, articleID); err == nil {
+		articleID = resolved
+	}
 	_, err := d.write.ExecContext(
 		ctx,
 		`UPDATE articles SET ad_clean_enabled = ? WHERE id = ?`,

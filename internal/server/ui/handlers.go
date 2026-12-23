@@ -479,7 +479,6 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 		nextURL = "/?" + np.Encode()
 	}
 	pageItems := buildPageNav(pageNum, totalPages, buildListURL)
-	currentURL := buildListURL(pageNum)
 
 	buildSortURL := func(target string) string {
 		sp := r.URL.Query()
@@ -541,7 +540,6 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 		"PrevPageURL":      buildListURL(pageNum - 1),
 		"NextURL":          nextURL,
 		"LastPageURL":      buildListURL(totalPages),
-		"BackQuery":        currentURL,
 		"SortBy":           sortBy,
 		"SortArchivedURL":  buildSortURL("archived"),
 		"SortPublishedURL": buildSortURL("published"),
@@ -563,6 +561,17 @@ func (h *Handler) SiteHomePage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
+	if site.ShortID != "" && id != site.ShortID {
+		params := r.URL.Query()
+		params.Del("back")
+		target := "/sites/" + site.ShortID
+		if enc := params.Encode(); enc != "" {
+			target += "?" + enc
+		}
+		http.Redirect(w, r, target, http.StatusMovedPermanently)
+		return
+	}
+	pubSiteID := site.PublicID()
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	filter := strings.TrimSpace(r.URL.Query().Get("filter"))
 	year := strings.TrimSpace(r.URL.Query().Get("year"))
@@ -665,16 +674,15 @@ func (h *Handler) SiteHomePage(w http.ResponseWriter, r *http.Request) {
 			params.Del("page")
 		}
 		if enc := params.Encode(); enc != "" {
-			return "/sites/" + site.ID + "?" + enc
+			return "/sites/" + pubSiteID + "?" + enc
 		}
-		return "/sites/" + site.ID
+		return "/sites/" + pubSiteID
 	}
 	pageItems := buildPageNav(page.Page, page.TotalPages, buildSiteURL)
-	currentURL := buildSiteURL(page.Page)
 	clearParams := r.URL.Query()
 	clearParams.Del("q")
 	clearParams.Del("page")
-	clearSearchURL := "/sites/" + site.ID
+	clearSearchURL := "/sites/" + pubSiteID
 	if enc := clearParams.Encode(); enc != "" {
 		clearSearchURL += "?" + enc
 	}
@@ -701,9 +709,9 @@ func (h *Handler) SiteHomePage(w http.ResponseWriter, r *http.Request) {
 			params.Set("limit", strconv.Itoa(limit))
 		}
 		if enc := params.Encode(); enc != "" {
-			return "/sites/" + site.ID + "?" + enc
+			return "/sites/" + pubSiteID + "?" + enc
 		}
-		return "/sites/" + site.ID
+		return "/sites/" + pubSiteID
 	}
 	yearTabs := make([]SiteYearTab, 0, len(yearCounts))
 	for _, yc := range yearCounts {
@@ -755,7 +763,6 @@ func (h *Handler) SiteHomePage(w http.ResponseWriter, r *http.Request) {
 		"PrevPageURL":    buildSiteURL(page.Page - 1),
 		"NextURL":        buildSiteURL(page.Page + 1),
 		"LastPageURL":    buildSiteURL(page.TotalPages),
-		"BackQuery":      currentURL,
 		"SearchQ":        q,
 		"ClearSearchURL": clearSearchURL,
 		"Filter":         filter,
@@ -773,13 +780,13 @@ func (h *Handler) SiteSyncSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 	job, err := h.scheduler.Enqueue(r.Context(), "discover_site", site.BaseURL, site.ID, "", queue.PrioritySiteHarvest)
 	if err != nil {
-		http.Redirect(w, r, "/sites/"+id+"?msg="+urlQueryEscape("触发同步失败："+err.Error()), http.StatusSeeOther)
+		http.Redirect(w, r, "/sites/"+site.PublicID()+"?msg="+urlQueryEscape("触发同步失败："+err.Error()), http.StatusSeeOther)
 		return
 	}
 	if h.runner != nil {
 		h.runner.NotifyJob()
 	}
-	http.Redirect(w, r, "/sites/"+id+"?msg="+urlQueryEscape(fmt.Sprintf("已加入增量发现任务 #%d", job.ID)), http.StatusSeeOther)
+	http.Redirect(w, r, "/sites/"+site.PublicID()+"?msg="+urlQueryEscape(fmt.Sprintf("已加入增量发现任务 #%d", job.ID)), http.StatusSeeOther)
 }
 
 // DiscoverPage renders the Dry-Run whole-site or GitHub repo discovery wizard.
@@ -926,7 +933,11 @@ func (h *Handler) DiscoverCommitSubmit(w http.ResponseWriter, r *http.Request) {
 	if h.runner != nil && res.EnqueuedCount > 0 {
 		h.runner.NotifyAllJobs()
 	}
-	http.Redirect(w, r, "/sites/"+res.SiteID+"?msg="+urlQueryEscape(fmt.Sprintf("已批量入队 %d 篇文章（跳过 %d）", res.EnqueuedCount, res.SkippedCount)), http.StatusSeeOther)
+	siteID := res.SiteID
+	if site, gErr := h.metaDB.GetSite(r.Context(), res.SiteID); gErr == nil {
+		siteID = site.PublicID()
+	}
+	http.Redirect(w, r, "/sites/"+siteID+"?msg="+urlQueryEscape(fmt.Sprintf("已批量入队 %d 篇文章（跳过 %d）", res.EnqueuedCount, res.SkippedCount)), http.StatusSeeOther)
 }
 
 // ImportPage renders the Netscape bookmarks.html and Linkding import UI.
@@ -1110,7 +1121,14 @@ func (h *Handler) ArticlePage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	backURL := safeBackURL(r.URL.Query().Get("back"), "/")
+	if art.ShortID != "" && id != art.ShortID {
+		target := "/articles/" + art.ShortID
+		if msg := strings.TrimSpace(r.URL.Query().Get("msg")); msg != "" {
+			target += "?msg=" + urlQueryEscape(msg)
+		}
+		http.Redirect(w, r, target, http.StatusMovedPermanently)
+		return
+	}
 
 	rawMD, err := vault.ReadArticleFile(h.vaultDir, art.VaultRelPath, "article.md")
 	if err != nil {
@@ -1119,7 +1137,6 @@ func (h *Handler) ArticlePage(w http.ResponseWriter, r *http.Request) {
 	renderRes, err := RenderMarkdownWithOptions(string(rawMD), RenderOptions{
 		ArticleID:    art.ID,
 		ArticleTitle: art.Title,
-		BackQuery:    backURL,
 		ResolveLinks: func(hashes []string) map[string]ArticleLinkTarget {
 			found, lErr := h.metaDB.LookupArticleLinksByURLHashes(ctx, hashes)
 			if lErr != nil {
@@ -1128,7 +1145,7 @@ func (h *Handler) ArticlePage(w http.ResponseWriter, r *http.Request) {
 			}
 			out := make(map[string]ArticleLinkTarget, len(found))
 			for hash, target := range found {
-				out[hash] = ArticleLinkTarget{ID: target.ID, Title: target.Title}
+				out[hash] = ArticleLinkTarget{ID: target.ID, ShortID: target.ShortID, Title: target.Title}
 			}
 			return out
 		},
@@ -1150,23 +1167,18 @@ func (h *Handler) ArticlePage(w http.ResponseWriter, r *http.Request) {
 		h.logger.Warn("list collections for article sidebar failed", "err", err)
 	}
 	siteWatchEnabled := false
+	fallbackBackURL := "/"
+	sameSite := false
+	sortBy := "archived"
 	if site, sErr := h.metaDB.GetSite(ctx, art.SiteID); sErr == nil {
 		siteWatchEnabled = site.WatchEnabled
-	} else {
-		h.logger.Warn("load site for watch hint failed", "site_id", art.SiteID, "err", sErr)
-	}
-	sameSite := strings.HasPrefix(backURL, "/sites/")
-	sortBy := "archived"
-	if bu, bErr := url.Parse(backURL); bErr == nil {
-		bq := bu.Query()
-		if bq.Get("site_id") != "" {
+		if site.Mode == "tracked" {
+			fallbackBackURL = "/sites/" + site.PublicID()
 			sameSite = true
-		}
-		if sameSite || bq.Get("sort") == "published" {
 			sortBy = "published"
 		}
-	} else if sameSite {
-		sortBy = "published"
+	} else {
+		h.logger.Warn("load site for watch hint failed", "site_id", art.SiteID, "err", sErr)
 	}
 	prevArt, nextArt, adjErr := h.metaDB.GetAdjacentArticles(ctx, art, sameSite, sortBy)
 	if adjErr != nil {
@@ -1201,18 +1213,17 @@ func (h *Handler) ArticlePage(w http.ResponseWriter, r *http.Request) {
 		"BodyHTML":             bodyHTML,
 		"AdCleanGlobalEnabled": adCleanGlobalEnabled,
 		"AdCleanRemoved":       adCleanRemoved,
-		"NoteHTML":          noteHTML,
-		"TOC":               renderRes.TOC,
-		"InternalLinkCount": renderRes.InternalLinkCount,
-		"CleanURL":          "/vault/clean/" + art.ID + "/a/b/clean.html",
-		"Collections":       allCols,
-		"SiteWatchEnabled":  siteWatchEnabled,
-		"RendererEnabled":   h.pipeline != nil && h.pipeline.RendererEnabled(),
-		"BackURL":           backURL,
-		"BackQuery":         backURL,
-		"PrevArticle":       prevArt,
-		"NextArticle":       nextArt,
-		"Flash":             strings.TrimSpace(r.URL.Query().Get("msg")),
+		"NoteHTML":             noteHTML,
+		"TOC":                  renderRes.TOC,
+		"InternalLinkCount":    renderRes.InternalLinkCount,
+		"CleanURL":             "/vault/clean/" + art.ID + "/a/b/clean.html",
+		"Collections":          allCols,
+		"SiteWatchEnabled":     siteWatchEnabled,
+		"RendererEnabled":      h.pipeline != nil && h.pipeline.RendererEnabled(),
+		"FallbackBackURL":      fallbackBackURL,
+		"PrevArticle":          prevArt,
+		"NextArticle":          nextArt,
+		"Flash":                strings.TrimSpace(r.URL.Query().Get("msg")),
 	})
 }
 
@@ -1244,13 +1255,13 @@ func (h *Handler) RecaptureSubmit(w http.ResponseWriter, r *http.Request) {
 		label = "已加入 L2 浏览器重抓队列"
 	}
 	if _, err := h.scheduler.Enqueue(r.Context(), jobType, art.CanonicalURL, art.SiteID, art.ID, queue.PriorityManual); err != nil {
-		http.Redirect(w, r, "/articles/"+id+"?msg="+urlQueryEscape("重抓入队失败："+err.Error()), http.StatusSeeOther)
+		http.Redirect(w, r, "/articles/"+art.PublicID()+"?msg="+urlQueryEscape("重抓入队失败："+err.Error()), http.StatusSeeOther)
 		return
 	}
 	if h.runner != nil {
 		h.runner.NotifyJob()
 	}
-	http.Redirect(w, r, "/articles/"+id+"?msg="+urlQueryEscape(label), http.StatusSeeOther)
+	http.Redirect(w, r, "/articles/"+art.PublicID()+"?msg="+urlQueryEscape(label), http.StatusSeeOther)
 }
 
 // CheckOriginSubmit handles POST /articles/{id}/check-origin from the reader page.
@@ -1266,7 +1277,7 @@ func (h *Handler) CheckOriginSubmit(w http.ResponseWriter, r *http.Request) {
 	if updated, gErr := h.metaDB.GetArticle(r.Context(), art.ID); gErr == nil {
 		_ = vault.SyncArticleMeta(h.vaultDir, updated)
 	}
-	http.Redirect(w, r, "/articles/"+id+"?msg="+urlQueryEscape(fmt.Sprintf("原站检测结果：%s (HTTP %d)", status, code)), http.StatusSeeOther)
+	http.Redirect(w, r, "/articles/"+art.PublicID()+"?msg="+urlQueryEscape(fmt.Sprintf("原站检测结果：%s (HTTP %d)", status, code)), http.StatusSeeOther)
 }
 
 // ArticleUpdate handles POST /articles/{id}/update from the reader sidebar form.
@@ -1338,7 +1349,7 @@ func (h *Handler) ArticleUpdate(w http.ResponseWriter, r *http.Request) {
 			msg = "已关闭本篇广告净化并持久化记住"
 		}
 	}
-	http.Redirect(w, r, "/articles/"+id+"?msg="+urlQueryEscape(msg), http.StatusSeeOther)
+	http.Redirect(w, r, "/articles/"+updated.PublicID()+"?msg="+urlQueryEscape(msg), http.StatusSeeOther)
 }
 
 // JobsPage displays host progress summaries, status-aware smart ordering, filters, and numbered pagination.
@@ -1410,11 +1421,27 @@ func (h *Handler) JobsPage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	articlePublicIDs := make(map[string]string)
+	for _, j := range page.Items {
+		if j.Status != "done" || j.ArticleID == "" {
+			continue
+		}
+		if _, exists := articlePublicIDs[j.ArticleID]; exists {
+			continue
+		}
+		if art, aErr := h.metaDB.GetArticle(ctx, j.ArticleID); aErr == nil {
+			articlePublicIDs[j.ArticleID] = art.PublicID()
+		} else {
+			articlePublicIDs[j.ArticleID] = j.ArticleID
+		}
+	}
+
 	h.exec(w, "jobs.html", map[string]any{
-		"Title":           "抓取队列 · 芸阁",
-		"Sidebar":         sidebar,
-		"Jobs":            page.Items,
-		"Counts":          page.Counts,
+		"Title":            "抓取队列 · 芸阁",
+		"Sidebar":          sidebar,
+		"Jobs":             page.Items,
+		"ArticlePublicIDs": articlePublicIDs,
+		"Counts":           page.Counts,
 		"Hosts":           page.Hosts,
 		"ActiveHosts":     activeHosts,
 		"CompletedHosts":  completedHosts,
@@ -1674,6 +1701,9 @@ func (h *Handler) ArticleDeleteSubmit(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	_ = r.ParseForm()
 	back := safeBackURL(r.FormValue("return_to"), "/")
+	if strings.HasPrefix(back, "/articles/") {
+		back = "/"
+	}
 	art, err := h.metaDB.DeleteArticle(r.Context(), id)
 	if errors.Is(err, meta.ErrNotFound) {
 		http.Redirect(w, r, appendQueryMsg(back, "err", "文章不存在或已被删除"), http.StatusSeeOther)
@@ -1684,12 +1714,12 @@ func (h *Handler) ArticleDeleteSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if h.searchDB != nil {
-		if delErr := h.searchDB.Delete(r.Context(), id); delErr != nil {
-			h.logger.Warn("delete fts entry failed", "article_id", id, "err", delErr)
+		if delErr := h.searchDB.Delete(r.Context(), art.ID); delErr != nil {
+			h.logger.Warn("delete fts entry failed", "article_id", art.ID, "err", delErr)
 		}
 	}
 	if delErr := vault.DeleteArticleDir(h.vaultDir, art.VaultRelPath); delErr != nil {
-		h.logger.Warn("delete vault dir failed", "article_id", id, "path", art.VaultRelPath, "err", delErr)
+		h.logger.Warn("delete vault dir failed", "article_id", art.ID, "path", art.VaultRelPath, "err", delErr)
 	}
 	http.Redirect(w, r, appendQueryMsg(back, "msg", "已删除文章："+art.Title), http.StatusSeeOther)
 }
@@ -1813,10 +1843,20 @@ func (h *Handler) ExportOPMLSubmit(w http.ResponseWriter, r *http.Request) {
 // DeleteSiteSubmit handles POST /manage/sites/{id}/delete for empty sites only.
 func (h *Handler) DeleteSiteSubmit(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	site, err := h.metaDB.GetSite(r.Context(), id)
+	if errors.Is(err, meta.ErrNotFound) {
+		http.Redirect(w, r, "/manage?err="+urlQueryEscape("站点不存在"), http.StatusSeeOther)
+		return
+	}
+	if err != nil {
+		h.logger.Error("ui load site before delete failed", "site_id", id, "err", err)
+		http.Redirect(w, r, "/manage?err="+urlQueryEscape("删除站点失败：读取站点信息失败"), http.StatusSeeOther)
+		return
+	}
 	if h.scheduler != nil {
-		active, err := h.scheduler.CountActiveJobsForSite(r.Context(), id)
+		active, err := h.scheduler.CountActiveJobsForSite(r.Context(), site.ID)
 		if err != nil {
-			h.logger.Error("ui check active jobs before site delete failed", "site_id", id, "err", err)
+			h.logger.Error("ui check active jobs before site delete failed", "site_id", site.ID, "err", err)
 			http.Redirect(w, r, "/manage?err="+urlQueryEscape("删除站点失败：无法校验抓取队列状态"), http.StatusSeeOther)
 			return
 		}
@@ -1825,15 +1865,12 @@ func (h *Handler) DeleteSiteSubmit(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	site, gErr := h.metaDB.GetSite(r.Context(), id)
-	if err := h.metaDB.DeleteEmptySite(r.Context(), id); err != nil {
+	if err := h.metaDB.DeleteEmptySite(r.Context(), site.ID); err != nil {
 		http.Redirect(w, r, "/manage?err="+urlQueryEscape("删除站点失败："+err.Error()), http.StatusSeeOther)
 		return
 	}
-	if gErr == nil {
-		if delErr := vault.DeleteEmptySiteMeta(h.vaultDir, site.SiteKey); delErr != nil {
-			h.logger.Warn("delete empty site.json failed", "site_id", id, "site_key", site.SiteKey, "err", delErr)
-		}
+	if delErr := vault.DeleteEmptySiteMeta(h.vaultDir, site.SiteKey); delErr != nil {
+		h.logger.Warn("delete empty site.json failed", "site_id", site.ID, "site_key", site.SiteKey, "err", delErr)
 	}
 	http.Redirect(w, r, "/manage?msg="+urlQueryEscape("已删除空站点"), http.StatusSeeOther)
 }
@@ -2179,9 +2216,19 @@ func (h *Handler) ArticleHistoryPage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	revs, err := h.metaDB.ListArticleRevisions(ctx, id)
+	if art.ShortID != "" && id != art.ShortID {
+		params := r.URL.Query()
+		params.Del("back")
+		target := "/articles/" + art.ShortID + "/history"
+		if enc := params.Encode(); enc != "" {
+			target += "?" + enc
+		}
+		http.Redirect(w, r, target, http.StatusMovedPermanently)
+		return
+	}
+	revs, err := h.metaDB.ListArticleRevisions(ctx, art.ID)
 	if err != nil {
-		h.logger.Error("list revisions for history page failed", "article_id", id, "err", err)
+		h.logger.Error("list revisions for history page failed", "article_id", art.ID, "err", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
@@ -2192,7 +2239,7 @@ func (h *Handler) ArticleHistoryPage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	q := r.URL.Query()
-	backURL := safeBackURL(q.Get("back"), "/articles/"+art.ID)
+	backURL := "/articles/" + art.PublicID()
 	ignoreWS := q.Get("ignore_ws") == "1"
 	mode := strings.TrimSpace(q.Get("mode"))
 	if mode != "unified" && mode != "preview" {
@@ -2343,27 +2390,25 @@ func (h *Handler) DownloadRevisionMarkdown(w http.ResponseWriter, r *http.Reques
 // RestoreRevisionSubmit handles POST /articles/{id}/revisions/{rev_no}/restore.
 func (h *Handler) RestoreRevisionSubmit(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	_ = r.ParseForm()
-	backURL := safeBackURL(r.FormValue("back"), "")
-	backQ := ""
-	if backURL != "" {
-		backQ = "&back=" + urlQueryEscape(backURL)
+	pubID := id
+	if art, gErr := h.metaDB.GetArticle(r.Context(), id); gErr == nil {
+		pubID = art.PublicID()
 	}
 	revNo, err := strconv.Atoi(r.PathValue("rev_no"))
 	if err != nil || revNo <= 0 {
-		http.Redirect(w, r, "/articles/"+id+"/history?err="+urlQueryEscape("版本号无效")+backQ, http.StatusSeeOther)
+		http.Redirect(w, r, "/articles/"+pubID+"/history?err="+urlQueryEscape("版本号无效"), http.StatusSeeOther)
 		return
 	}
 	if h.pipeline == nil {
-		http.Redirect(w, r, "/articles/"+id+"/history?err="+urlQueryEscape("管线未初始化")+backQ, http.StatusSeeOther)
+		http.Redirect(w, r, "/articles/"+pubID+"/history?err="+urlQueryEscape("管线未初始化"), http.StatusSeeOther)
 		return
 	}
 	if _, err := h.pipeline.RestoreRevision(r.Context(), id, revNo); err != nil {
-		http.Redirect(w, r, "/articles/"+id+"/history?err="+urlQueryEscape("恢复失败："+err.Error())+backQ, http.StatusSeeOther)
+		http.Redirect(w, r, "/articles/"+pubID+"/history?err="+urlQueryEscape("恢复失败："+err.Error()), http.StatusSeeOther)
 		return
 	}
 	h.notifyFTS()
-	http.Redirect(w, r, "/articles/"+id+"/history?msg="+urlQueryEscape(fmt.Sprintf("已将当前版备份为新历史，并恢复版本 #%d", revNo))+backQ, http.StatusSeeOther)
+	http.Redirect(w, r, "/articles/"+pubID+"/history?msg="+urlQueryEscape(fmt.Sprintf("已将当前版备份为新历史，并恢复版本 #%d", revNo)), http.StatusSeeOther)
 }
 
 func (h *Handler) notifyFTS() {
@@ -2386,13 +2431,13 @@ func (h *Handler) WatchCheckSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, err := h.scheduler.Enqueue(r.Context(), "check_watch", art.CanonicalURL, art.SiteID, art.ID, queue.PriorityContentWatch); err != nil {
-		http.Redirect(w, r, "/articles/"+id+"?msg="+urlQueryEscape("入队变更检测失败："+err.Error()), http.StatusSeeOther)
+		http.Redirect(w, r, "/articles/"+art.PublicID()+"?msg="+urlQueryEscape("入队变更检测失败："+err.Error()), http.StatusSeeOther)
 		return
 	}
 	if h.runner != nil {
 		h.runner.NotifyJob()
 	}
-	http.Redirect(w, r, "/articles/"+id+"?msg="+urlQueryEscape("已加入正文变更检测队列"), http.StatusSeeOther)
+	http.Redirect(w, r, "/articles/"+art.PublicID()+"?msg="+urlQueryEscape("已加入正文变更检测队列"), http.StatusSeeOther)
 }
 
 func (h *Handler) buildSidebar(ctx context.Context, view, siteID, colID, tag string) (SidebarData, error) {
@@ -2587,7 +2632,6 @@ func (h *Handler) GlobalSearchPage(w http.ResponseWriter, r *http.Request) {
 		"PrevPageURL":         buildPageURL(res.Page - 1),
 		"NextURL":             buildPageURL(res.Page + 1),
 		"LastPageURL":         buildPageURL(res.TotalPages),
-		"BackQuery":           buildPageURL(res.Page),
 	})
 }
 

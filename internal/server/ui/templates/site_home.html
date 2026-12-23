@@ -7,7 +7,7 @@
   <div class="topbar" style="margin-bottom:8px;">
     <div style="display:flex; align-items:center; gap:10px;">
       {{if .Site.FaviconBlobSHA256}}
-      <img src="/api/v1/sites/{{.Site.ID}}/favicon" alt="" style="width:28px; height:28px; border-radius:6px;">
+      <img src="/api/v1/sites/{{.Site.PublicID}}/favicon" alt="" style="width:28px; height:28px; border-radius:6px;">
       {{end}}
       <div>
         <h2 style="margin:0; font-size:20px;">{{.Site.Title}}</h2>
@@ -20,15 +20,15 @@
       </div>
     </div>
     <div style="display:flex; gap:8px; flex-wrap:wrap;">
-      <form method="post" action="/sites/{{.Site.ID}}/sync">
+      <form method="post" action="/sites/{{.Site.PublicID}}/sync">
         <button type="submit" class="btn btn-sm btn-primary">增量检查新文章</button>
       </form>
-      <a class="btn btn-sm" href="/api/v1/sites/{{.Site.ID}}/export?format=zip">导出整站 ZIP</a>
+      <a class="btn btn-sm" href="/api/v1/sites/{{.Site.PublicID}}/export?format=zip">导出整站 ZIP</a>
       <a class="btn btn-sm" href="/manage">规则管理</a>
     </div>
   </div>
 
-  <form method="get" action="/sites/{{.Site.ID}}" style="display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; align-items:center;">
+  <form method="get" action="/sites/{{.Site.PublicID}}" style="display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; align-items:center;">
     <input type="text" name="q" value="{{.SearchQ}}" placeholder="在当前博主文章内搜索…" style="max-width:280px;">
     {{if .Filter}}<input type="hidden" name="filter" value="{{.Filter}}">{{end}}
     {{if .ActiveYear}}<input type="hidden" name="year" value="{{.ActiveYear}}">{{end}}
@@ -60,8 +60,8 @@
   {{end}}
   <details style="margin-top:10px; border-top:1px solid var(--border); padding-top:8px;">
     <summary class="muted" style="cursor:pointer; font-size:12px;">更换域名 / 迁移结构（保留历史文章与目录）</summary>
-    <form method="post" action="/manage/sites/{{.Site.ID}}/migrate" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:8px; margin-top:8px; align-items:end;">
-      <input type="hidden" name="return_to" value="/sites/{{.Site.ID}}">
+    <form method="post" action="/manage/sites/{{.Site.PublicID}}/migrate" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:8px; margin-top:8px; align-items:end;">
+      <input type="hidden" name="return_to" value="/sites/{{.Site.PublicID}}">
       <div>
         <div class="nav-label" style="padding:0 0 3px;">新站点根地址</div>
         <input type="url" name="new_base_url" value="{{.Site.BaseURL}}" placeholder="https://new-blog.example.com" required>
@@ -96,7 +96,7 @@
     {{range .Articles}}
     {{$cover := index $.CoverMap .ID}}
     <div class="article-row" data-article-row="{{.ID}}">
-      <a class="article-link" href="/articles/{{.ID}}?back={{$.BackQuery}}">
+      <a class="article-link" href="/articles/{{.PublicID}}">
         {{if $cover}}
         <div class="article-cover-wrap"><img class="article-cover" src="{{$cover}}" alt="" loading="lazy"></div>
         {{end}}
@@ -165,7 +165,7 @@
     <a class="btn btn-sm" href="{{.LastPageURL}}">末页</a>
     {{end}}
   </div>
-  <form method="get" action="/sites/{{.Site.ID}}" class="page-jump">
+  <form method="get" action="/sites/{{.Site.PublicID}}" class="page-jump">
     {{if .SearchQ}}<input type="hidden" name="q" value="{{.SearchQ}}">{{end}}
     {{if .Filter}}<input type="hidden" name="filter" value="{{.Filter}}">{{end}}
     {{if .ActiveYear}}<input type="hidden" name="year" value="{{.ActiveYear}}">{{end}}

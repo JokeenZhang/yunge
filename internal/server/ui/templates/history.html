@@ -1,8 +1,8 @@
 {{define "content"}}
-<div class="diff-workbench" data-article-id="{{.Article.ID}}" data-back-url="{{.BackURL}}" data-changed-hunks="{{.Diff.ChangedHunks}}">
+<div class="diff-workbench" data-article-id="{{.Article.PublicID}}" data-changed-hunks="{{.Diff.ChangedHunks}}">
   <div class="topbar diff-toolbar">
     <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; min-width:0;">
-      <a class="btn btn-sm btn-icon" href="{{.BackURL}}" title="返回" aria-label="返回">←</a>
+      <a class="btn btn-sm btn-icon" href="/articles/{{.Article.PublicID}}" title="返回" aria-label="返回">←</a>
       <h2 class="diff-page-title" title="{{.Article.Title}}">历史版本 · {{.Article.Title}}</h2>
       <span class="badge">{{len .Revisions}} 版快照</span>
     </div>
@@ -47,9 +47,8 @@
         <span>忽略空白</span>
       </label>
       {{if gt .FromRevNo 0}}
-      <a class="btn btn-sm" href="/articles/{{.Article.ID}}/revisions/{{.FromRevNo}}/download" title="下载旧版本 Markdown">下载 #{{.FromRevNo}}</a>
-      <form method="post" action="/articles/{{.Article.ID}}/revisions/{{.FromRevNo}}/restore" onsubmit="return confirm('确认将当前版先备份为新历史记录，再恢复为版本 #{{.FromRevNo}}？');">
-        <input type="hidden" name="back" value="{{.BackURL}}">
+      <a class="btn btn-sm" href="/articles/{{.Article.PublicID}}/revisions/{{.FromRevNo}}/download" title="下载旧版本 Markdown">下载 #{{.FromRevNo}}</a>
+      <form method="post" action="/articles/{{.Article.PublicID}}/revisions/{{.FromRevNo}}/restore" onsubmit="return confirm('确认将当前版先备份为新历史记录，再恢复为版本 #{{.FromRevNo}}？');">
         <button type="submit" class="btn btn-sm btn-primary">恢复此版本</button>
       </form>
       {{end}}
@@ -72,7 +71,7 @@
         <span class="badge badge-ok">HEAD</span>
         <span class="badge" title="{{archiveDesc .Article.ArchiveStatus}}">{{archiveLabel .Article.ArchiveStatus}}</span>
       </div>
-      <form method="post" action="/articles/{{.Article.ID}}/watch-check" style="margin:0;">
+      <form method="post" action="/articles/{{.Article.PublicID}}/watch-check" style="margin:0;">
         <button type="submit" class="btn btn-sm">立即检测正文变更</button>
       </form>
     </div>
@@ -102,7 +101,7 @@
       {{range .Revisions}}
       <a
         class="rev-item {{if eq $.FromSpec (printf "%d" .RevNo)}}active{{end}}"
-        href="/articles/{{$.Article.ID}}/history?from={{.RevNo}}&amp;to={{$.ToSpec | urlquery}}&amp;mode={{$.Mode | urlquery}}{{if $.IgnoreWS}}&amp;ignore_ws=1{{end}}&amp;back={{$.BackURL | urlquery}}"
+        href="/articles/{{$.Article.PublicID}}/history?from={{.RevNo}}&amp;to={{$.ToSpec | urlquery}}&amp;mode={{$.Mode | urlquery}}{{if $.IgnoreWS}}&amp;ignore_ws=1{{end}}"
       >
         <div class="rev-item-head">
           <strong>#{{.RevNo}}</strong>

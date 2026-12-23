@@ -97,6 +97,9 @@ func (d *DB) InsertArticleRevision(ctx context.Context, rev ArticleRevision, blo
 
 // ListArticleRevisions returns historical revisions for an article ordered newest-first.
 func (d *DB) ListArticleRevisions(ctx context.Context, articleID string) ([]ArticleRevision, error) {
+	if resolved, err := d.ResolveArticleID(ctx, articleID); err == nil {
+		articleID = resolved
+	}
 	rows, err := d.read.QueryContext(
 		ctx,
 		`SELECT id, article_id, rev_no, title, word_count, word_delta,
@@ -129,6 +132,9 @@ func (d *DB) ListArticleRevisions(ctx context.Context, articleID string) ([]Arti
 
 // GetArticleRevision returns a specific revision row for an article by rev_no.
 func (d *DB) GetArticleRevision(ctx context.Context, articleID string, revNo int) (ArticleRevision, error) {
+	if resolved, err := d.ResolveArticleID(ctx, articleID); err == nil {
+		articleID = resolved
+	}
 	var r ArticleRevision
 	err := d.read.QueryRowContext(
 		ctx,
@@ -162,6 +168,9 @@ func (d *DB) NextRevisionNo(ctx context.Context, articleID string) (int, error) 
 
 // UpdateArticleWatchState persists HTTP conditional headers and last check timestamp for watch checks.
 func (d *DB) UpdateArticleWatchState(ctx context.Context, articleID, etag, lastModified, checkedAt string) error {
+	if resolved, err := d.ResolveArticleID(ctx, articleID); err == nil {
+		articleID = resolved
+	}
 	_, err := d.write.ExecContext(
 		ctx,
 		`UPDATE articles
@@ -200,7 +209,7 @@ func (d *DB) ListDueWatchedArticles(ctx context.Context, now time.Time, limit in
 		var a Article
 		var starredInt, ftsInt, watchInt, adCleanInt, newOriginInt, intervalHours int
 		if err := rows.Scan(
-			&a.ID, &a.SiteID, &a.SiteKey, &a.SiteHost, &a.SiteTitle,
+			&a.ID, &a.ShortID, &a.SiteID, &a.SiteKey, &a.SiteHost, &a.SiteTitle,
 			&a.OriginalURL, &a.CanonicalURL, &a.URLHash, &a.Title, &a.Author, &a.Excerpt,
 			&a.PublishedAt, &a.WordCount, &starredInt, &a.ReadStatus,
 			&a.TriageStatus, &a.TriageReason, &a.TriageSource,

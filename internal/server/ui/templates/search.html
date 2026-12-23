@@ -48,9 +48,9 @@
   </div>
   <div class="entity-grid">
     {{range .Sites}}
-    <a class="entity-card" href="/sites/{{.ID}}">
+    <a class="entity-card" href="/sites/{{.PublicID}}">
       <div class="entity-card-head">
-        {{if .FaviconBlobSHA256}}<img class="site-fav" src="/api/v1/sites/{{.ID}}/favicon" alt="">{{else}}<span class="site-avatar">{{siteInitial .Title}}</span>{{end}}
+        {{if .FaviconBlobSHA256}}<img class="site-fav" src="/api/v1/sites/{{.PublicID}}/favicon" alt="">{{else}}<span class="site-avatar">{{siteInitial .Title}}</span>{{end}}
         <span class="entity-title">{{.Title}}</span>
       </div>
       <div class="entity-sub">{{.Host}} · {{.ArticleCount}} 篇</div>
@@ -134,7 +134,7 @@
   <div class="card article-collection" style="padding:0;">
     {{range .Items}}
     <div class="article-row" data-article-row="{{.Article.ID}}">
-      <a class="article-link" href="/articles/{{.Article.ID}}?back={{$.BackQuery | urlquery}}">
+      <a class="article-link" href="/articles/{{.Article.PublicID}}">
         {{if .CoverURL}}
         <div class="article-cover-wrap"><img class="article-cover" src="{{.CoverURL}}" alt="" loading="lazy"></div>
         {{end}}

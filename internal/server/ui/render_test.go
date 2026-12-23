@@ -254,11 +254,10 @@ func TestRenderMarkdownWithOptionsInternalLinks(t *testing.T) {
 
 	res, err := RenderMarkdownWithOptions(md, RenderOptions{
 		ArticleID: "art-self",
-		BackQuery: "/?view=all",
 		ResolveLinks: func(hashes []string) map[string]ArticleLinkTarget {
 			db := map[string]ArticleLinkTarget{
-				capture.URLHash(exactCanon): {ID: "art-exact", Title: "精确文章标题"},
-				capture.URLHash(slashCanon): {ID: "art-slash", Title: "跨站文章标题"},
+				capture.URLHash(exactCanon): {ID: "art-exact", ShortID: "0123456789", Title: "精确文章标题"},
+				capture.URLHash(slashCanon): {ID: "art-slash", ShortID: "abcdef0123", Title: "跨站文章标题"},
 				capture.URLHash(selfCanon):  {ID: "art-self", Title: "自己"},
 			}
 			out := make(map[string]ArticleLinkTarget)
@@ -278,14 +277,14 @@ func TestRenderMarkdownWithOptionsInternalLinks(t *testing.T) {
 	}
 	s := string(res.HTML)
 	for _, want := range []string{
-		`href="/articles/art-exact?back=%2F%3Fview%3Dall"`,
+		`href="/articles/0123456789"`,
 		`data-internal-link="1"`,
-		`data-internal-href="/articles/art-exact?back=%2F%3Fview%3Dall"`,
+		`data-internal-href="/articles/0123456789"`,
 		`data-original-href="https://blog.example.com/posts/exact"`,
 		`data-original-title="原始提示"`,
 		`title="站内归档：精确文章标题"`,
 		`class="internal-archive-link"`,
-		`href="/articles/art-slash?back=%2F%3Fview%3Dall#section-2"`,
+		`href="/articles/abcdef0123#section-2"`,
 		`data-original-href="https://other.example.org/posts/slash#section-2"`,
 		`title="站内归档：跨站文章标题"`,
 		`href="https://blog.example.com/posts/self" target="_blank" rel="noopener noreferrer"`,
@@ -303,7 +302,6 @@ func TestRenderMarkdownWithOptionsInternalLinks(t *testing.T) {
 	encMD := "[编码锚点](https://blog.example.com/posts/exact#hello%20world)"
 	encRes, err := RenderMarkdownWithOptions(encMD, RenderOptions{
 		ArticleID: "art-self",
-		BackQuery: "/",
 		ResolveLinks: func(hashes []string) map[string]ArticleLinkTarget {
 			return map[string]ArticleLinkTarget{
 				capture.URLHash(exactCanon): {ID: "art-exact", Title: "精确"},

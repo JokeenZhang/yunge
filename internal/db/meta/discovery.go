@@ -352,6 +352,9 @@ func (d *DB) ListStaleOriginArticles(ctx context.Context, checkedBefore string, 
 
 // UpdateArticleOriginStatus updates origin_status and origin_last_checked_at.
 func (d *DB) UpdateArticleOriginStatus(ctx context.Context, articleID, status, checkedAt string) error {
+	if resolved, err := d.ResolveArticleID(ctx, articleID); err == nil {
+		articleID = resolved
+	}
 	_, err := d.write.ExecContext(
 		ctx,
 		`UPDATE articles SET origin_status = ?, origin_last_checked_at = ?, updated_at = ? WHERE id = ?`,

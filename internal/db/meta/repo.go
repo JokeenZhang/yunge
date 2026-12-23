@@ -177,17 +177,22 @@ func (d *DB) UpsertSite(ctx context.Context, s Site) (Site, error) {
 		s.WatchIntervalHours = 24
 	}
 
-	_, err := d.write.ExecContext(
+	var err error
+	s.ShortID, err = d.allocateSiteShortID(ctx, s.SiteKey, s.ShortID, s.ID)
+	if err != nil {
+		return s, err
+	}
+	_, err = d.write.ExecContext(
 		ctx,
 		`INSERT INTO sites (
-			id, site_key, host, group_id, title, description, base_url,
+			id, short_id, site_key, host, group_id, title, description, base_url,
 			favicon_blob_sha256, mode, sort_order, config_json, sync_enabled,
 			watch_enabled, watch_interval_hours,
 			previous_hosts_json, migrated_at,
 			last_discovered_at, sitemap_etag, sitemap_last_modified, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(site_key) DO NOTHING`,
-		s.ID, s.SiteKey, strings.ToLower(s.Host), nullIfEmpty(s.GroupID), s.Title, s.Description, s.BaseURL,
+		s.ID, s.ShortID, s.SiteKey, strings.ToLower(s.Host), nullIfEmpty(s.GroupID), s.Title, s.Description, s.BaseURL,
 		s.FaviconBlobSHA256, s.Mode, s.SortOrder, s.ConfigJSON, boolToInt(s.SyncEnabled),
 		boolToInt(s.WatchEnabled), s.WatchIntervalHours,
 		encodeHostList(s.PreviousHosts), s.MigratedAt,
@@ -225,16 +230,29 @@ func (d *DB) ForceUpsertSite(ctx context.Context, s Site) error {
 	if s.WatchIntervalHours <= 0 {
 		s.WatchIntervalHours = 24
 	}
-	_, err := d.write.ExecContext(
+	existingSiteID := s.ID
+	if existing, gErr := d.GetSiteByKey(ctx, s.SiteKey); gErr == nil {
+		existingSiteID = existing.ID
+		if s.ShortID == "" {
+			s.ShortID = existing.ShortID
+		}
+	}
+	var err error
+	s.ShortID, err = d.allocateSiteShortID(ctx, s.SiteKey, s.ShortID, existingSiteID)
+	if err != nil {
+		return err
+	}
+	_, err = d.write.ExecContext(
 		ctx,
 		`INSERT INTO sites (
-			id, site_key, host, group_id, title, description, base_url,
+			id, short_id, site_key, host, group_id, title, description, base_url,
 			favicon_blob_sha256, mode, sort_order, config_json, sync_enabled,
 			watch_enabled, watch_interval_hours,
 			previous_hosts_json, migrated_at,
 			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(site_key) DO UPDATE SET
+			short_id = CASE WHEN sites.short_id != '' THEN sites.short_id ELSE excluded.short_id END,
 			host = excluded.host,
 			group_id = excluded.group_id,
 			title = excluded.title,
@@ -250,7 +268,7 @@ func (d *DB) ForceUpsertSite(ctx context.Context, s Site) error {
 			previous_hosts_json = excluded.previous_hosts_json,
 			migrated_at = excluded.migrated_at,
 			updated_at = excluded.updated_at`,
-		s.ID, s.SiteKey, strings.ToLower(s.Host), nullIfEmpty(s.GroupID), s.Title, s.Description, s.BaseURL,
+		s.ID, s.ShortID, s.SiteKey, strings.ToLower(s.Host), nullIfEmpty(s.GroupID), s.Title, s.Description, s.BaseURL,
 		s.FaviconBlobSHA256, s.Mode, s.SortOrder, s.ConfigJSON, boolToInt(s.SyncEnabled),
 		boolToInt(s.WatchEnabled), s.WatchIntervalHours,
 		encodeHostList(s.PreviousHosts), s.MigratedAt,
@@ -261,7 +279,7 @@ func (d *DB) ForceUpsertSite(ctx context.Context, s Site) error {
 
 // articleSelectColumns defines the shared SELECT projection for scanArticleRow / scanArticleRows.
 const articleSelectColumns = `
-	a.id, a.site_id, s.site_key, s.host, s.title,
+	a.id, a.short_id, a.site_id, s.site_key, s.host, s.title,
 	a.original_url, a.canonical_url, a.url_hash, a.title, a.author, a.excerpt,
 	COALESCE(a.published_at, ''), a.word_count, a.is_starred, a.read_status,
 	a.triage_status, a.triage_reason, a.triage_source,
@@ -276,7 +294,7 @@ const articleSelectColumns = `
 
 const siteSelectQuery = `
 SELECT
-	s.id, s.site_key, s.host, COALESCE(s.group_id, ''), s.title, s.description,
+	s.id, s.short_id, s.site_key, s.host, COALESCE(s.group_id, ''), s.title, s.description,
 	s.base_url, s.favicon_blob_sha256, s.mode, s.sort_order, s.config_json,
 	s.sync_enabled, s.watch_enabled, s.watch_interval_hours,
 	s.previous_hosts_json, s.migrated_at,
@@ -288,10 +306,10 @@ SELECT
 	(SELECT COUNT(*) FROM articles a WHERE a.site_id = s.id AND a.triage_status = 'normal' AND a.is_new_origin = 1) AS new_origin_count
 FROM sites s`
 
-// GetSite fetches a site by ID along with visible (normal) and total article counts.
+// GetSite fetches a site by primary ULID or 10-char short_id along with article counts.
 func (d *DB) GetSite(ctx context.Context, id string) (Site, error) {
-	const q = siteSelectQuery + ` WHERE s.id = ?`
-	return scanSiteRow(d.read.QueryRowContext(ctx, q, id))
+	const q = siteSelectQuery + ` WHERE s.id = ? OR s.short_id = ? LIMIT 1`
+	return scanSiteRow(d.read.QueryRowContext(ctx, q, id, strings.ToLower(strings.TrimSpace(id))))
 }
 
 // GetSiteByKey fetches a site by its directory key.
@@ -355,6 +373,11 @@ type SiteMigration struct {
 // MigrateSiteOrigin updates a site's base URL/host (appending the old host to previous_hosts)
 // and optional extraction/discovery selectors without changing site.ID or site.SiteKey.
 func (d *DB) MigrateSiteOrigin(ctx context.Context, siteID string, req SiteMigration) (Site, error) {
+	resolvedID, err := d.ResolveSiteID(ctx, siteID)
+	if err != nil {
+		return Site{}, err
+	}
+	siteID = resolvedID
 	tx, err := d.write.BeginTx(ctx, nil)
 	if err != nil {
 		return Site{}, fmt.Errorf("begin migrate site tx: %w", err)
@@ -595,6 +618,11 @@ func (d *DB) UpdateSite(ctx context.Context, id string, patch SitePatch) (Site, 
 // DeleteEmptySite deletes a site inside a write transaction only when it has zero archived articles
 // and no active crawl jobs (queued, running, or retrying).
 func (d *DB) DeleteEmptySite(ctx context.Context, id string) error {
+	resolvedID, err := d.ResolveSiteID(ctx, id)
+	if err != nil {
+		return err
+	}
+	id = resolvedID
 	tx, err := d.write.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin delete site tx: %w", err)
@@ -666,7 +694,7 @@ func scanSiteRow(row *sql.Row) (Site, error) {
 	var syncInt, watchInt int
 	var prevHostsJSON string
 	err := row.Scan(
-		&s.ID, &s.SiteKey, &s.Host, &s.GroupID, &s.Title, &s.Description,
+		&s.ID, &s.ShortID, &s.SiteKey, &s.Host, &s.GroupID, &s.Title, &s.Description,
 		&s.BaseURL, &s.FaviconBlobSHA256, &s.Mode, &s.SortOrder, &s.ConfigJSON,
 		&syncInt, &watchInt, &s.WatchIntervalHours,
 		&prevHostsJSON, &s.MigratedAt,
@@ -694,7 +722,7 @@ func scanSiteRows(rows *sql.Rows) (Site, error) {
 	var syncInt, watchInt int
 	var prevHostsJSON string
 	err := rows.Scan(
-		&s.ID, &s.SiteKey, &s.Host, &s.GroupID, &s.Title, &s.Description,
+		&s.ID, &s.ShortID, &s.SiteKey, &s.Host, &s.GroupID, &s.Title, &s.Description,
 		&s.BaseURL, &s.FaviconBlobSHA256, &s.Mode, &s.SortOrder, &s.ConfigJSON,
 		&syncInt, &watchInt, &s.WatchIntervalHours,
 		&prevHostsJSON, &s.MigratedAt,
@@ -747,10 +775,23 @@ func (d *DB) UpsertArticle(ctx context.Context, a Article) (Article, error) {
 		a.UpdatedAt = now
 	}
 
-	_, err := d.write.ExecContext(
+	excludeArtID := a.ID
+	if existing, gErr := d.GetArticleByURLHash(ctx, a.URLHash); gErr == nil {
+		excludeArtID = existing.ID
+		if a.ShortID == "" {
+			a.ShortID = existing.ShortID
+		}
+	}
+	var err error
+	a.ShortID, err = d.allocateArticleShortID(ctx, a.URLHash, a.ShortID, excludeArtID)
+	if err != nil {
+		return a, err
+	}
+
+	_, err = d.write.ExecContext(
 		ctx,
 		`INSERT INTO articles (
-			id, site_id, original_url, canonical_url, url_hash, title, author, excerpt,
+			id, short_id, site_id, original_url, canonical_url, url_hash, title, author, excerpt,
 			published_at, word_count, is_starred, read_status,
 			triage_status, triage_reason, triage_source,
 			user_note, archive_status,
@@ -760,8 +801,9 @@ func (d *DB) UpsertArticle(ctx context.Context, a Article) (Article, error) {
 			watch_enabled, watch_etag, watch_last_modified, watch_last_checked_at,
 			ad_clean_enabled, source_host, is_new_origin,
 			archived_at, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(url_hash) DO UPDATE SET
+			short_id = CASE WHEN articles.short_id != '' THEN articles.short_id ELSE excluded.short_id END,
 			title = excluded.title,
 			author = excluded.author,
 			excerpt = excluded.excerpt,
@@ -787,7 +829,7 @@ func (d *DB) UpsertArticle(ctx context.Context, a Article) (Article, error) {
 			is_new_origin = CASE WHEN excluded.is_new_origin = 1 THEN 1 ELSE articles.is_new_origin END,
 			archived_at = COALESCE(excluded.archived_at, articles.archived_at),
 			updated_at = excluded.updated_at`,
-		a.ID, a.SiteID, a.OriginalURL, a.CanonicalURL, a.URLHash, a.Title, a.Author, a.Excerpt,
+		a.ID, a.ShortID, a.SiteID, a.OriginalURL, a.CanonicalURL, a.URLHash, a.Title, a.Author, a.Excerpt,
 		nullIfEmpty(a.PublishedAt), a.WordCount, boolToInt(a.IsStarred), a.ReadStatus,
 		a.TriageStatus, a.TriageReason, a.TriageSource,
 		a.UserNote,
@@ -804,13 +846,13 @@ func (d *DB) UpsertArticle(ctx context.Context, a Article) (Article, error) {
 	return d.GetArticleByURLHash(ctx, a.URLHash)
 }
 
-// GetArticle fetches an article with joined site info, tags, and collections.
+// GetArticle fetches an article by primary ULID or 10-char short_id with joined site info, tags, and collections.
 func (d *DB) GetArticle(ctx context.Context, id string) (Article, error) {
 	q := `SELECT` + articleSelectColumns + `
 FROM articles a
 JOIN sites s ON s.id = a.site_id
-WHERE a.id = ?`
-	art, err := scanArticleRow(d.read.QueryRowContext(ctx, q, id))
+WHERE a.id = ? OR a.short_id = ? LIMIT 1`
+	art, err := scanArticleRow(d.read.QueryRowContext(ctx, q, id, strings.ToLower(strings.TrimSpace(id))))
 	if err != nil {
 		return art, err
 	}
@@ -959,18 +1001,18 @@ func (d *DB) UpdateArticle(ctx context.Context, id string, patch ArticlePatch) (
 		 WHERE id = ?`,
 		boolToInt(art.IsStarred), art.ReadStatus, art.TriageStatus, art.TriageReason, art.TriageSource,
 		boolToInt(art.WatchEnabled), boolToInt(art.AdCleanEnabled), art.UserNote,
-		boolToInt(art.FTSIndexed && patch.Tags == nil && patch.UserNote == nil), now, id,
+		boolToInt(art.FTSIndexed && patch.Tags == nil && patch.UserNote == nil), now, art.ID,
 	); err != nil {
 		return art, fmt.Errorf("update article row: %w", err)
 	}
 
 	if patch.Tags != nil {
-		if err := replaceArticleTagsTx(ctx, tx, id, *patch.Tags); err != nil {
+		if err := replaceArticleTagsTx(ctx, tx, art.ID, *patch.Tags); err != nil {
 			return art, err
 		}
 	}
 	if patch.CollectionIDs != nil {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM collection_articles WHERE article_id = ?`, id); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM collection_articles WHERE article_id = ?`, art.ID); err != nil {
 			return art, fmt.Errorf("clear article collections: %w", err)
 		}
 		for i, cid := range *patch.CollectionIDs {
@@ -982,7 +1024,7 @@ func (d *DB) UpdateArticle(ctx context.Context, id string, patch ArticlePatch) (
 				ctx,
 				`INSERT OR IGNORE INTO collection_articles (collection_id, article_id, sort_order, added_at)
 				 VALUES (?, ?, ?, ?)`,
-				cid, id, i, now,
+				cid, art.ID, i, now,
 			); err != nil {
 				return art, fmt.Errorf("insert article collection: %w", err)
 			}
@@ -1001,7 +1043,7 @@ func (d *DB) DeleteArticle(ctx context.Context, id string) (Article, error) {
 	if err != nil {
 		return Article{}, err
 	}
-	res, err := d.write.ExecContext(ctx, `DELETE FROM articles WHERE id = ?`, id)
+	res, err := d.write.ExecContext(ctx, `DELETE FROM articles WHERE id = ?`, art.ID)
 	if err != nil {
 		return Article{}, fmt.Errorf("delete article: %w", err)
 	}
@@ -1152,7 +1194,7 @@ func (d *DB) ListArticles(ctx context.Context, f ArticleFilter) (ArticleListPage
 			var starredInt, ftsInt, watchInt, adCleanInt, newOriginInt int
 			var sortTime string
 			if err := rows.Scan(
-				&a.ID, &a.SiteID, &a.SiteKey, &a.SiteHost, &a.SiteTitle,
+				&a.ID, &a.ShortID, &a.SiteID, &a.SiteKey, &a.SiteHost, &a.SiteTitle,
 				&a.OriginalURL, &a.CanonicalURL, &a.URLHash, &a.Title, &a.Author, &a.Excerpt,
 				&a.PublishedAt, &a.WordCount, &starredInt, &a.ReadStatus,
 				&a.TriageStatus, &a.TriageReason, &a.TriageSource,
@@ -1212,7 +1254,7 @@ func (d *DB) ListArticles(ctx context.Context, f ArticleFilter) (ArticleListPage
 		var starredInt, ftsInt, watchInt, adCleanInt, newOriginInt int
 		var sortTime string
 		err := rows.Scan(
-			&a.ID, &a.SiteID, &a.SiteKey, &a.SiteHost, &a.SiteTitle,
+			&a.ID, &a.ShortID, &a.SiteID, &a.SiteKey, &a.SiteHost, &a.SiteTitle,
 			&a.OriginalURL, &a.CanonicalURL, &a.URLHash, &a.Title, &a.Author, &a.Excerpt,
 			&a.PublishedAt, &a.WordCount, &starredInt, &a.ReadStatus,
 			&a.TriageStatus, &a.TriageReason, &a.TriageSource,
@@ -1298,13 +1340,13 @@ func (d *DB) GetAdjacentArticles(ctx context.Context, art Article, sameSite bool
 			order = "ASC"
 		}
 		q := fmt.Sprintf(`
-SELECT a.id, a.title, a.site_id, COALESCE(a.published_at, '')
+SELECT a.id, a.short_id, a.title, a.site_id, COALESCE(a.published_at, '')
 FROM articles a
 WHERE %s
 ORDER BY %s %s, a.id %s
 LIMIT 1`, strings.Join(where, " AND "), sortExpr, order, order)
 		var out Article
-		err := d.read.QueryRowContext(ctx, q, args...).Scan(&out.ID, &out.Title, &out.SiteID, &out.PublishedAt)
+		err := d.read.QueryRowContext(ctx, q, args...).Scan(&out.ID, &out.ShortID, &out.Title, &out.SiteID, &out.PublishedAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
@@ -1941,21 +1983,29 @@ func (d *DB) DeleteCollection(ctx context.Context, id string) error {
 
 // AddArticleToCollection links an article to a collection.
 func (d *DB) AddArticleToCollection(ctx context.Context, collectionID, articleID string) error {
-	_, err := d.write.ExecContext(
+	resolvedID, err := d.ResolveArticleID(ctx, articleID)
+	if err != nil {
+		return err
+	}
+	_, err = d.write.ExecContext(
 		ctx,
 		`INSERT OR IGNORE INTO collection_articles (collection_id, article_id, sort_order, added_at)
 		 VALUES (?, ?, 0, ?)`,
-		collectionID, articleID, NowRFC3339(),
+		collectionID, resolvedID, NowRFC3339(),
 	)
 	return err
 }
 
 // RemoveArticleFromCollection unlinks an article from a collection.
 func (d *DB) RemoveArticleFromCollection(ctx context.Context, collectionID, articleID string) error {
+	resolvedID := articleID
+	if rID, err := d.ResolveArticleID(ctx, articleID); err == nil {
+		resolvedID = rID
+	}
 	_, err := d.write.ExecContext(
 		ctx,
 		`DELETE FROM collection_articles WHERE collection_id = ? AND article_id = ?`,
-		collectionID, articleID,
+		collectionID, resolvedID,
 	)
 	return err
 }
@@ -2139,7 +2189,7 @@ func (d *DB) LookupArticleLinksByURLHashes(ctx context.Context, hashes []string)
 		}
 
 		q := fmt.Sprintf(
-			`SELECT id, site_id, title, url_hash FROM articles WHERE url_hash IN (%s)`,
+			`SELECT id, short_id, site_id, title, url_hash FROM articles WHERE url_hash IN (%s)`,
 			placeholders,
 		)
 		rows, err := d.read.QueryContext(ctx, q, args...)
@@ -2148,7 +2198,7 @@ func (d *DB) LookupArticleLinksByURLHashes(ctx context.Context, hashes []string)
 		}
 		for rows.Next() {
 			var t ArticleLinkTarget
-			if err := rows.Scan(&t.ID, &t.SiteID, &t.Title, &t.URLHash); err != nil {
+			if err := rows.Scan(&t.ID, &t.ShortID, &t.SiteID, &t.Title, &t.URLHash); err != nil {
 				_ = rows.Close()
 				return nil, fmt.Errorf("scan article link target: %w", err)
 			}
@@ -2186,6 +2236,9 @@ func dedupeNonEmpty(vals []string) []string {
 // ListSiteYears returns publication-year counts for a site ordered newest-first.
 // Optional triageStatus defaults to "normal" (supports "low_value" or "all").
 func (d *DB) ListSiteYears(ctx context.Context, siteID string, triageStatus ...string) ([]SiteYearCount, error) {
+	if resolved, err := d.ResolveSiteID(ctx, siteID); err == nil {
+		siteID = resolved
+	}
 	status := "normal"
 	if len(triageStatus) > 0 && strings.TrimSpace(triageStatus[0]) != "" {
 		status = strings.TrimSpace(triageStatus[0])
@@ -2218,6 +2271,9 @@ func (d *DB) ListSiteYears(ctx context.Context, siteID string, triageStatus ...s
 
 // CountSiteLowValueArticles returns how many low_value articles belong to a site.
 func (d *DB) CountSiteLowValueArticles(ctx context.Context, siteID string) (int, error) {
+	if resolved, err := d.ResolveSiteID(ctx, siteID); err == nil {
+		siteID = resolved
+	}
 	var n int
 	err := d.read.QueryRowContext(
 		ctx,
@@ -2249,7 +2305,7 @@ func scanArticleRow(row *sql.Row) (Article, error) {
 	var a Article
 	var starredInt, ftsInt, watchInt, adCleanInt, newOriginInt int
 	err := row.Scan(
-		&a.ID, &a.SiteID, &a.SiteKey, &a.SiteHost, &a.SiteTitle,
+		&a.ID, &a.ShortID, &a.SiteID, &a.SiteKey, &a.SiteHost, &a.SiteTitle,
 		&a.OriginalURL, &a.CanonicalURL, &a.URLHash, &a.Title, &a.Author, &a.Excerpt,
 		&a.PublishedAt, &a.WordCount, &starredInt, &a.ReadStatus,
 		&a.TriageStatus, &a.TriageReason, &a.TriageSource,
@@ -2280,7 +2336,7 @@ func scanArticleRows(rows *sql.Rows) (Article, error) {
 	var a Article
 	var starredInt, ftsInt, watchInt, adCleanInt, newOriginInt int
 	err := rows.Scan(
-		&a.ID, &a.SiteID, &a.SiteKey, &a.SiteHost, &a.SiteTitle,
+		&a.ID, &a.ShortID, &a.SiteID, &a.SiteKey, &a.SiteHost, &a.SiteTitle,
 		&a.OriginalURL, &a.CanonicalURL, &a.URLHash, &a.Title, &a.Author, &a.Excerpt,
 		&a.PublishedAt, &a.WordCount, &starredInt, &a.ReadStatus,
 		&a.TriageStatus, &a.TriageReason, &a.TriageSource,

@@ -189,7 +189,7 @@
         <td class="muted" style="max-width:240px; word-break:break-word;">{{.LastError}}</td>
         <td style="white-space:nowrap;">
           {{if and (eq .Status "done") .ArticleID}}
-          <a class="btn btn-sm" href="/articles/{{.ArticleID}}">查看文章</a>
+          <a class="btn btn-sm" href="/articles/{{with index $.ArticlePublicIDs .ArticleID}}{{.}}{{else}}{{.ArticleID}}{{end}}">查看文章</a>
           {{end}}
           {{if or (eq .Status "queued") (eq .Status "retrying")}}
           <form method="post" action="/jobs/{{.ID}}/cancel" style="display:inline;">
