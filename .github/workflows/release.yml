@@ -1,0 +1,174 @@
+name: Build Release Binaries
+
+# 推送 v* tag（且 tag 指向 main 上的提交）→ 建草稿 Release → 交叉编译 macOS / Windows（arm64 + amd64）
+# → 上传 SHA256SUMS.txt 与全部归档包到草稿并自动正式发布；失败则停在草稿不对外发布。
+# 手动运行（非 tag）只打包，产物从该次运行的 Artifacts 下载。
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Prepare release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      skip: ${{ steps.gate.outputs.skip }}
+      release_id: ${{ steps.release.outputs.id }}
+      version: ${{ steps.ver.outputs.version }}
+      commit: ${{ steps.ver.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      # tag 必须指向 main 上的提交，否则跳过打包与发布
+      - name: Release gate
+        id: gate
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]] && ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::warning::tag $GITHUB_REF_NAME 不在 main 上，跳过打包与发布"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # 保证二进制内 buildinfo.Version 与 Docker SemVer tag 完全一致
+      - name: Resolve build version
+        id: ver
+        if: steps.gate.outputs.skip == 'false'
+        run: |
+          short_sha="${GITHUB_SHA:0:7}"
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            ver="${GITHUB_REF_NAME#v}"
+          else
+            ver="sha-${short_sha}"
+          fi
+          if [[ ! "$ver" =~ ^[0-9A-Za-z._+-]+$ ]]; then
+            echo "::error::Invalid version string derived from ref: $ver"
+            exit 1
+          fi
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
+          echo "commit=${short_sha}" >> "$GITHUB_OUTPUT"
+
+      # 复用同 tag 的已有 Release（重跑场景），否则新建草稿
+      - name: Create draft release
+        id: release
+        if: steps.gate.outputs.skip == 'false' && github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          id=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.tag_name == \"$TAG\") | .id" | head -n1)
+          if [[ -z "$id" ]]; then
+            prerelease=false
+            [[ "$TAG" == *-* ]] && prerelease=true
+            bash .github/scripts/release-notes.sh "$TAG" "$GITHUB_SHA" > "$RUNNER_TEMP/notes.md"
+            cat "$RUNNER_TEMP/notes.md"
+            id=$(gh api "repos/$GITHUB_REPOSITORY/releases" \
+              -f tag_name="$TAG" \
+              -f name="yunge $TAG" \
+              -F body=@"$RUNNER_TEMP/notes.md" \
+              -F draft=true \
+              -F prerelease=$prerelease \
+              --jq .id)
+          fi
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build macOS & Windows binaries
+    needs: prepare
+    if: needs.prepare.outputs.skip == 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Go vet
+        run: go vet ./...
+
+      # 在 ubuntu-latest 直接用 CGO_ENABLED=0 交叉编译，注入与 deploy/Dockerfile 一致的版本信息
+      - name: Build release archives
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+        run: |
+          set -euo pipefail
+          rm -rf dist "$RUNNER_TEMP/yunge-stage"
+          mkdir -p dist "$RUNNER_TEMP/yunge-stage"
+
+          targets=(
+            "darwin arm64"
+            "darwin amd64"
+            "windows amd64"
+            "windows arm64"
+          )
+
+          for entry in "${targets[@]}"; do
+            read -r goos goarch <<<"$entry"
+            bin="yunge"
+            [[ "$goos" == "windows" ]] && bin="yunge.exe"
+            stage="$RUNNER_TEMP/yunge-stage/yunge_${VERSION}_${goos}_${goarch}"
+            mkdir -p "$stage"
+
+            echo "Building ${goos}/${goarch}..."
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
+              go build -trimpath \
+              -ldflags="-s -w -X github.com/yunge-org/yunge/internal/buildinfo.Version=${VERSION} -X github.com/yunge-org/yunge/internal/buildinfo.Commit=${COMMIT}" \
+              -o "$stage/$bin" ./cmd/yunge
+
+            cp README.md "$stage/"
+            if [[ "$goos" == "windows" ]]; then
+              (cd "$stage" && zip -q -r "$GITHUB_WORKSPACE/dist/yunge_${VERSION}_${goos}_${goarch}.zip" .)
+            else
+              tar -C "$stage" -czf "dist/yunge_${VERSION}_${goos}_${goarch}.tar.gz" .
+            fi
+          done
+
+          (cd dist && sha256sum yunge_* > SHA256SUMS.txt)
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: yunge-${{ needs.prepare.outputs.version }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Upload assets to draft release
+        if: needs.prepare.outputs.release_id != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: gh release upload "$TAG" dist/* --clobber
+
+  publish:
+    name: Publish release
+    needs: [prepare, build]
+    if: needs.prepare.outputs.release_id != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Publish draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+        run: gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=false --jq '.html_url'
