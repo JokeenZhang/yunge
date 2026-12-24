@@ -685,3 +685,99 @@ func TestDiscoverPersistsValidRSSFeedWithoutOverwritingManual(t *testing.T) {
 		t.Fatalf("manual rss_url overwritten: got %q, want %q", view2.Site.Config.RSSURL, manualRSS)
 	}
 }
+
+func TestDiscoverCategoryArchivesMonthlyChinesePagerAndCdnCgiFilter(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		switch r.URL.Path {
+		case "/":
+			_, _ = w.Write([]byte(`<html><head><title>Ruan Blog</title><link rel="alternate" type="application/atom+xml" href="/blog/atom.xml"></head><body><a href="blog/">Blog</a><a href="/cdn-cgi/l/email-protection#abc">Email</a></body></html>`))
+		case "/blog/atom.xml":
+			w.Header().Set("Content-Type", "application/atom+xml")
+			var entries strings.Builder
+			for i := 1; i <= 6; i++ {
+				entries.WriteString(`<entry><title>Recent ` + formatInt(i) + `</title><link href="http://` + r.Host + `/blog/2026/12/recent-` + formatInt(i) + `.html"/></entry>`)
+			}
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="utf-8"?><feed xmlns="http://www.w3.org/2005/Atom"><title>Ruan</title>` + entries.String() + `</feed>`))
+		case "/blog/", "/blog":
+			_, _ = w.Write([]byte(`<html><head><title>Blog Home</title></head><body><a href="/blog/archives.html">Archives</a><a href="/blog/2026/12/">2026-12</a><a href="/cdn-cgi/l/email-protection">Email</a></body></html>`))
+		case "/blog/archives.html":
+			_, _ = w.Write([]byte(`<html><head><title>Archives</title></head><body>
+				<div class="module-categories module">
+					<h2>最近文章</h2>
+					<ul class="module-list">
+						<li class="module-list-item"><a href="/blog/2026/12/weekly-424.html">Weekly 424</a></li>
+					</ul>
+				</div>
+				<div class="module-categories module">
+					<h2>分类</h2>
+					<ul class="module-list">
+						<li class="module-list-item"><a href="/blog/weekly/">周刊</a></li>
+						<li class="module-list-item"><a href="/blog/developer/">开发者手册</a></li>
+					</ul>
+				</div>
+			</body></html>`))
+		case "/blog/weekly/":
+			_, _ = w.Write([]byte(`<html><body><ul><li><a href="/blog/2025/05/weekly-350.html">W350</a></li><li><a href="/blog/2024/01/weekly-280.html">上月总结</a></li><li><a href="/posts/sample-post/">Sample</a></li></ul></body></html>`))
+		case "/blog/developer/":
+			_, _ = w.Write([]byte(`<html><body><ul><li><a href="/blog/2023/08/dev-guide.html">Dev</a></li></ul></body></html>`))
+		case "/blog/2026/12/":
+			_, _ = w.Write([]byte(`<html><body><a href="/blog/2026/11/">« 上月</a><a href="/blog/2026/12/dec-post.html">Dec</a></body></html>`))
+		case "/blog/2026/11/":
+			_, _ = w.Write([]byte(`<html><body><a href="/blog/2026/11/nov-post.html">Nov</a></body></html>`))
+		default:
+			// Simulate Cloudflare 403 on probed /archives, /archive, /posts, /articles.
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`Just a moment...`))
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	metaDB, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+
+	eng := NewEngine(metaDB, nil, queue.NewScheduler(metaDB), filepath.Join(dir, "vault"), "YungeTest/1.0", nil)
+	eng.SetHTTPClient(srv.Client())
+	eng.SetPageDelay(0)
+
+	for _, entry := range []string{srv.URL + "/", srv.URL + "/blog/"} {
+		view, err := eng.Discover(context.Background(), entry)
+		if err != nil {
+			t.Fatalf("discover %s failed: %v", entry, err)
+		}
+		got := make(map[string]bool, len(view.Candidates))
+		for _, c := range view.Candidates {
+			got[c.URL] = true
+		}
+		for _, want := range []string{
+			srv.URL + "/blog/2026/12/weekly-424.html",
+			srv.URL + "/blog/2025/05/weekly-350.html",
+			srv.URL + "/blog/2024/01/weekly-280.html",
+			srv.URL + "/posts/sample-post/",
+			srv.URL + "/blog/2023/08/dev-guide.html",
+			srv.URL + "/blog/2026/12/dec-post.html",
+			srv.URL + "/blog/2026/11/nov-post.html",
+		} {
+			if !got[want] {
+				t.Fatalf("discover %s missing article %q (got=%v)", entry, want, view.Candidates)
+			}
+		}
+		for _, forbid := range []string{
+			srv.URL + "/blog/",
+			srv.URL + "/blog",
+			srv.URL + "/blog/weekly/",
+			srv.URL + "/blog/developer/",
+			srv.URL + "/blog/2026/12/",
+			srv.URL + "/blog/2026/11/",
+			srv.URL + "/cdn-cgi/l/email-protection",
+		} {
+			if got[forbid] {
+				t.Fatalf("discover %s leaked non-article URL %q", entry, forbid)
+			}
+		}
+	}
+}

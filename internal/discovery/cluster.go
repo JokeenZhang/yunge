@@ -62,11 +62,16 @@ var nonArticleExts = map[string]bool{
 	".txt":   true,
 }
 
-// IsNonArticleAssetURL reports whether the URL path ends with a static media, feed, or archive extension.
+// IsNonArticleAssetURL reports whether the URL path is a Cloudflare utility path
+// or ends with a static media, feed, or archive extension.
 func IsNonArticleAssetURL(rawURL string) bool {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return false
+	}
+	lowerPath := strings.ToLower(u.Path)
+	if lowerPath == "/cdn-cgi" || strings.HasPrefix(lowerPath, "/cdn-cgi/") {
+		return true
 	}
 	ext := strings.ToLower(path.Ext(u.Path))
 	return nonArticleExts[ext]

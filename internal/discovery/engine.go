@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"path"
 	"regexp"
 	"strings"
 	"syscall"
@@ -209,7 +210,7 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 	// Cap remote network probing runtime without cancelling final DB persistence
 	// if valid candidates were already collected before the fetch budget expired.
 	maxPages := opts.normalizedMaxPages()
-	budget := 45 * time.Second
+	budget := 60 * time.Second
 	if opts.FollowPagination {
 		scaled := time.Duration(maxPages) * 3 * time.Second
 		if scaled > budget {
@@ -369,6 +370,7 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 			}
 			e.walkSitemap(fetchCtx, sm, host, 0, smVisited, addCandidate)
 		}
+		sitemapCount := activeCount
 
 		// Fetch entry HTML once to discover RSS/Atom feeds, favicon, and fallback archive links.
 		entryHTML, _, entryErr := e.fetchHTMLWithFallback(fetchCtx, canonEntry, opts.UseBrowserFallback)
@@ -404,10 +406,19 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 			e.logger.Warn("discovery entry fetch failed", "url", logging.RedactURL(canonEntry), "err", entryErr)
 		}
 
-		// Tier 2: same-host archive pagination crawl when sitemap yielded few articles.
-		if fetchCtx.Err() == nil && activeCount < 5 {
-			seeds := []string{canonEntry, baseOrigin + "/archives", baseOrigin + "/archive", baseOrigin + "/posts", baseOrigin + "/blog", baseOrigin + "/articles"}
-			e.crawlArchives(fetchCtx, seeds, host, opts.UseBrowserFallback, maxPages, addCandidate)
+		// Tier 2: same-host archive/category crawl when sitemap yielded few articles
+		// (even if RSS returned recent items, since feeds rarely contain full history).
+		if fetchCtx.Err() == nil && sitemapCount < 5 && !(activeCount == 0 && errors.Is(entryErr, ErrAntiBotBlocked)) {
+			rawSeeds := []string{
+				canonEntry,
+				baseOrigin + "/blog/",
+				baseOrigin + "/blog/archives.html",
+				baseOrigin + "/archives",
+				baseOrigin + "/archive",
+				baseOrigin + "/posts",
+				baseOrigin + "/articles",
+			}
+			e.crawlArchives(fetchCtx, rawSeeds, host, opts.UseBrowserFallback, maxPages, addCandidate)
 		}
 	}
 
@@ -874,14 +885,23 @@ func (e *Engine) crawlArchives(ctx context.Context, seeds []string, targetHost s
 	visited := make(map[string]bool)
 	queued := make(map[string]bool)
 	q := make([]queueItem, 0, len(seeds))
+	seenNorm := make(map[string]bool, len(seeds))
 	for _, s := range seeds {
-		if canon, h, err := capture.CanonicalizeURL(s); err == nil && h == targetHost && !queued[canon] {
+		canon, h, err := capture.CanonicalizeURL(s)
+		if err != nil || h != targetHost {
+			continue
+		}
+		norm := strings.TrimRight(canon, "/")
+		if !queued[canon] && !seenNorm[norm] {
 			queued[canon] = true
+			seenNorm[norm] = true
 			q = append(q, queueItem{url: canon, depth: 0})
 		}
 	}
-	visits := 0
-	for len(q) > 0 && visits < maxPages {
+	succeeded := 0
+	attempts := 0
+	maxAttempts := maxPages * 2
+	for len(q) > 0 && succeeded < maxPages && attempts < maxAttempts {
 		if ctx.Err() != nil {
 			return
 		}
@@ -890,17 +910,18 @@ func (e *Engine) crawlArchives(ctx context.Context, seeds []string, targetHost s
 		if cur.depth > maxArchiveDepth || visited[cur.url] {
 			continue
 		}
-		if visits > 0 && !e.sleepPolite(ctx) {
+		if attempts > 0 && !e.sleepPolite(ctx) {
 			return
 		}
 		visited[cur.url] = true
-		visits++
+		attempts++
 
 		htmlStr, _, err := e.fetchHTMLWithFallback(ctx, cur.url, useBrowserFallback)
 		if err != nil {
 			e.logger.Warn("archive crawl fetch failed", "url", logging.RedactURL(cur.url), "err", err)
 			continue
 		}
+		succeeded++
 		doc, err := goquery.NewDocumentFromReader(strings.NewReader(htmlStr))
 		if err != nil {
 			continue
@@ -939,6 +960,9 @@ func (e *Engine) crawlArchives(ctx context.Context, seeds []string, targetHost s
 			}
 			add(nextCanon, "archive_crawl", "")
 		})
+	}
+	if len(q) > 0 && succeeded < maxPages && attempts >= maxAttempts {
+		e.logger.Warn("archive crawl stopped at attempt cap", "host", targetHost, "succeeded", succeeded, "attempts", attempts, "remaining", len(q))
 	}
 }
 
@@ -1195,9 +1219,11 @@ func (e *Engine) discoverEntryPageMeta(ctx context.Context, siteID, entryURL, ba
 		}
 	}
 
-	visits := 0
+	succeeded := 0
+	attempts := 0
+	maxAttempts := maxPages * 2
 	var firstTitle, firstHTML string
-	for len(q) > 0 && visits < maxPages {
+	for len(q) > 0 && succeeded < maxPages && attempts < maxAttempts {
 		if ctx.Err() != nil {
 			break
 		}
@@ -1209,11 +1235,11 @@ func (e *Engine) discoverEntryPageMeta(ctx context.Context, siteID, entryURL, ba
 		if visited[cur.url] {
 			continue
 		}
-		if visits > 0 && !e.sleepPolite(ctx) {
+		if attempts > 0 && !e.sleepPolite(ctx) {
 			break
 		}
 		visited[cur.url] = true
-		visits++
+		attempts++
 
 		htmlStr, _, err := e.fetchHTMLWithFallback(ctx, cur.url, opts.UseBrowserFallback)
 		if err != nil {
@@ -1223,6 +1249,7 @@ func (e *Engine) discoverEntryPageMeta(ctx context.Context, siteID, entryURL, ba
 			}
 			continue
 		}
+		succeeded++
 		if cur.depth == 0 {
 			firstHTML = htmlStr
 			if pt := extractSiteTitle(htmlStr, entryURL); pt != "" {
@@ -1309,16 +1336,42 @@ func (e *Engine) discoverEntryPageMeta(ctx context.Context, siteID, entryURL, ba
 			add(nextCanon, "archive_crawl", "")
 		})
 	}
+	if len(q) > 0 && succeeded < maxPages && attempts >= maxAttempts {
+		e.logger.Warn("entry page discovery stopped at attempt cap", "host", targetHost, "succeeded", succeeded, "attempts", attempts, "remaining", len(q))
+	}
 	return firstTitle, firstHTML, nil
 }
 
 var (
-	pagePathRE         = regexp.MustCompile(`(?i)/(?:page|p)/\d+(?:/|$)`)
-	archiveIndexRE     = regexp.MustCompile(`(?i)(?:/blog/archives(?:\.html)?/?$|/archives?/?$|/blog/\d{4}/(?:\d{2}/)?(?:index\.html)?$|/archives/\d{4}/(?:\d{2}/)?$)`)
-	monthlyArchiveRE   = regexp.MustCompile(`(?i)^/\d{4}/\d{2}/?$`)
-	pagerLabelWordRE   = regexp.MustCompile(`(?i)\b(?:older(?:\s+(?:posts?|entries|articles?))?|next(?:\s+page)?|prev(?:ious)?(?:\s+(?:posts?|entries|page))?)\b`)
-	pagerContainerSel  = ".pagination, .pager, .page-numbers, .nav-links, .nav-previous, .archive-nav, .module-archives"
+	pagePathRE           = regexp.MustCompile(`(?i)/(?:page|p)/\d+(?:/|$)`)
+	archiveIndexRE       = regexp.MustCompile(`(?i)(?:^/(?:blog|posts|articles)/?$|/blog/archives(?:\.html)?/?$|/archives?/?$|/blog/\d{4}/(?:\d{2}/)?(?:index\.html)?$|/archives/\d{4}/(?:\d{2}/)?$)`)
+	monthlyArchiveRE     = regexp.MustCompile(`(?i)^/\d{4}/\d{2}/?$`)
+	pagerLabelWordRE     = regexp.MustCompile(`(?i)\b(?:older(?:\s+(?:posts?|entries|articles?))?|next(?:\s+page)?|prev(?:ious)?(?:\s+(?:posts?|entries|page))?)\b`)
+	pagerContainerSel    = ".pagination, .pager, .page-numbers, .nav-links, .nav-previous, .archive-nav, .module-archives"
+	categoryContainerSel = ".module-categories, .categories, .category-list, .widget_categories, .cat-item"
+	categoryArchiveRoots = map[string]bool{
+		"blog":       true,
+		"category":   true,
+		"categories": true,
+		"topic":      true,
+		"topics":     true,
+		"series":     true,
+		"column":     true,
+		"archive":    true,
+		"archives":   true,
+	}
 )
+
+func isCategoryArchivePath(abs *url.URL) bool {
+	if abs.RawQuery != "" || abs.Path == "/" || !strings.HasSuffix(abs.Path, "/") || path.Ext(abs.Path) != "" {
+		return false
+	}
+	parts := strings.Split(strings.Trim(abs.Path, "/"), "/")
+	if len(parts) != 2 {
+		return false
+	}
+	return categoryArchiveRoots[strings.ToLower(parts[0])]
+}
 
 func hasClassToken(cls, target string) bool {
 	for _, tok := range strings.Fields(strings.ToLower(cls)) {
@@ -1341,6 +1394,9 @@ func isPaginationOrArchiveLink(a *goquery.Selection, abs *url.URL) bool {
 	if a.ParentsFiltered(pagerContainerSel).Length() > 0 && monthlyArchiveRE.MatchString(abs.Path) {
 		return true
 	}
+	if a.ParentsFiltered(categoryContainerSel).Length() > 0 && isCategoryArchivePath(abs) {
+		return true
+	}
 	label := strings.TrimSpace(strings.Join([]string{
 		a.Text(),
 		a.AttrOr("aria-label", ""),
@@ -1350,6 +1406,12 @@ func isPaginationOrArchiveLink(a *goquery.Selection, abs *url.URL) bool {
 		if strings.Contains(label, kw) {
 			return true
 		}
+	}
+	// Match monthly/period Chinese labels only as standalone pager text so titles like "上月总结" are kept.
+	trimmedLabel := strings.TrimSpace(strings.Trim(label, " \t\r\n«»‹›←→<>·|[]()"))
+	switch trimmedLabel {
+	case "上月", "下月", "上个月", "下个月", "上一月", "下一月":
+		return true
 	}
 	if pagerLabelWordRE.MatchString(label) {
 		return true
@@ -1362,7 +1424,11 @@ func isPaginationOrArchiveLink(a *goquery.Selection, abs *url.URL) bool {
 }
 
 func isPurePaginationURL(abs *url.URL) bool {
-	if pagePathRE.MatchString(abs.Path) || archiveIndexRE.MatchString(abs.Path) {
+	if pagePathRE.MatchString(abs.Path) {
+		return true
+	}
+	// Preserve WordPress post permalinks like /blog/?p=1234.
+	if abs.Query().Get("p") == "" && archiveIndexRE.MatchString(abs.Path) {
 		return true
 	}
 	q := abs.Query()
