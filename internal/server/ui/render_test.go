@@ -315,3 +315,140 @@ func TestRenderMarkdownWithOptionsInternalLinks(t *testing.T) {
 		t.Fatalf("expected percent-encoded fragment preserved, got:\n%s", encRes.HTML)
 	}
 }
+
+func TestRenderMarkdownInBodyTOCAnchorRewriteAndNotePrefix(t *testing.T) {
+	md := strings.Join([]string{
+		"目录：",
+		"",
+		"- [1.2 同源策略 – 跨域问题的“罪魁祸首”](#12-%E5%90%8C%E6%BA%90%E7%AD%96%E7%95%A5--%E8%B7%A8%E5%9F%9F%E9%97%AE%E9%A2%98%E7%9A%84%E7%BD%AA%E9%AD%81%E7%A5%B8%E9%A6%96)",
+		"- [跳转到主机名](#%E4%B8%BB%E6%9C%BA%E5%90%8D)",
+		"- [2019](#bib.bib47)",
+		"- 脚注引用[^1]",
+		"",
+		"## 1.2 同源策略 – 跨域问题的“罪魁祸首”",
+		"",
+		"正文。",
+		"",
+		"## 主机名[#](#%E4%B8%BB%E6%9C%BA%E5%90%8D)",
+		"",
+		"更多正文。",
+		"",
+		"[^1]: 脚注说明。",
+	}, "\n")
+
+	out, toc, err := RenderMarkdown(md, "art-toc")
+	if err != nil {
+		t.Fatalf("render markdown: %v", err)
+	}
+	if len(toc) != 2 {
+		t.Fatalf("expected 2 TOC entries, got %d: %+v", len(toc), toc)
+	}
+	s := string(out)
+	wantCorsLink := `href="#` + toc[0].ID + `"`
+	wantHostLink := `href="#` + toc[1].ID + `"`
+	if !strings.Contains(s, wantCorsLink) {
+		t.Fatalf("expected Chinese TOC link rewritten to %s, got:\n%s", wantCorsLink, s)
+	}
+	if !strings.Contains(s, wantHostLink) {
+		t.Fatalf("expected permalink TOC link rewritten to %s, got:\n%s", wantHostLink, s)
+	}
+	if !strings.Contains(s, `href="#bib.bib47"`) {
+		t.Fatalf("expected unmatched anchor left untouched, got:\n%s", s)
+	}
+	if !strings.Contains(s, `href="#fn:1"`) {
+		t.Fatalf("expected footnote target link left untouched, got:\n%s", s)
+	}
+
+	noteHTML, err := renderNoteMarkdown("# 主机名\n\n笔记内容。", "art-toc")
+	if err != nil {
+		t.Fatalf("render note markdown: %v", err)
+	}
+	ns := string(noteHTML)
+	if !strings.Contains(ns, `id="note-`) {
+		t.Fatalf("expected note heading ID to use note- prefix, got:\n%s", ns)
+	}
+	if strings.Contains(ns, `id="`+toc[1].ID+`"`) {
+		t.Fatalf("note heading ID must not collide with article heading ID %q, got:\n%s", toc[1].ID, ns)
+	}
+}
+
+func TestRenderMarkdownAnchorEdgeCases(t *testing.T) {
+	md := strings.Join([]string{
+		"- [年份引用](https://example.com)",
+		"- [2019](#bib.bib47)",
+		"- [同源策略](#_Toc12345)",
+		"- [深层五级](#h5-deep)",
+		"- [重复章节二](#%E9%87%8D%E5%A4%8D)",
+		"",
+		"## 2019",
+		"",
+		"## 同源策略",
+		"",
+		"##### 深层五级",
+		"",
+		"## 重复",
+		"",
+		"## 重复",
+	}, "\n")
+
+	out, toc, err := RenderMarkdown(md, "art-edge")
+	if err != nil {
+		t.Fatalf("render markdown: %v", err)
+	}
+	s := string(out)
+
+	// Citation [2019](#bib.bib47) must NOT be hijacked onto heading "## 2019".
+	if !strings.Contains(s, `href="#bib.bib47"`) {
+		t.Fatalf("expected citation link #bib.bib47 left untouched, got:\n%s", s)
+	}
+	// Opaque TOC anchor with meaningful Chinese text should resolve to "## 同源策略".
+	if strings.Contains(s, `href="#_Toc12345"`) {
+		t.Fatalf("expected opaque TOC anchor rewritten to real heading ID, got:\n%s", s)
+	}
+	// h5/h6 must be excluded from sidebar TOC while still addressable by in-body links.
+	for _, entry := range toc {
+		if entry.Level > 4 || entry.Text == "深层五级" {
+			t.Fatalf("h5/h6 must not appear in sidebar TOC: %+v", toc)
+		}
+	}
+	if strings.Contains(s, `href="#h5-deep"`) {
+		t.Fatalf("expected h5 in-body anchor rewritten to rendered h5 ID, got:\n%s", s)
+	}
+
+	// Duplicate headings in notes must stay prefixed and map rawID (#intro-1) to #note-intro-1.
+	noteDup, err := renderNoteMarkdown("- [second](#intro-1)\n\n## Intro\n\n## Intro\n\n## 中文标题\n\n## 中文标题", "art-edge")
+	if err != nil {
+		t.Fatalf("render note markdown with duplicates: %v", err)
+	}
+	nd := string(noteDup)
+	if !strings.Contains(nd, `id="note-intro"`) || !strings.Contains(nd, `id="note-intro-1"`) {
+		t.Fatalf("expected prefixed duplicate note heading IDs, got:\n%s", nd)
+	}
+	if !strings.Contains(nd, `href="#note-intro-1"`) {
+		t.Fatalf("expected in-note link #intro-1 rewritten to #note-intro-1, got:\n%s", nd)
+	}
+	if !strings.Contains(nd, `id="note-`) {
+		t.Fatalf("expected note Chinese heading IDs to use note- prefix, got:\n%s", nd)
+	}
+
+	// Direct collision with a non-heading ID (fn:1) triggers sec-N fallback without duplicating IDs.
+	fc, _, _, err := postProcessRenderedHTML(`<div id="fn:1">Target</div><h2 id="fn:1">Collision</h2><h2 id="fn:1">Again</h2>`, RenderOptions{ArticleID: "art-fn"})
+	if err != nil {
+		t.Fatalf("postProcessRenderedHTML collision: %v", err)
+	}
+	if strings.Count(fc, `id="fn:1"`) != 1 {
+		t.Fatalf("expected exactly one id=\"fn:1\" (non-heading only), got:\n%s", fc)
+	}
+	if !strings.Contains(fc, `id="sec-1"`) || !strings.Contains(fc, `id="sec-2"`) {
+		t.Fatalf("expected colliding headings to fall back to sec-1 and sec-2, got:\n%s", fc)
+	}
+
+	// Colliding prefixed note heading falls back to note-sec-1.
+	nfc, _, _, err := postProcessRenderedHTML(`<div id="note-dup">Target</div><h2 id="dup">Dup</h2>`, RenderOptions{ArticleID: "art-fn", idPrefix: "note-"})
+	if err != nil {
+		t.Fatalf("postProcessRenderedHTML note collision: %v", err)
+	}
+	if !strings.Contains(nfc, `id="note-sec-1"`) {
+		t.Fatalf("expected colliding note heading to fall back to note-sec-1, got:\n%s", nfc)
+	}
+}

@@ -4929,6 +4929,7 @@ body:has(.bulk-action-bar.open) .toast-container {
 .search-tab:focus-visible,
 .manage-tab:focus-visible,
 .reader-side-tab:focus-visible,
+.toc-list a:focus-visible,
 .theme-card:focus-visible,
 .settings-link-item:focus-visible,
 .dropdown-item:focus-visible,

@@ -1249,7 +1249,7 @@ func (h *Handler) ArticlePage(w http.ResponseWriter, r *http.Request) {
 	}
 	var noteHTML template.HTML
 	if strings.TrimSpace(art.UserNote) != "" {
-		if renderedNote, _, nErr := RenderMarkdown(art.UserNote, art.ID); nErr == nil {
+		if renderedNote, nErr := renderNoteMarkdown(art.UserNote, art.ID); nErr == nil {
 			noteHTML = renderedNote
 		}
 	}
@@ -1380,7 +1380,7 @@ func (h *Handler) NotePreviewSubmit(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"error":"invalid json"}`))
 		return
 	}
-	rendered, _, err := RenderMarkdown(req.Markdown, id)
+	rendered, err := renderNoteMarkdown(req.Markdown, id)
 	if err != nil {
 		h.logger.Error("render note preview failed", "article_id", id, "err", err)
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")

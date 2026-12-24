@@ -9,6 +9,8 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/alecthomas/chroma/v2"
 	chromahtml "github.com/alecthomas/chroma/v2/formatters/html"
@@ -42,6 +44,7 @@ type RenderOptions struct {
 	ArticleID    string
 	ArticleTitle string
 	ResolveLinks LinkResolver
+	idPrefix     string
 }
 
 // RenderResult carries rendered HTML, extracted TOC, and link rewrite metadata.
@@ -68,6 +71,7 @@ var (
 	emptyAnchorLineRE = regexp.MustCompile(`^[ \t]*\[\]\(#[^)\s]+\)[ \t]*$`)
 	fenceLineRE       = regexp.MustCompile(`^[ \t]*(` + "`{3,}" + `|~{3,})(.*)$`)
 	calloutMarkerRE   = regexp.MustCompile(`(?i)^\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*`)
+	citationFragRE    = regexp.MustCompile(`(?i)^(bib|cite|ref|fn[:\-]|fnref|[sa]\d+\.[ft]\d+)`)
 	yamlKVLineRE      = regexp.MustCompile(`^[a-zA-Z0-9_-]+:\s+`)
 	imageFilenameRE   = regexp.MustCompile(`(?i)\.(?:png|jpe?g|gif|webp|svg|bmp|avif)$`)
 	codeLangAliases   = map[string]string{
@@ -353,6 +357,17 @@ func RenderMarkdown(rawMD string, articleID string, articleTitle ...string) (tem
 	return res.HTML, res.TOC, nil
 }
 
+func renderNoteMarkdown(rawMD, articleID string) (template.HTML, error) {
+	res, err := RenderMarkdownWithOptions(rawMD, RenderOptions{
+		ArticleID: articleID,
+		idPrefix:  "note-",
+	})
+	if err != nil {
+		return "", err
+	}
+	return res.HTML, nil
+}
+
 // RenderMarkdownWithOptions converts article.md into safe HTML, extracts TOC entries,
 // and optionally rewrites links pointing to archived articles in the local library.
 func RenderMarkdownWithOptions(rawMD string, opts RenderOptions) (RenderResult, error) {
@@ -513,9 +528,51 @@ func postProcessRenderedHTML(rawHTML string, opts RenderOptions) (string, []TOCE
 	var uniqueHashes []string
 	seenHashes := make(map[string]struct{})
 
-	usedIDs := make(map[string]bool)
+	// Collect non-heading IDs first (e.g. footnote targets) so heading IDs and anchor rewrites never collide with them.
+	allIDs := make(map[string]bool)
+	var collectIDs func(n *html.Node)
+	collectIDs = func(n *html.Node) {
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			if c.Type != html.ElementNode {
+				continue
+			}
+			tag := strings.ToLower(c.Data)
+			switch tag {
+			case "h1", "h2", "h3", "h4", "h5", "h6":
+			default:
+				if elID := strings.TrimSpace(getAttr(c, "id")); elID != "" {
+					allIDs[elID] = true
+				}
+			}
+			collectIDs(c)
+		}
+	}
+	collectIDs(root)
+
+	exactAlias := make(map[string]string)
+	compactAlias := make(map[string]string)
+	var hashLinks []*html.Node
 	var toc []TOCEntry
 	secCounter := 0
+
+	registerExact := func(key, targetID string) {
+		k := strings.ToLower(strings.TrimSpace(key))
+		if k == "" {
+			return
+		}
+		if _, exists := exactAlias[k]; !exists {
+			exactAlias[k] = targetID
+		}
+	}
+	registerCompact := func(key, targetID string) {
+		k := compactAnchorKey(key)
+		if k == "" {
+			return
+		}
+		if _, exists := compactAlias[k]; !exists {
+			compactAlias[k] = targetID
+		}
+	}
 
 	var walk func(n *html.Node, skip bool)
 	walk = func(n *html.Node, skip bool) {
@@ -534,24 +591,44 @@ func postProcessRenderedHTML(rawHTML string, opts RenderOptions) (string, []TOCE
 
 			switch tag {
 			case "h1", "h2", "h3", "h4", "h5", "h6":
+				permalinkFrags := extractHeadingPermalinkFragments(c)
 				stripHeadingPermalinks(c)
-				if tag == "h1" || tag == "h2" || tag == "h3" || tag == "h4" {
-					lvl := int(tag[1] - '0')
-					id := strings.TrimSpace(getAttr(c, "id"))
-					if id == "" || usedIDs[id] {
-						for {
-							secCounter++
-							cand := fmt.Sprintf("sec-%d", secCounter)
-							if !usedIDs[cand] {
-								id = cand
-								break
-							}
+				rawID := strings.TrimSpace(getAttr(c, "id"))
+				id := rawID
+				if id != "" && opts.idPrefix != "" {
+					id = opts.idPrefix + id
+				}
+				if id == "" || allIDs[id] {
+					for {
+						secCounter++
+						cand := fmt.Sprintf("%ssec-%d", opts.idPrefix, secCounter)
+						if !allIDs[cand] {
+							id = cand
+							break
 						}
-						setAttr(c, "id", id)
 					}
-					usedIDs[id] = true
-					txt := strings.TrimSpace(collectPlainText(c))
-					if txt != "" {
+				}
+				if id != rawID {
+					setAttr(c, "id", id)
+					if opts.idPrefix != "" && rawID != "" {
+						registerExact(rawID, id)
+					}
+				}
+				allIDs[id] = true
+				txt := strings.TrimSpace(collectPlainText(c))
+				for _, pf := range permalinkFrags {
+					registerExact(pf, id)
+					decoded := pf
+					if u, uErr := url.PathUnescape(pf); uErr == nil {
+						decoded = u
+						registerExact(decoded, id)
+					}
+					registerCompact(decoded, id)
+				}
+				if txt != "" {
+					registerCompact(txt, id)
+					if tag == "h1" || tag == "h2" || tag == "h3" || tag == "h4" {
+						lvl := int(tag[1] - '0')
 						toc = append(toc, TOCEntry{
 							Level: lvl,
 							ID:    id,
@@ -603,7 +680,9 @@ func postProcessRenderedHTML(rawHTML string, opts RenderOptions) (string, []TOCE
 				}
 				href := strings.TrimSpace(getAttr(c, "href"))
 				lowerHref := strings.ToLower(href)
-				if strings.HasPrefix(lowerHref, "http://") || strings.HasPrefix(lowerHref, "https://") {
+				if strings.HasPrefix(href, "#") && len(href) > 1 {
+					hashLinks = append(hashLinks, c)
+				} else if strings.HasPrefix(lowerHref, "http://") || strings.HasPrefix(lowerHref, "https://") {
 					setAttr(c, "target", "_blank")
 					setAttr(c, "rel", "noopener noreferrer")
 					if opts.ResolveLinks != nil {
@@ -653,6 +732,41 @@ func postProcessRenderedHTML(rawHTML string, opts RenderOptions) (string, []TOCE
 	}
 
 	walk(root, false)
+
+	// Rewrite in-body fragment links whose target ID was dropped by ASCII-only auto heading IDs.
+	for _, a := range hashLinks {
+		frag := strings.TrimPrefix(strings.TrimSpace(getAttr(a, "href")), "#")
+		if frag == "" {
+			continue
+		}
+		decoded := frag
+		if u, uErr := url.PathUnescape(frag); uErr == nil {
+			decoded = u
+		}
+		if allIDs[frag] || allIDs[decoded] {
+			continue
+		}
+		targetID := ""
+		if id, ok := exactAlias[strings.ToLower(frag)]; ok {
+			targetID = id
+		} else if id, ok := exactAlias[strings.ToLower(decoded)]; ok {
+			targetID = id
+		} else if k := compactAnchorKey(decoded); k != "" {
+			if id, ok := compactAlias[k]; ok {
+				targetID = id
+			}
+		}
+		if targetID == "" {
+			if k := compactAnchorKey(collectPlainText(a)); allowLinkTextAnchorFallback(decoded, k) {
+				if id, ok := compactAlias[k]; ok {
+					targetID = id
+				}
+			}
+		}
+		if targetID != "" {
+			setAttr(a, "href", "#"+targetID)
+		}
+	}
 
 	internalCount := 0
 	if opts.ResolveLinks != nil && len(linkCandidates) > 0 && len(uniqueHashes) > 0 {
@@ -858,6 +972,50 @@ func firstElementChild(n *html.Node) *html.Node {
 		}
 	}
 	return nil
+}
+
+func extractHeadingPermalinkFragments(h *html.Node) []string {
+	var frags []string
+	for c := h.FirstChild; c != nil; c = c.NextSibling {
+		if c.Type != html.ElementNode || !strings.EqualFold(c.Data, "a") || !isHeadingPermalinkLink(c) {
+			continue
+		}
+		href := strings.TrimSpace(getAttr(c, "href"))
+		if strings.HasPrefix(href, "#") && len(href) > 1 {
+			frags = append(frags, href[1:])
+		} else if u, err := url.Parse(href); err == nil && u.Fragment != "" {
+			frags = append(frags, u.Fragment)
+		}
+	}
+	return frags
+}
+
+func allowLinkTextAnchorFallback(decodedFrag, linkTextKey string) bool {
+	if linkTextKey == "" || utf8.RuneCountInString(linkTextKey) < 2 {
+		return false
+	}
+	allDigits := true
+	for _, r := range linkTextKey {
+		if !unicode.IsDigit(r) {
+			allDigits = false
+			break
+		}
+	}
+	if allDigits {
+		return false
+	}
+	return !citationFragRE.MatchString(strings.TrimSpace(decodedFrag))
+}
+
+func compactAnchorKey(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range strings.ToLower(s) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 func stripHeadingPermalinks(h *html.Node) {

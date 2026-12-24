@@ -52,21 +52,28 @@
     if (!mdBtn || !cleanBtn || !mdPanel || !cleanPanel) {
       return;
     }
+    function applyMode(mode, shouldSync) {
+      var isClean = mode === "clean";
+      mdBtn.classList.toggle("active", !isClean);
+      cleanBtn.classList.toggle("active", isClean);
+      mdPanel.style.display = isClean ? "none" : "block";
+      cleanPanel.style.display = isClean ? "block" : "none";
+      if (isClean) {
+        cancelReaderTOCJump();
+        var frame = cleanPanel.querySelector("iframe[data-src]");
+        if (frame && !frame.getAttribute("src")) {
+          frame.setAttribute("src", frame.getAttribute("data-src"));
+        }
+      } else if (shouldSync) {
+        syncReaderTOC({ forceScrollPanel: true });
+      }
+    }
+    setReaderDisplayMode = applyMode;
     mdBtn.addEventListener("click", function () {
-      mdBtn.classList.add("active");
-      cleanBtn.classList.remove("active");
-      mdPanel.style.display = "block";
-      cleanPanel.style.display = "none";
+      applyMode("md", true);
     });
     cleanBtn.addEventListener("click", function () {
-      cleanBtn.classList.add("active");
-      mdBtn.classList.remove("active");
-      mdPanel.style.display = "none";
-      cleanPanel.style.display = "block";
-      var frame = cleanPanel.querySelector("iframe[data-src]");
-      if (frame && !frame.getAttribute("src")) {
-        frame.setAttribute("src", frame.getAttribute("data-src"));
-      }
+      applyMode("clean", true);
     });
   }
 
@@ -1132,6 +1139,9 @@
   var clearBulkSelection = function () {};
   var toggleFocusMode = function () {};
   var toggleReaderSidebar = function () {};
+  var syncReaderTOC = function () {};
+  var setReaderDisplayMode = function () {};
+  var cancelReaderTOCJump = function () {};
 
   function anyBlockingModalOpen() {
     if (document.querySelector(".ui-modal.open")) return true;
@@ -1483,29 +1493,326 @@
   }
 
   function setupTOCScrollSpy() {
+    var bodyEl = document.querySelector("#mode-md-panel .reader-body");
     var links = Array.from(document.querySelectorAll("[data-toc-link]"));
-    if (links.length === 0 || typeof IntersectionObserver === "undefined") {
+    if (!bodyEl && links.length === 0) {
       return;
     }
-    var headings = links
-      .map(function (a) { return document.getElementById(a.getAttribute("data-toc-link")); })
-      .filter(Boolean);
-    if (headings.length === 0) {
-      return;
+
+    var mdPanel = document.getElementById("mode-md-panel");
+    var tocPanel = document.getElementById("reader-tab-toc");
+
+    function isModifiedClick(ev) {
+      return !!(ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey || ev.button !== 0);
     }
-    function setActive(id) {
-      links.forEach(function (a) {
-        a.classList.toggle("active", a.getAttribute("data-toc-link") === id);
-      });
+
+    function safeDecodeFragment(raw) {
+      try {
+        return decodeURIComponent(raw);
+      } catch (err) {
+        if (window.console && typeof window.console.warn === "function") {
+          window.console.warn("[yunge] decode anchor fragment failed:", raw, err);
+        }
+        return raw;
+      }
     }
-    var observer = new IntersectionObserver(function (entries) {
-      entries.forEach(function (entry) {
-        if (entry.isIntersecting && entry.target && entry.target.id) {
-          setActive(entry.target.id);
+
+    function findBodyTarget(id) {
+      if (!id) return null;
+      if (bodyEl) {
+        return bodyEl.querySelector('[id="' + cssEsc(id) + '"]');
+      }
+      return document.getElementById(id);
+    }
+
+    function ensurePureMarkdownMode() {
+      if (!mdPanel) return false;
+      if (window.getComputedStyle(mdPanel).display !== "none") {
+        return false;
+      }
+      setReaderDisplayMode("md", false);
+      return true;
+    }
+
+    function getAnchorOffset(el) {
+      if (document.body.classList.contains("focus-mode")) {
+        return 24;
+      }
+      var marginTop = el ? parseFloat(window.getComputedStyle(el).scrollMarginTop) : 0;
+      if (!marginTop || isNaN(marginTop)) {
+        marginTop = 74;
+      }
+      var maxStickyBottom = 0;
+      [".mobile-header", ".reader-topbar"].forEach(function (sel) {
+        var hdr = document.querySelector(sel);
+        if (!hdr) return;
+        var cs = window.getComputedStyle(hdr);
+        if (cs.display === "none" || cs.visibility === "hidden") return;
+        if (cs.position !== "sticky" && cs.position !== "fixed") return;
+        var r = hdr.getBoundingClientRect();
+        if (r.height > 0 && r.bottom > maxStickyBottom) {
+          maxStickyBottom = r.bottom;
         }
       });
-    }, { rootMargin: "-10% 0px -75% 0px", threshold: 0 });
-    headings.forEach(function (h) { observer.observe(h); });
+      return Math.max(marginTop, maxStickyBottom > 0 ? Math.ceil(maxStickyBottom + 16) : 0);
+    }
+
+    var items = links.map(function (a) {
+      var id = a.getAttribute("data-toc-link") || "";
+      return { id: id, link: a, heading: findBodyTarget(id) };
+    }).filter(function (item) {
+      return item.id && item.heading;
+    });
+
+    var itemById = Object.create(null);
+    items.forEach(function (item) {
+      itemById[item.id] = item;
+    });
+
+    var activeId = "";
+    var clickLockId = "";
+    var clickLockTarget = null;
+    var clickLockRetries = 0;
+    var clickLockTimer = null;
+    var waitingForSmoothEnd = false;
+    var manualTOCScrollUntil = 0;
+    var rafPending = false;
+
+    function clearClickLock() {
+      clickLockId = "";
+      clickLockTarget = null;
+      clickLockRetries = 0;
+      waitingForSmoothEnd = false;
+      if (clickLockTimer) {
+        clearTimeout(clickLockTimer);
+        clickLockTimer = null;
+      }
+    }
+    cancelReaderTOCJump = clearClickLock;
+
+    if (tocPanel) {
+      // Only pause TOC panel auto-follow when the user actively scrolls the panel itself.
+      var markManualTOCScroll = function () {
+        manualTOCScrollUntil = Date.now() + 2500;
+      };
+      tocPanel.addEventListener("wheel", markManualTOCScroll, { passive: true });
+      tocPanel.addEventListener("touchmove", markManualTOCScroll, { passive: true });
+    }
+
+    function scrollTOCPanelToLink(link, force) {
+      if (!tocPanel || !link || !tocPanel.classList.contains("active")) return;
+      if (tocPanel.scrollHeight <= tocPanel.clientHeight + 2) return;
+      if (!force && Date.now() < manualTOCScrollUntil) return;
+      var panelRect = tocPanel.getBoundingClientRect();
+      var linkRect = link.getBoundingClientRect();
+      var pad = 32;
+      if (linkRect.top >= panelRect.top + pad && linkRect.bottom <= panelRect.bottom - pad) {
+        return;
+      }
+      var targetTop = tocPanel.scrollTop + (linkRect.top - panelRect.top) - (tocPanel.clientHeight / 2) + (linkRect.height / 2);
+      var maxTop = Math.max(0, tocPanel.scrollHeight - tocPanel.clientHeight);
+      targetTop = Math.max(0, Math.min(maxTop, targetTop));
+      tocPanel.scrollTo({ top: targetTop, behavior: force ? "auto" : smoothScrollBehavior() });
+    }
+
+    function setActive(id, opts) {
+      if (items.length === 0 || !id) return;
+      var forcePanel = !!(opts && opts.forceScrollPanel);
+      var shouldScrollPanel = !!(opts && opts.scrollPanel);
+      var changed = id !== activeId;
+      if (changed) {
+        activeId = id;
+        items.forEach(function (item) {
+          var on = item.id === id;
+          item.link.classList.toggle("active", on);
+          if (on) {
+            item.link.setAttribute("aria-current", "location");
+          } else {
+            item.link.removeAttribute("aria-current");
+          }
+        });
+      }
+      if ((forcePanel || (shouldScrollPanel && changed)) && itemById[id]) {
+        scrollTOCPanelToLink(itemById[id].link, forcePanel);
+      }
+    }
+
+    function finalizeLockedScroll() {
+      waitingForSmoothEnd = false;
+      if (mdPanel && window.getComputedStyle(mdPanel).display === "none") {
+        clearClickLock();
+        return;
+      }
+      var target = clickLockTarget;
+      var lockId = clickLockId;
+      if (!lockId && !target) return;
+      // Re-align once or twice if lazy-loaded images expanded the document height mid-jump.
+      if (target && clickLockRetries < 2) {
+        var offset = getAnchorOffset(target);
+        var maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+        var delta = target.getBoundingClientRect().top - offset;
+        var desiredY = Math.max(0, Math.min(maxScroll, Math.round(window.scrollY + delta)));
+        if (Math.abs(desiredY - window.scrollY) > 4) {
+          clickLockRetries++;
+          window.scrollTo({ top: desiredY, behavior: "auto" });
+          if (clickLockTimer) clearTimeout(clickLockTimer);
+          clickLockTimer = setTimeout(finalizeLockedScroll, 180);
+          return;
+        }
+      }
+      clearClickLock();
+      if (lockId && itemById[lockId]) {
+        setActive(lockId, { scrollPanel: true });
+      } else {
+        syncNow({ forceScrollPanel: false });
+      }
+    }
+
+    function scrollToTarget(targetEl, tocId) {
+      if (!targetEl) return;
+      ensurePureMarkdownMode();
+      manualTOCScrollUntil = 0;
+      var offset = getAnchorOffset(targetEl);
+      var targetY = Math.max(0, Math.round(window.scrollY + targetEl.getBoundingClientRect().top - offset));
+      var distance = Math.abs(targetY - window.scrollY);
+      var behavior = distance > window.innerHeight * 2.5 ? "auto" : smoothScrollBehavior();
+      clearClickLock();
+      clickLockTarget = targetEl;
+      waitingForSmoothEnd = behavior === "smooth";
+      if (tocId && itemById[tocId]) {
+        clickLockId = tocId;
+        setActive(tocId, { scrollPanel: true, forceScrollPanel: true });
+      }
+      window.scrollTo({ top: targetY, behavior: behavior });
+      if (targetEl.id && window.history && typeof window.history.replaceState === "function") {
+        try {
+          window.history.replaceState(null, "", "#" + targetEl.id);
+        } catch (err) {
+          if (window.console && typeof window.console.warn === "function") {
+            window.console.warn("[yunge] update anchor hash failed:", err);
+          }
+        }
+      }
+      if (behavior === "auto") {
+        clickLockTimer = setTimeout(finalizeLockedScroll, 120);
+      } else {
+        clickLockTimer = setTimeout(finalizeLockedScroll, 1600);
+      }
+    }
+
+    function computeCurrentHeadingId() {
+      if (items.length === 0) return "";
+      if (mdPanel && window.getComputedStyle(mdPanel).display === "none") {
+        return activeId;
+      }
+      var last = items[items.length - 1];
+      if (window.scrollY > 0 && window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 4) {
+        if (last.heading.getBoundingClientRect().top < window.innerHeight) {
+          return last.id;
+        }
+      }
+      var thresholdY = getAnchorOffset(items[0].heading) + 24;
+      var current = items[0].id;
+      for (var i = 0; i < items.length; i++) {
+        if (items[i].heading.getBoundingClientRect().top <= thresholdY) {
+          current = items[i].id;
+        } else {
+          break;
+        }
+      }
+      return current;
+    }
+
+    function syncNow(opts) {
+      if (items.length === 0) return;
+      var forcePanel = !!(opts && opts.forceScrollPanel);
+      if (clickLockId && !forcePanel) {
+        return;
+      }
+      var nextId = computeCurrentHeadingId();
+      if (nextId) {
+        setActive(nextId, { scrollPanel: true, forceScrollPanel: forcePanel });
+      }
+    }
+
+    function scheduleSync() {
+      if (items.length === 0 || rafPending) return;
+      rafPending = true;
+      window.requestAnimationFrame(function () {
+        rafPending = false;
+        syncNow({ forceScrollPanel: false });
+      });
+    }
+
+    items.forEach(function (item) {
+      item.link.addEventListener("click", function (ev) {
+        if (isModifiedClick(ev)) {
+          return;
+        }
+        ev.preventDefault();
+        scrollToTarget(item.heading, item.id);
+      });
+    });
+
+    if (bodyEl) {
+      bodyEl.addEventListener("click", function (ev) {
+        if (isModifiedClick(ev)) {
+          return;
+        }
+        var anchor = ev.target && ev.target.closest ? ev.target.closest('a[href^="#"]') : null;
+        if (!anchor) return;
+        var rawHref = anchor.getAttribute("href") || "";
+        if (rawHref.length <= 1) return;
+        var rawFrag = rawHref.slice(1);
+        var decoded = safeDecodeFragment(rawFrag);
+        var target = findBodyTarget(rawFrag) || (decoded !== rawFrag ? findBodyTarget(decoded) : null);
+        if (!target) return;
+        ev.preventDefault();
+        var matchedTocId = itemById[target.id] ? target.id : "";
+        scrollToTarget(target, matchedTocId);
+      });
+    }
+
+    // Register jump cancellation listeners even without sidebar TOC items so in-body anchor jumps never snap back.
+    window.addEventListener("scrollend", function () {
+      if (waitingForSmoothEnd && (clickLockId || clickLockTarget)) {
+        finalizeLockedScroll();
+      }
+    }, { passive: true });
+    window.addEventListener("wheel", clearClickLock, { passive: true });
+    window.addEventListener("touchstart", clearClickLock, { passive: true });
+    window.addEventListener("pointerdown", function (ev) {
+      if (!tocPanel || !tocPanel.contains(ev.target)) {
+        clearClickLock();
+      }
+    }, { passive: true });
+    window.addEventListener("keydown", function (ev) {
+      if (ev.key === "ArrowDown" || ev.key === "ArrowUp" || ev.key === "PageDown" || ev.key === "PageUp" || ev.key === "Home" || ev.key === "End" || ev.key === " ") {
+        clearClickLock();
+      }
+    }, { passive: true });
+
+    if (items.length > 0) {
+      window.addEventListener("scroll", scheduleSync, { passive: true });
+      window.addEventListener("resize", scheduleSync, { passive: true });
+
+      syncReaderTOC = function (opts) {
+        clearClickLock();
+        syncNow(opts);
+      };
+
+      var initHash = window.location.hash || "";
+      if (initHash && initHash.indexOf("#hl-") !== 0 && initHash.length > 1) {
+        var initFrag = safeDecodeFragment(initHash.slice(1));
+        if (itemById[initFrag]) {
+          setActive(initFrag, { forceScrollPanel: true });
+        } else {
+          syncNow({ forceScrollPanel: true });
+        }
+      } else {
+        syncNow({ forceScrollPanel: true });
+      }
+    }
   }
 
   function setupFontSizeControl() {
@@ -1949,6 +2256,9 @@
         focusBtn.setAttribute("aria-label", next ? "退出全屏" : "全屏阅读");
       }
       document.querySelectorAll("details.dropdown[open]").forEach(function (d) { d.removeAttribute("open"); });
+      if (!next) {
+        syncReaderTOC({ forceScrollPanel: true });
+      }
     };
     if (focusBtn) {
       focusBtn.addEventListener("click", function () { toggleFocusMode(); });
@@ -1993,6 +2303,9 @@
       var notesPanel = document.getElementById("reader-tab-notes");
       if (tocPanel) tocPanel.classList.toggle("active", name === "toc");
       if (notesPanel) notesPanel.classList.toggle("active", name === "notes");
+      if (name === "toc") {
+        syncReaderTOC({ forceScrollPanel: true });
+      }
     }
     tabBtns.forEach(function (b) {
       b.addEventListener("click", function () {

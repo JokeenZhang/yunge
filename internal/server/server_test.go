@@ -2761,7 +2761,7 @@ func TestNotePreviewSubmit(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &okResp); err != nil {
 		t.Fatalf("decode note preview json: %v body=%s", err, rec.Body.String())
 	}
-	if !strings.Contains(okResp.HTML, "<h1") || !strings.Contains(okResp.HTML, "Title") || !strings.Contains(okResp.HTML, "<strong>bold</strong>") {
+	if !strings.Contains(okResp.HTML, "<h1") || !strings.Contains(okResp.HTML, `id="note-title"`) || !strings.Contains(okResp.HTML, "Title") || !strings.Contains(okResp.HTML, "<strong>bold</strong>") {
 		t.Fatalf("unexpected rendered markdown HTML: %q", okResp.HTML)
 	}
 
