@@ -39,7 +39,7 @@ func Default() Config {
 		ListenAddr:   ":8080",
 		DBDir:        "./data/db",
 		DataDir:      "./data/vault",
-		Workers:      2,
+		Workers:      5,
 		LogLevel:     "info",
 		LogFormat:    "text",
 		CWebPPath:    "cwebp",
@@ -114,7 +114,7 @@ func Load(configPath string) (Config, error) {
 	}
 
 	if cfg.Workers < 1 {
-		cfg.Workers = 2
+		cfg.Workers = 5
 	}
 	if strings.TrimSpace(cfg.DBDir) == "" {
 		return cfg, fmt.Errorf("db_dir cannot be empty")

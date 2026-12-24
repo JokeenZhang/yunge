@@ -362,6 +362,9 @@ func (d *DB) DeleteUser(ctx context.Context, userID string) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM paused_hosts WHERE user_id = ?`, userID); err != nil {
 		return fmt.Errorf("delete paused hosts for user: %w", err)
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM user_queue_prefs WHERE user_id = ?`, userID); err != nil {
+		return fmt.Errorf("delete queue prefs for user: %w", err)
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM users WHERE id = ?`, userID); err != nil {
 		return fmt.Errorf("delete user: %w", err)
 	}

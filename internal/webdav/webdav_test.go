@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/yunge-org/yunge/internal/db/meta"
+	"github.com/yunge-org/yunge/internal/vault"
 )
 
 func openTestMetaDB(t *testing.T) (*meta.DB, string) {
@@ -460,5 +461,85 @@ func TestWebDAVSecurityAndConfigUpdateGuards(t *testing.T) {
 	dstCol, err := db2.GetCollection(ctx, gotRules[0].CollectionID)
 	if err != nil || dstCol.Name != "Ops 合集" || gotRules[0].CollectionID == srcCol.ID {
 		t.Fatalf("expected imported organize rule collection_id remapped to new ULID, rule=%+v col=%+v err=%v", gotRules[0], dstCol, err)
+	}
+}
+
+func TestCrawlPrefsAndRateLimitBackupRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	srcDB, _ := openTestMetaDB(t)
+	if err := srcDB.SetCrawlPrefs(ctx, meta.CrawlPrefs{MaxConcurrentSites: 4}); err != nil {
+		t.Fatalf("set crawl prefs: %v", err)
+	}
+	if _, err := srcDB.UpsertSite(ctx, meta.Site{
+		ID:      meta.NewID(),
+		SiteKey: "fast.example.com",
+		Host:    "fast.example.com",
+		Title:   "Fast Blog",
+		BaseURL: "https://fast.example.com",
+		Mode:    "tracked",
+		Config:  meta.SiteConfig{RateLimitMS: 800},
+	}); err != nil {
+		t.Fatalf("upsert site: %v", err)
+	}
+
+	bundle, err := ExportUserData(ctx, srcDB)
+	if err != nil || bundle.CrawlPrefs == nil || bundle.CrawlPrefs.MaxConcurrentSites != 4 {
+		t.Fatalf("export crawl prefs failed: %+v err=%v", bundle.CrawlPrefs, err)
+	}
+	if len(bundle.Sites) != 1 || bundle.Sites[0].Config.RateLimitMS != 800 {
+		t.Fatalf("export site rate_limit_ms failed: %+v", bundle.Sites)
+	}
+
+	dstDB, _ := openTestMetaDB(t)
+	dstVault := t.TempDir()
+	rep, err := ImportUserData(ctx, dstDB, dstVault, bundle, ModeMerge)
+	if err != nil || !rep.CrawlPrefsUpdated {
+		t.Fatalf("import crawl prefs failed: %+v err=%v", rep, err)
+	}
+	gotPrefs, err := dstDB.GetCrawlPrefs(ctx)
+	if err != nil || gotPrefs.MaxConcurrentSites != 4 {
+		t.Fatalf("expected imported max_concurrent_sites=4, got %+v err=%v", gotPrefs, err)
+	}
+	if _, ok, err := vault.ReadCrawlPrefs(dstVault); err != nil || !ok {
+		t.Fatalf("expected vault/crawl_prefs.json synced, ok=%v err=%v", ok, err)
+	}
+	gotSite, err := dstDB.GetSiteByKey(ctx, "fast.example.com")
+	if err != nil || gotSite.Config.RateLimitMS != 800 {
+		t.Fatalf("expected imported rate_limit_ms=800, got %+v err=%v", gotSite.Config, err)
+	}
+
+	// Overwrite with omitted crawl_prefs resets to default (2).
+	if _, err := ImportUserData(ctx, dstDB, dstVault, UserDataBundle{
+		SchemaVersion: SchemaVersion,
+		Kind:          KindUserData,
+	}, ModeOverwrite); err != nil {
+		t.Fatalf("overwrite reset crawl prefs: %v", err)
+	}
+	resetPrefs, _ := dstDB.GetCrawlPrefs(ctx)
+	if resetPrefs.MaxConcurrentSites != meta.DefaultMaxConcurrentSites {
+		t.Fatalf("expected overwrite reset to default=2, got %+v", resetPrefs)
+	}
+
+	// Reject out-of-range crawl_prefs and rate_limit_ms before mutating DB.
+	badCP := meta.CrawlPrefs{MaxConcurrentSites: 9}
+	if _, err := ImportUserData(ctx, dstDB, dstVault, UserDataBundle{
+		SchemaVersion: SchemaVersion,
+		Kind:          KindUserData,
+		CrawlPrefs:    &badCP,
+	}, ModeMerge); !errors.Is(err, ErrInvalidBackup) {
+		t.Fatalf("expected ErrInvalidBackup for bad crawl_prefs, got %v", err)
+	}
+	if _, err := ImportUserData(ctx, dstDB, dstVault, UserDataBundle{
+		SchemaVersion: SchemaVersion,
+		Kind:          KindUserData,
+		Sites: []SiteEntry{{
+			SiteKey: "bad.example.com",
+			Host:    "bad.example.com",
+			BaseURL: "https://bad.example.com",
+			Mode:    "tracked",
+			Config:  meta.SiteConfig{RateLimitMS: 50},
+		}},
+	}, ModeMerge); !errors.Is(err, ErrInvalidBackup) {
+		t.Fatalf("expected ErrInvalidBackup for bad rate_limit_ms, got %v", err)
 	}
 }

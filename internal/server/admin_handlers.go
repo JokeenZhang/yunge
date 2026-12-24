@@ -419,6 +419,9 @@ func (s *Server) handleAdminJobsCancelQueuedSubmit(w http.ResponseWriter, r *htt
 		http.Redirect(w, r, safeAdminJobsErr(r.FormValue("return_to"), "取消排队任务失败"), http.StatusSeeOther)
 		return
 	}
+	if s.runner != nil && n > 0 {
+		s.runner.NotifyAllJobs()
+	}
 	http.Redirect(w, r, safeAdminJobsReturn(r.FormValue("return_to"), fmt.Sprintf("已取消 %d 条排队任务", n)), http.StatusSeeOther)
 }
 
@@ -462,6 +465,9 @@ func (s *Server) handleAdminJobCancelSubmit(w http.ResponseWriter, r *http.Reque
 		s.logger.Warn("admin cancel job failed", "job_id", id, "err", cErr)
 		http.Redirect(w, r, safeAdminJobsErr(r.FormValue("return_to"), "任务不存在或当前状态不可取消"), http.StatusSeeOther)
 		return
+	}
+	if s.runner != nil {
+		s.runner.NotifyAllJobs()
 	}
 	http.Redirect(w, r, safeAdminJobsReturn(r.FormValue("return_to"), "任务已取消"), http.StatusSeeOther)
 }
@@ -713,6 +719,9 @@ func (s *Server) handleAdminAPICancelQueued(w http.ResponseWriter, r *http.Reque
 		writeJSONErr(w, http.StatusInternalServerError, "failed canceling queued jobs")
 		return
 	}
+	if s.runner != nil && n > 0 {
+		s.runner.NotifyAllJobs()
+	}
 	writeJSONData(w, http.StatusOK, map[string]any{"canceled": n})
 }
 
@@ -752,6 +761,9 @@ func (s *Server) handleAdminAPIJobCancel(w http.ResponseWriter, r *http.Request)
 	if err != nil {
 		writeJSONErr(w, http.StatusNotFound, "job not found or not cancelable")
 		return
+	}
+	if s.runner != nil {
+		s.runner.NotifyAllJobs()
 	}
 	writeJSONData(w, http.StatusOK, job)
 }

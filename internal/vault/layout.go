@@ -721,6 +721,38 @@ func ReadUIPrefsRaw(vaultDir string) (string, bool, error) {
 	return string(raw), true, nil
 }
 
+// SyncCrawlPrefs atomically persists portable crawl scheduling preferences to vault/crawl_prefs.json.
+func SyncCrawlPrefs(vaultDir string, prefs meta.CrawlPrefs) error {
+	if err := meta.ValidateCrawlPrefs(prefs); err != nil {
+		return err
+	}
+	if err := Init(vaultDir); err != nil {
+		return err
+	}
+	dst := filepath.Join(vaultDir, "crawl_prefs.json")
+	return writeJSONAtomic(vaultDir, dst, prefs)
+}
+
+// ReadCrawlPrefs loads and validates vault/crawl_prefs.json for Storage-First rebuild.
+func ReadCrawlPrefs(vaultDir string) (meta.CrawlPrefs, bool, error) {
+	path := filepath.Join(vaultDir, "crawl_prefs.json")
+	raw, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return meta.DefaultCrawlPrefs(), false, nil
+	}
+	if err != nil {
+		return meta.DefaultCrawlPrefs(), false, fmt.Errorf("read crawl_prefs.json: %w", err)
+	}
+	var prefs meta.CrawlPrefs
+	if err := json.Unmarshal(raw, &prefs); err != nil {
+		return meta.DefaultCrawlPrefs(), false, fmt.Errorf("parse crawl_prefs.json: %w", err)
+	}
+	if err := meta.ValidateCrawlPrefs(prefs); err != nil {
+		return meta.DefaultCrawlPrefs(), false, fmt.Errorf("invalid crawl_prefs.json: %w", err)
+	}
+	return prefs, true, nil
+}
+
 func writeJSONAtomic(vaultDir, dstPath string, v any) error {
 	b, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {

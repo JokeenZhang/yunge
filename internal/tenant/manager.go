@@ -532,6 +532,11 @@ func (m *Manager) openWorkspace(userID string, runner *queue.Runner) (*Workspace
 	}
 
 	userSched := m.opts.Scheduler.WithUser(userID)
+	if prefs, pErr := metaDB.GetCrawlPrefs(context.Background()); pErr != nil {
+		m.logger.Warn("read user crawl prefs on workspace open failed", "user_id", userID, "err", pErr)
+	} else if sErr := userSched.SetMaxConcurrentSites(context.Background(), prefs.MaxConcurrentSites); sErr != nil {
+		m.logger.Warn("sync user crawl prefs to scheduler failed", "user_id", userID, "max_concurrent_sites", prefs.MaxConcurrentSites, "err", sErr)
+	}
 	mediaStore := media.NewStore(vaultDir, metaDB, m.transcode, m.logger)
 	pipeline := capture.NewPipeline(vaultDir, metaDB, mediaStore, m.opts.RendererURL, m.opts.UserAgent, m.logger)
 	if runner != nil {

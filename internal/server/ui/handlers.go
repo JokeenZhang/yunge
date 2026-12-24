@@ -855,9 +855,11 @@ func (h *Handler) DiscoverPage(w http.ResponseWriter, r *http.Request) {
 	}
 	groups, _ := h.metaDB.ListSiteGroups(ctx)
 	defaultSelector := ""
+	defaultRateLimitMS := 0
 	sampleURL := ""
 	if batch != nil {
 		defaultSelector = batch.Site.Config.ContentSelector
+		defaultRateLimitMS = batch.Site.Config.RateLimitMS
 		if defaultSelector == "" {
 			defaultSelector = capture.DefaultContentSelector(batch.Site.Host)
 		}
@@ -896,6 +898,7 @@ func (h *Handler) DiscoverPage(w http.ResponseWriter, r *http.Request) {
 		"Batch":                   batch,
 		"Groups":                  groups,
 		"DefaultSelector":         defaultSelector,
+		"DefaultRateLimitMS":      defaultRateLimitMS,
 		"SampleURL":               sampleURL,
 		"BuiltinRules":            capture.BuiltinSiteRules(),
 		"PrefillURL":              prefillURL,
@@ -966,6 +969,15 @@ func (h *Handler) DiscoverCommitSubmit(w http.ResponseWriter, r *http.Request) {
 	batchID := r.PathValue("batch_id")
 	_ = r.ParseForm()
 	prefixes := r.Form["prefixes"]
+	rateLimitMS := 0
+	if rawRL := strings.TrimSpace(r.FormValue("rate_limit_ms")); rawRL != "" && rawRL != "0" {
+		v, pErr := strconv.Atoi(rawRL)
+		if pErr != nil || meta.ValidateSiteRateLimitMS(v) != nil {
+			http.Redirect(w, r, "/discover?batch_id="+urlQueryEscape(batchID)+"&err="+urlQueryEscape("单站抓取间隔必须是 0（默认 2000-4000ms）或 200 到 60000 之间的整数（毫秒）"), http.StatusSeeOther)
+			return
+		}
+		rateLimitMS = v
+	}
 	res, err := h.discovery.Commit(r.Context(), batchID, discovery.CommitRequest{
 		SelectedPrefixes: prefixes,
 		IncludeRegex:     strings.TrimSpace(r.FormValue("include_regex")),
@@ -973,6 +985,7 @@ func (h *Handler) DiscoverCommitSubmit(w http.ResponseWriter, r *http.Request) {
 		GroupID:          strings.TrimSpace(r.FormValue("group_id")),
 		Title:            strings.TrimSpace(r.FormValue("title")),
 		ContentSelector:  strings.TrimSpace(r.FormValue("content_selector")),
+		RateLimitMS:      rateLimitMS,
 		SyncEnabled:      r.FormValue("sync_enabled") == "1",
 	})
 	if err != nil {
@@ -1106,7 +1119,7 @@ func (h *Handler) CaptureSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if h.runner != nil {
-		h.runner.NotifyJob()
+		h.runner.NotifyManualJob()
 	}
 	http.Redirect(w, r, "/?msg="+urlQueryEscape(fmt.Sprintf("已加入单篇抓取队列（任务 #%d）", job.ID)), http.StatusSeeOther)
 }
@@ -1333,7 +1346,7 @@ func (h *Handler) RecaptureSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if h.runner != nil {
-		h.runner.NotifyJob()
+		h.runner.NotifyManualJob()
 	}
 	http.Redirect(w, r, "/articles/"+art.PublicID()+"?msg="+urlQueryEscape(label), http.StatusSeeOther)
 }
@@ -1524,8 +1537,9 @@ func (h *Handler) JobsPage(w http.ResponseWriter, r *http.Request) {
 		"Hosts":           page.Hosts,
 		"ActiveHosts":     activeHosts,
 		"CompletedHosts":  completedHosts,
-		"Paused":          page.Paused,
-		"CanControlQueue": !h.multiUser,
+		"Paused":             page.Paused,
+		"MaxConcurrentSites": page.MaxConcurrentSites,
+		"CanControlQueue":    !h.multiUser,
 		"ActiveStatus":   status,
 		"ActiveHost":    host,
 		"SearchQ":       searchQ,
@@ -1634,6 +1648,9 @@ func (h *Handler) CancelJobSubmit(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, safeJobsReturnURL(ret, "该任务当前不可取消"), http.StatusSeeOther)
 		return
 	}
+	if h.runner != nil {
+		h.runner.NotifyAllJobs()
+	}
 	http.Redirect(w, r, safeJobsReturnURL(ret, fmt.Sprintf("已取消任务 #%d", id)), http.StatusSeeOther)
 }
 
@@ -1646,6 +1663,9 @@ func (h *Handler) CancelQueuedSubmit(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.Redirect(w, r, safeJobsReturnURL(ret, "取消排队失败："+err.Error()), http.StatusSeeOther)
 		return
+	}
+	if h.runner != nil && n > 0 {
+		h.runner.NotifyAllJobs()
 	}
 	if host != "" {
 		http.Redirect(w, r, safeJobsReturnURL(ret, fmt.Sprintf("已取消 %s 的 %d 条排队任务", host, n)), http.StatusSeeOther)
@@ -1720,8 +1740,50 @@ func (h *Handler) PauseHostSubmit(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, appendQueryMsg(safeJobsBaseURL(ret), "err", "暂停该站失败，请查看服务日志"), http.StatusSeeOther)
 		return
 	}
+	if h.runner != nil {
+		h.runner.NotifyAllJobs()
+	}
 	h.logger.Info("crawl host paused via ui", "user_id", h.scheduler.ScopeUserID(), "host", host)
 	http.Redirect(w, r, safeJobsReturnURL(ret, fmt.Sprintf("已暂停 %s 的后续抓取（正在执行的任务会平稳结束，重启后保持暂停）", host)), http.StatusSeeOther)
+}
+
+// UpdateCrawlPrefsSubmit handles POST /jobs/crawl-prefs updating the caller's bulk-site slot limit.
+func (h *Handler) UpdateCrawlPrefsSubmit(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		h.logger.Warn("ui parse crawl prefs form failed", "err", err)
+		http.Redirect(w, r, appendQueryMsg(safeJobsBaseURL(""), "err", "请求参数解析失败"), http.StatusSeeOther)
+		return
+	}
+	ret := r.FormValue("return_to")
+	raw := strings.TrimSpace(r.FormValue("max_concurrent_sites"))
+	n, err := strconv.Atoi(raw)
+	prefs := meta.CrawlPrefs{MaxConcurrentSites: n}
+	if err != nil || meta.ValidateCrawlPrefs(prefs) != nil {
+		http.Redirect(w, r, appendQueryMsg(safeJobsBaseURL(ret), "err", "同时抓取站点数必须是 1 到 5 之间的整数"), http.StatusSeeOther)
+		return
+	}
+	if h.vaultDir != "" {
+		if err := vault.SyncCrawlPrefs(h.vaultDir, prefs); err != nil {
+			h.logger.Error("ui sync crawl_prefs.json failed", "err", err)
+			http.Redirect(w, r, appendQueryMsg(safeJobsBaseURL(ret), "err", "写入 crawl_prefs.json 失败，请查看服务日志"), http.StatusSeeOther)
+			return
+		}
+	}
+	if err := h.metaDB.SetCrawlPrefs(r.Context(), prefs); err != nil {
+		h.logger.Error("ui save crawl prefs failed", "err", err)
+		http.Redirect(w, r, appendQueryMsg(safeJobsBaseURL(ret), "err", "保存抓取并发偏好失败，请查看服务日志"), http.StatusSeeOther)
+		return
+	}
+	if err := h.scheduler.SetMaxConcurrentSites(r.Context(), prefs.MaxConcurrentSites); err != nil {
+		h.logger.Error("ui sync scheduler max_concurrent_sites failed", "err", err)
+		http.Redirect(w, r, appendQueryMsg(safeJobsBaseURL(ret), "err", "更新调度槽位失败，请查看服务日志"), http.StatusSeeOther)
+		return
+	}
+	if h.runner != nil {
+		h.runner.NotifyAllJobs()
+	}
+	h.logger.Info("crawl concurrency preference updated", "user_id", h.scheduler.ScopeUserID(), "max_concurrent_sites", prefs.MaxConcurrentSites)
+	http.Redirect(w, r, safeJobsReturnURL(ret, fmt.Sprintf("已保存同时抓取站点数：%d（固定槽位，不自动轮转）", prefs.MaxConcurrentSites)), http.StatusSeeOther)
 }
 
 // ResumeHostSubmit handles POST /jobs/resume-host for a single host within the caller's scope.
@@ -2323,6 +2385,19 @@ func (h *Handler) UpdateSiteSubmit(w http.ResponseWriter, r *http.Request) {
 	cfg := existing.Config
 	if _, ok := r.Form["content_selector"]; ok {
 		cfg.ContentSelector = strings.TrimSpace(r.FormValue("content_selector"))
+	}
+	if _, ok := r.Form["rate_limit_ms"]; ok {
+		rawRL := strings.TrimSpace(r.FormValue("rate_limit_ms"))
+		if rawRL == "" || rawRL == "0" {
+			cfg.RateLimitMS = 0
+		} else {
+			rl, pErr := strconv.Atoi(rawRL)
+			if pErr != nil || meta.ValidateSiteRateLimitMS(rl) != nil {
+				http.Redirect(w, r, "/manage?err="+urlQueryEscape("抓取间隔必须是 0（默认 2000-4000ms）或 200 到 60000 之间的整数（毫秒）"), http.StatusSeeOther)
+				return
+			}
+			cfg.RateLimitMS = rl
+		}
 	}
 	watchEnabled := r.FormValue("watch_enabled") == "1"
 	watchInterval := existing.WatchIntervalHours

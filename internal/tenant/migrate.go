@@ -31,6 +31,7 @@ var legacyVaultEntries = []string{
 	"yunge.json",
 	"triage_rules.json",
 	"organize_rules.json",
+	"crawl_prefs.json",
 }
 
 var legacyDBFiles = []string{
@@ -202,10 +203,19 @@ func (m *Manager) MigrateLegacyData(ctx context.Context, targetUserID string) (i
 		}
 		rowsErr := rows.Err()
 		_ = rows.Close()
+		prefs, gErr := mdb.GetCrawlPrefs(ctx)
 		_ = mdb.Close()
 		if rowsErr != nil {
 			rollback()
 			return 0, fmt.Errorf("iterate legacy crawl_jobs: %w", rowsErr)
+		}
+		if gErr != nil {
+			rollback()
+			return 0, fmt.Errorf("read legacy crawl_prefs: %w", gErr)
+		}
+		if sErr := m.opts.Scheduler.WithUser(targetUserID).SetMaxConcurrentSites(ctx, prefs.MaxConcurrentSites); sErr != nil {
+			rollback()
+			return 0, fmt.Errorf("sync legacy crawl_prefs into system.sqlite: %w", sErr)
 		}
 		if len(items) > 0 {
 			n, eErr := m.opts.Scheduler.EnqueueBatch(ctx, items)

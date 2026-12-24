@@ -580,9 +580,13 @@ func TestMultiUserSetupLoginRBACAndIsolation(t *testing.T) {
 		t.Fatalf("expected err= redirect on invalid job cancel, got code=%d loc=%q", badCancel.Code, badCancel.Header().Get("Location"))
 	}
 
-	// Pause a host for bob so we verify DeleteUser cleans paused_hosts rows too.
-	if err := queue.NewScheduler(sysDB).WithUser(bob.ID).SetHostPaused(ctx, "bob-paused.example.com", true); err != nil {
+	// Pause a host and save crawl prefs for bob so we verify DeleteUser cleans both tables.
+	bobSched := queue.NewScheduler(sysDB).WithUser(bob.ID)
+	if err := bobSched.SetHostPaused(ctx, "bob-paused.example.com", true); err != nil {
 		t.Fatalf("pause bob host before delete: %v", err)
+	}
+	if err := bobSched.SetMaxConcurrentSites(ctx, 4); err != nil {
+		t.Fatalf("set bob crawl prefs before delete: %v", err)
 	}
 
 	// Admin deletes bob with delete_data=1 -> user record and disk workspace removed.
@@ -600,6 +604,10 @@ func TestMultiUserSetupLoginRBACAndIsolation(t *testing.T) {
 	var leftoverPaused int
 	if err := sysDB.ReadPool().QueryRowContext(ctx, `SELECT COUNT(*) FROM paused_hosts WHERE user_id = ?`, bob.ID).Scan(&leftoverPaused); err != nil || leftoverPaused != 0 {
 		t.Fatalf("expected bob paused_hosts cleaned on delete, got %d err=%v", leftoverPaused, err)
+	}
+	var leftoverPrefs int
+	if err := sysDB.ReadPool().QueryRowContext(ctx, `SELECT COUNT(*) FROM user_queue_prefs WHERE user_id = ?`, bob.ID).Scan(&leftoverPrefs); err != nil || leftoverPrefs != 0 {
+		t.Fatalf("expected bob user_queue_prefs cleaned on delete, got %d err=%v", leftoverPrefs, err)
 	}
 
 	// Login rate limiting returns 429 after repeated failures.
@@ -629,7 +637,13 @@ func TestMultiUserSetupLoginRBACAndIsolation(t *testing.T) {
 		t.Fatalf("open legacy meta: %v", err)
 	}
 	ls, _ := lm.UpsertSite(ctx, meta.Site{SiteKey: "legacy.dev", Host: "legacy.dev", Title: "Legacy", BaseURL: "https://legacy.dev", Mode: "tracked"})
+	if err := lm.SetCrawlPrefs(ctx, meta.CrawlPrefs{MaxConcurrentSites: 4}); err != nil {
+		t.Fatalf("set legacy crawl prefs: %v", err)
+	}
 	_ = lm.Close()
+	if err := vault.SyncCrawlPrefs(dataDir2, meta.CrawlPrefs{MaxConcurrentSites: 4}); err != nil {
+		t.Fatalf("sync legacy crawl_prefs.json: %v", err)
+	}
 	_ = os.MkdirAll(filepath.Join(dataDir2, "sites", ls.SiteKey), 0o755)
 	_ = mgr2Ref
 
@@ -641,7 +655,53 @@ func TestMultiUserSetupLoginRBACAndIsolation(t *testing.T) {
 	if migRec.Code != http.StatusCreated {
 		t.Fatalf("create+migrate user failed: %d %s", migRec.Code, migRec.Body.String())
 	}
+	var migResp struct {
+		User struct {
+			ID string `json:"id"`
+		} `json:"user"`
+	}
+	if err := json.Unmarshal(migRec.Body.Bytes(), &migResp); err != nil || migResp.User.ID == "" {
+		t.Fatalf("parse migrated user response: %s err=%v", migRec.Body.String(), err)
+	}
 	if _, err := os.Stat(filepath.Join(dbDir2, "meta.sqlite")); !os.IsNotExist(err) {
 		t.Fatalf("expected legacy root meta.sqlite moved after migrate")
+	}
+	if _, err := os.Stat(filepath.Join(dataDir2, "crawl_prefs.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected legacy root crawl_prefs.json moved after migrate")
+	}
+	_, ownerVaultDir, _ := mgr2Ref.UserPaths(migResp.User.ID)
+	if p, ok, err := vault.ReadCrawlPrefs(ownerVaultDir); err != nil || !ok || p.MaxConcurrentSites != 4 {
+		t.Fatalf("expected migrated crawl_prefs.json=4 in owner vault, got %+v ok=%v err=%v", p, ok, err)
+	}
+
+	// Verify owner login sees migrated max_concurrent_sites=4, PUT updates to 3, and backup import syncs 5.
+	ownerLogin := postForm(h2, "/login", url.Values{"username": {"owner"}, "password": {"owner-pass-123"}})
+	ownerCookie := findSessionCookie(ownerLogin)
+	getCPReq := httptest.NewRequest(http.MethodGet, "/api/v1/preferences/crawl", nil)
+	getCPReq.AddCookie(ownerCookie)
+	getCPRec := httptest.NewRecorder()
+	h2.ServeHTTP(getCPRec, getCPReq)
+	if getCPRec.Code != http.StatusOK || !strings.Contains(getCPRec.Body.String(), `"max_concurrent_sites":4`) {
+		t.Fatalf("expected migrated owner crawl prefs=4, got %d %s", getCPRec.Code, getCPRec.Body.String())
+	}
+	putCPReq := httptest.NewRequest(http.MethodPut, "/api/v1/preferences/crawl", strings.NewReader(`{"max_concurrent_sites":3}`))
+	putCPReq.Header.Set("Content-Type", "application/json")
+	putCPReq.AddCookie(ownerCookie)
+	putCPRec := httptest.NewRecorder()
+	h2.ServeHTTP(putCPRec, putCPReq)
+	if putCPRec.Code != http.StatusOK || !strings.Contains(putCPRec.Body.String(), `"max_concurrent_sites":3`) {
+		t.Fatalf("owner PUT crawl prefs failed: %d %s", putCPRec.Code, putCPRec.Body.String())
+	}
+	impCPReq := httptest.NewRequest(http.MethodPost, "/api/v1/backup/import/user-data?mode=merge", strings.NewReader(`{"schema_version":1,"kind":"yunge-user-data","crawl_prefs":{"max_concurrent_sites":5}}`))
+	impCPReq.Header.Set("Content-Type", "application/json")
+	impCPReq.AddCookie(ownerCookie)
+	impCPRec := httptest.NewRecorder()
+	h2.ServeHTTP(impCPRec, impCPReq)
+	if impCPRec.Code != http.StatusOK {
+		t.Fatalf("owner backup import crawl prefs failed: %d %s", impCPRec.Code, impCPRec.Body.String())
+	}
+	var syncedK int
+	if err := mgr2.sysDB.ReadPool().QueryRowContext(ctx, `SELECT max_concurrent_sites FROM user_queue_prefs WHERE user_id = ?`, migResp.User.ID).Scan(&syncedK); err != nil || syncedK != 5 {
+		t.Fatalf("expected owner user_queue_prefs synced to 5 after backup import, got %d err=%v", syncedK, err)
 	}
 }

@@ -658,8 +658,15 @@ textarea:focus {
   overflow: hidden;
 }
 
-.host-paused-badge {
+.host-paused-badge,
+.host-waiting-badge {
   flex-shrink: 0;
+}
+
+.host-waiting-badge {
+  background: var(--surface-alt);
+  color: var(--muted);
+  border: 1px solid var(--border);
 }
 
 .progress-track {

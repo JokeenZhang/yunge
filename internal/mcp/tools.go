@@ -567,7 +567,7 @@ func (s *Server) toolCaptureURL(ctx context.Context, rawArgs json.RawMessage) (a
 			return nil, err
 		}
 		if s.runner != nil {
-			s.runner.NotifyJob()
+			s.runner.NotifyManualJob()
 		}
 		return map[string]any{
 			"mode": "enqueue",

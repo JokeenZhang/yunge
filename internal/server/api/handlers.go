@@ -178,7 +178,7 @@ func (h *Handler) EnqueueArticles(w http.ResponseWriter, r *http.Request) {
 		jobs = append(jobs, job)
 	}
 	if h.runner != nil {
-		h.runner.NotifyJob()
+		h.runner.NotifyManualJob()
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"queued": len(jobs),
@@ -511,7 +511,7 @@ func (h *Handler) RecaptureArticle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if h.runner != nil {
-		h.runner.NotifyJob()
+		h.runner.NotifyManualJob()
 	}
 	writeJSON(w, http.StatusAccepted, job)
 }
@@ -2609,6 +2609,9 @@ func (h *Handler) CancelJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to cancel job")
 		return
 	}
+	if h.runner != nil {
+		h.runner.NotifyAllJobs()
+	}
 	writeJSON(w, http.StatusOK, job)
 }
 
@@ -2619,6 +2622,9 @@ func (h *Handler) CancelQueuedJobs(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to cancel queued jobs")
 		return
+	}
+	if h.runner != nil && n > 0 {
+		h.runner.NotifyAllJobs()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"canceled": n, "host": host})
 }
@@ -2678,6 +2684,9 @@ func (h *Handler) PauseHostJobs(w http.ResponseWriter, r *http.Request) {
 		h.logger.Error("pause host queue failed", "user_id", h.scheduler.ScopeUserID(), "host", host, "err", err)
 		writeError(w, http.StatusInternalServerError, "failed to pause host queue")
 		return
+	}
+	if h.runner != nil {
+		h.runner.NotifyAllJobs()
 	}
 	h.logger.Info("crawl host paused", "user_id", h.scheduler.ScopeUserID(), "host", host)
 	writeJSON(w, http.StatusOK, map[string]any{"host": host, "paused": true})

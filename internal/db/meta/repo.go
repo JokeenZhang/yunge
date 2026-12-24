@@ -569,6 +569,9 @@ func (d *DB) UpdateSite(ctx context.Context, id string, patch SitePatch) (Site, 
 		s.SortOrder = *patch.SortOrder
 	}
 	if patch.Config != nil {
+		if err := ValidateSiteRateLimitMS(patch.Config.RateLimitMS); err != nil {
+			return s, err
+		}
 		encoded, err := EncodeSiteConfig(*patch.Config)
 		if err != nil {
 			return s, err

@@ -93,6 +93,7 @@ type UserDataBundle struct {
 	TriageRules   []meta.TriageRule   `json:"triage_rules"`
 	OrganizeRules []meta.OrganizeRule `json:"organize_rules"`
 	AdClean       AdCleanBackup       `json:"ad_clean"`
+	CrawlPrefs    *meta.CrawlPrefs    `json:"crawl_prefs,omitempty"`
 }
 
 // WebUIPrefs stores browser UI preferences separately from future desktop preferences.
@@ -130,6 +131,7 @@ type ImportUserDataReport struct {
 	OrganizeRemoved    int    `json:"organize_rules_removed"`
 	AdCleanImported    int    `json:"ad_clean_rules_imported"`
 	AdCleanRemoved     int    `json:"ad_clean_rules_removed"`
+	CrawlPrefsUpdated  bool   `json:"crawl_prefs_updated,omitempty"`
 }
 
 // WebDAVImportResult summarizes a remote WebDAV import operation across scopes.
@@ -399,6 +401,10 @@ func ExportUserData(ctx context.Context, metaDB *meta.DB) (UserDataBundle, error
 	if adRules == nil {
 		adRules = []meta.AdCleanRule{}
 	}
+	crawlPrefs, err := metaDB.GetCrawlPrefs(ctx)
+	if err != nil {
+		return UserDataBundle{}, fmt.Errorf("read crawl prefs: %w", err)
+	}
 
 	return UserDataBundle{
 		SchemaVersion: SchemaVersion,
@@ -413,6 +419,7 @@ func ExportUserData(ctx context.Context, metaDB *meta.DB) (UserDataBundle, error
 			DefaultEnabled: &adDefault,
 			Rules:          adRules,
 		},
+		CrawlPrefs: &crawlPrefs,
 	}, nil
 }
 
@@ -468,6 +475,16 @@ func ImportUserData(ctx context.Context, metaDB *meta.DB, vaultDir string, b Use
 		}
 		if err := adclean.ValidateRule(r.MatchType, r.Pattern); err != nil {
 			return ImportUserDataReport{}, fmt.Errorf("%w: invalid ad clean rule %q: %v", ErrInvalidBackup, r.Name, err)
+		}
+	}
+	if b.CrawlPrefs != nil {
+		if err := meta.ValidateCrawlPrefs(*b.CrawlPrefs); err != nil {
+			return ImportUserDataReport{}, fmt.Errorf("%w: invalid crawl_prefs: %v", ErrInvalidBackup, err)
+		}
+	}
+	for _, s := range b.Sites {
+		if err := meta.ValidateSiteRateLimitMS(s.Config.RateLimitMS); err != nil {
+			return ImportUserDataReport{}, fmt.Errorf("%w: invalid rate_limit_ms for site %q: %v", ErrInvalidBackup, s.SiteKey, err)
 		}
 	}
 
@@ -861,7 +878,32 @@ func ImportUserData(ctx context.Context, metaDB *meta.DB, vaultDir string, b Use
 		}
 	}
 
+	if b.CrawlPrefs != nil {
+		if err := applyCrawlPrefs(ctx, metaDB, vaultDir, *b.CrawlPrefs); err != nil {
+			return report, err
+		}
+		report.CrawlPrefsUpdated = true
+	} else if normMode == ModeOverwrite {
+		if err := applyCrawlPrefs(ctx, metaDB, vaultDir, meta.DefaultCrawlPrefs()); err != nil {
+			return report, err
+		}
+		report.CrawlPrefsUpdated = true
+	}
+
 	return report, nil
+}
+
+// applyCrawlPrefs persists crawl preferences Storage-First (vault JSON before meta.sqlite).
+func applyCrawlPrefs(ctx context.Context, metaDB *meta.DB, vaultDir string, prefs meta.CrawlPrefs) error {
+	if vaultDir != "" {
+		if err := vault.SyncCrawlPrefs(vaultDir, prefs); err != nil {
+			return fmt.Errorf("sync crawl_prefs.json: %w", err)
+		}
+	}
+	if err := metaDB.SetCrawlPrefs(ctx, prefs); err != nil {
+		return fmt.Errorf("set crawl prefs: %w", err)
+	}
+	return nil
 }
 
 // SanitizeWebUIPrefs normalizes browser UI preferences to safe bounded values.

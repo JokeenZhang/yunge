@@ -240,6 +240,8 @@ func NewMultiUser(
 
 	mux.Handle("GET /api/v1/preferences/ui", s.requireUserAPI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.API.GetUIPreferences(w, r) }))
 	mux.Handle("PUT /api/v1/preferences/ui", s.requireUserAPI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.API.UpdateUIPreferences(w, r) }))
+	mux.Handle("GET /api/v1/preferences/crawl", s.requireUserAPI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.API.GetCrawlPreferences(w, r) }))
+	mux.Handle("PUT /api/v1/preferences/crawl", s.requireUserAPI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.API.UpdateCrawlPreferences(w, r) }))
 	mux.Handle("GET /api/v1/backup/webdav/config", s.requireUserAPI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.API.GetWebDAVConfig(w, r) }))
 	mux.Handle("PUT /api/v1/backup/webdav/config", s.requireUserAPI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.API.UpdateWebDAVConfig(w, r) }))
 	mux.Handle("POST /api/v1/backup/webdav/test", s.requireUserAPI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.API.TestWebDAV(w, r) }))
@@ -314,6 +316,7 @@ func NewMultiUser(
 	mux.Handle("POST /jobs/cancel-queued", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.CancelQueuedSubmit(w, r) }))
 	mux.Handle("POST /jobs/pause-host", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.PauseHostSubmit(w, r) }))
 	mux.Handle("POST /jobs/resume-host", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.ResumeHostSubmit(w, r) }))
+	mux.Handle("POST /jobs/crawl-prefs", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.UpdateCrawlPrefsSubmit(w, r) }))
 	mux.Handle("POST /jobs/retry-dead", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.RetryDeadSubmit(w, r) }))
 	mux.Handle("POST /jobs/clear-finished", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.ClearFinishedSubmit(w, r) }))
 	mux.Handle("GET /manage", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.SitesPage(w, r) }))

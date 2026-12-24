@@ -781,3 +781,44 @@ func TestDiscoverCategoryArchivesMonthlyChinesePagerAndCdnCgiFilter(t *testing.T
 		}
 	}
 }
+
+func TestCommitValidatesAndPersistsRateLimitMS(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	metaDB, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+	vaultDir := filepath.Join(dir, "vault")
+	eng := NewEngine(metaDB, nil, queue.NewScheduler(metaDB), vaultDir, "YungeTest/1.0", nil)
+
+	site, err := metaDB.UpsertSite(ctx, meta.Site{
+		ID:      meta.NewID(),
+		SiteKey: "rl-commit.example.com",
+		Host:    "rl-commit.example.com",
+		Title:   "RL Commit",
+		BaseURL: "https://rl-commit.example.com",
+		Mode:    "adhoc",
+	})
+	if err != nil {
+		t.Fatalf("upsert site: %v", err)
+	}
+	const batchID = "batch-rl-commit"
+	if err := metaDB.InsertDiscoveryCandidates(ctx, batchID, site.ID, []meta.DiscoveryCandidate{
+		{URL: "https://rl-commit.example.com/posts/1", CanonicalURL: "https://rl-commit.example.com/posts/1", URLHash: "rlh1", PathPrefix: "/posts/", DiscoveredVia: "sitemap", Decision: "pending"},
+	}); err != nil {
+		t.Fatalf("insert candidate: %v", err)
+	}
+
+	if _, err := eng.Commit(ctx, batchID, CommitRequest{SelectedPrefixes: []string{"/posts/"}, RateLimitMS: 50}); err == nil {
+		t.Fatal("expected Commit to reject rate_limit_ms=50")
+	}
+	if _, err := eng.Commit(ctx, batchID, CommitRequest{SelectedPrefixes: []string{"/posts/"}, RateLimitMS: 1500}); err != nil {
+		t.Fatalf("commit valid rate_limit_ms failed: %v", err)
+	}
+	reloaded, err := metaDB.GetSite(ctx, site.ID)
+	if err != nil || reloaded.Config.RateLimitMS != 1500 {
+		t.Fatalf("expected persisted rate_limit_ms=1500, got %+v err=%v", reloaded.Config, err)
+	}
+}

@@ -751,6 +751,11 @@ func rebuildOneWorkspace(tw targetWorkspace, logger *slog.Logger) error {
 		return err
 	}
 
+	rebuiltPrefs, prefsErr := metaDB.GetCrawlPrefs(context.Background())
+	if prefsErr != nil {
+		logger.Warn("rebuild: read crawl prefs after rebuild failed", "user_id", tw.userID, "err", prefsErr)
+	}
+
 	_, _ = metaDB.WritePool().Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 	_, _ = searchDB.WritePool().Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 	if err := searchDB.Close(); err != nil {
@@ -766,6 +771,11 @@ func rebuildOneWorkspace(tw targetWorkspace, logger *slog.Logger) error {
 	}
 	if err := replaceSQLiteFile(tmpSearchPath, tw.searchDBPath()); err != nil {
 		return fmt.Errorf("swap rebuilt search db: %w", err)
+	}
+	if tw.sysDB != nil && tw.userID != "" && prefsErr == nil {
+		if err := queue.NewScheduler(tw.sysDB).WithUser(tw.userID).SetMaxConcurrentSites(context.Background(), rebuiltPrefs.MaxConcurrentSites); err != nil {
+			return fmt.Errorf("sync rebuilt crawl prefs to system db: %w", err)
+		}
 	}
 
 	label := "root"

@@ -59,10 +59,27 @@
 <div class="flash flash-err">{{.FlashError}}</div>
 {{end}}
 
+<form method="post" action="/jobs/crawl-prefs" class="card" style="padding:10px 14px; margin-bottom:12px; display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">
+  <input type="hidden" name="return_to" value="{{.CurrentURL}}">
+  <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+    <label for="max-concurrent-sites" style="font-size:13px; font-weight:600;">同时抓取站点数</label>
+    <select id="max-concurrent-sites" name="max_concurrent_sites" style="width:auto;">
+      <option value="1" {{if eq .MaxConcurrentSites 1}}selected{{end}}>1 个站点（单站串行）</option>
+      <option value="2" {{if eq .MaxConcurrentSites 2}}selected{{end}}>2 个站点（默认）</option>
+      <option value="3" {{if eq .MaxConcurrentSites 3}}selected{{end}}>3 个站点</option>
+      <option value="4" {{if eq .MaxConcurrentSites 4}}selected{{end}}>4 个站点</option>
+      <option value="5" {{if eq .MaxConcurrentSites 5}}selected{{end}}>5 个站点</option>
+    </select>
+    <button type="submit" class="btn btn-sm btn-primary">保存设置</button>
+  </div>
+  <span class="muted" style="font-size:12px;">固定槽位不自动轮转（前序站点完成、暂停或取消后才补位）；单站并发恒为 1；单篇手动抓取走独立快车道不占槽位；该设置随 WebDAV / JSON 用户数据备份恢复。</span>
+</form>
+
 <details class="card" style="padding:8px 14px; margin-bottom:12px;">
   <summary class="muted" style="cursor:pointer; font-size:12.5px;">状态说明（什么是「死信」等）</summary>
   <ul class="muted" style="font-size:12px; margin:8px 0 4px; padding-left:18px; line-height:1.7;">
-    <li><strong>排队中</strong>：等待调度（优先级：手动 10 &gt; 整站收割 80 &gt; 变更检测 90 &gt; 存活巡检 95；同一域名并发硬锁为 1）。</li>
+    <li><strong>排队中</strong>：等待调度（单篇手动优先级 10 走独立按需快车道；整站收割 80 / 变更检测 90 / 存活巡检 95 按固定槽位执行；同一域名并发硬锁为 1）。</li>
+    <li><strong>等待槽位</strong>：前序站点仍在执行或冷却中，本站点不自动轮转抢占；前序站点完成、暂停或取消后自动接替。</li>
     <li><strong>执行中</strong>：已被后台 Worker 认领抓取，带 120 秒心跳租约；正常重启会优雅收尾，异常中断后重启会立即回收重试。</li>
     <li><strong>重试中</strong>：抓取失败但未超过最大重试次数（默认 3 次），等待指数退避后自动再试（429/503 会自动拉长退避）。</li>
     <li><strong>已完成</strong>：执行成功，任务记录保留 7 天后自动清理（清理记录不会删除已归档文章）。</li>
@@ -79,6 +96,7 @@
       <span class="host-card-title">
         <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">{{.Host}}</span>
         <span class="badge badge-warn host-paused-badge" data-host-paused="{{.Host}}"{{if not .Paused}} style="display:none;"{{end}}>已暂停</span>
+        <span class="badge host-waiting-badge" data-host-waiting="{{.Host}}"{{if ne .SlotState "waiting"}} style="display:none;"{{end}}>等待槽位</span>
       </span>
       <span data-host-pct="{{.Host}}">{{.PercentDone}}%</span>
     </div>
@@ -97,6 +115,8 @@
         {{else}}
           已暂停
         {{end}}
+      {{else if eq .SlotState "waiting"}}
+        等待槽位（前序站点完成或暂停后自动接替）
       {{else if .CurrentURL}}
         {{if eq .CurrentStatus "running"}}正在抓{{else if eq .CurrentStatus "retrying"}}重试中{{else}}下一条{{end}} #{{.CurrentJobID}}：{{.CurrentURL}}
       {{else}}

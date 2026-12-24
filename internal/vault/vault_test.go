@@ -860,3 +860,38 @@ func TestRebuildRestoresOrganizeRules(t *testing.T) {
 		t.Fatalf("expected organize rule collection_id remapped to rebuilt ULID for NAS 精选, got rule=%+v col=%+v err=%v", got[0], col, err)
 	}
 }
+
+func TestRebuildRestoresCrawlPrefs(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	vaultDir := filepath.Join(dir, "vault")
+	if err := Init(vaultDir); err != nil {
+		t.Fatalf("init vault: %v", err)
+	}
+	if err := SyncCrawlPrefs(vaultDir, meta.CrawlPrefs{MaxConcurrentSites: 3}); err != nil {
+		t.Fatalf("sync crawl_prefs.json: %v", err)
+	}
+
+	rbMeta, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = rbMeta.Close() }()
+	rbSearch, err := search.Open(filepath.Join(dir, "search.sqlite"))
+	if err != nil {
+		t.Fatalf("open search db: %v", err)
+	}
+	defer func() { _ = rbSearch.Close() }()
+
+	if _, err := RebuildIndex(ctx, vaultDir, rbMeta, rbSearch, nil); err != nil {
+		t.Fatalf("rebuild index: %v", err)
+	}
+	prefs, err := rbMeta.GetCrawlPrefs(ctx)
+	if err != nil || prefs.MaxConcurrentSites != 3 {
+		t.Fatalf("expected rebuilt crawl_prefs=3, got %+v err=%v", prefs, err)
+	}
+	var schedVal int
+	if err := rbMeta.ReadPool().QueryRowContext(ctx, `SELECT max_concurrent_sites FROM user_queue_prefs WHERE user_id = ''`).Scan(&schedVal); err != nil || schedVal != 3 {
+		t.Fatalf("expected rebuilt user_queue_prefs=3, got %d err=%v", schedVal, err)
+	}
+}

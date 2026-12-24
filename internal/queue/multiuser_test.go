@@ -230,3 +230,44 @@ func TestMultiUserHostPauseIsolation(t *testing.T) {
 		t.Fatalf("expected A job #%d claimed after resume, got %+v err=%v", jobA.ID, claimedA, err)
 	}
 }
+
+func TestMultiUserIndependentMaxConcurrentSites(t *testing.T) {
+	ctx := context.Background()
+	sysDB, err := system.Open(filepath.Join(t.TempDir(), "system.sqlite"))
+	if err != nil {
+		t.Fatalf("open system db: %v", err)
+	}
+	defer func() { _ = sysDB.Close() }()
+
+	globalSched := NewScheduler(sysDB)
+	schedA := globalSched.WithUser("alice")
+	schedB := globalSched.WithUser("bob")
+
+	// Alice restricts herself to 1 active bulk site; Bob allows 2.
+	if err := schedA.SetMaxConcurrentSites(ctx, 1); err != nil {
+		t.Fatalf("set alice K=1: %v", err)
+	}
+	if err := schedB.SetMaxConcurrentSites(ctx, 2); err != nil {
+		t.Fatalf("set bob K=2: %v", err)
+	}
+
+	a1, _ := schedA.Enqueue(ctx, "capture_static", "https://a1.example.com/1", "", "", PrioritySiteHarvest)
+	_, _ = schedA.Enqueue(ctx, "capture_static", "https://a2.example.com/1", "", "", PrioritySiteHarvest)
+	b1, _ := schedB.Enqueue(ctx, "capture_static", "https://b1.example.com/1", "", "", PrioritySiteHarvest)
+	b2, _ := schedB.Enqueue(ctx, "capture_static", "https://b2.example.com/1", "", "", PrioritySiteHarvest)
+
+	j1, _ := globalSched.ClaimBulk(ctx, "w1")
+	j2, _ := globalSched.ClaimBulk(ctx, "w2")
+	j3, _ := globalSched.ClaimBulk(ctx, "w3")
+	j4, _ := globalSched.ClaimBulk(ctx, "w4")
+
+	gotIDs := map[int64]bool{}
+	for _, j := range []*meta.CrawlJob{j1, j2, j3, j4} {
+		if j != nil {
+			gotIDs[j.ID] = true
+		}
+	}
+	if len(gotIDs) != 3 || !gotIDs[a1.ID] || !gotIDs[b1.ID] || !gotIDs[b2.ID] {
+		t.Fatalf("expected exactly {a1=%d, b1=%d, b2=%d} claimed (alice K=1, bob K=2), got %+v", a1.ID, b1.ID, b2.ID, gotIDs)
+	}
+}

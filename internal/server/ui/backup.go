@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -134,6 +135,10 @@ func (h *Handler) ImportWebDAVSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 	var notes []string
 	if res.UserData != nil {
+		if err := h.syncCrawlPrefsToScheduler(r.Context()); err != nil {
+			http.Redirect(w, r, "/backup?err="+urlQueryEscape("已导入备份，但同步抓取并发槽位失败，请查看服务日志"), http.StatusSeeOther)
+			return
+		}
 		notes = append(notes, fmt.Sprintf("用户数据（分组 %d / 博主 %d / 合集 %d）", res.UserData.GroupsImported, res.UserData.SitesImported, res.UserData.CollectionsImport))
 	} else if res.UserDataSkip != "" {
 		notes = append(notes, "未找到 "+webdav.UserDataFileName)
@@ -189,7 +194,30 @@ func (h *Handler) ImportLocalUserDataSubmit(w http.ResponseWriter, r *http.Reque
 		http.Redirect(w, r, "/backup?err="+urlQueryEscape("导入用户数据失败："+err.Error()), http.StatusSeeOther)
 		return
 	}
+	if err := h.syncCrawlPrefsToScheduler(r.Context()); err != nil {
+		http.Redirect(w, r, "/backup?err="+urlQueryEscape("已导入用户数据，但同步抓取并发槽位失败，请查看服务日志"), http.StatusSeeOther)
+		return
+	}
 	http.Redirect(w, r, "/backup?msg="+urlQueryEscape(fmt.Sprintf("已导入用户数据（模式 %s：分组 %d / 博主 %d / 合集 %d / 广告规则 %d）", rep.Mode, rep.GroupsImported, rep.SitesImported, rep.CollectionsImport, rep.AdCleanImported)), http.StatusSeeOther)
+}
+
+func (h *Handler) syncCrawlPrefsToScheduler(ctx context.Context) error {
+	if h.scheduler == nil {
+		return nil
+	}
+	prefs, err := h.metaDB.GetCrawlPrefs(ctx)
+	if err != nil {
+		h.logger.Warn("ui read crawl prefs after import failed", "err", err)
+		return err
+	}
+	if err := h.scheduler.SetMaxConcurrentSites(ctx, prefs.MaxConcurrentSites); err != nil {
+		h.logger.Warn("ui sync crawl prefs to scheduler failed", "max_concurrent_sites", prefs.MaxConcurrentSites, "err", err)
+		return err
+	}
+	if h.runner != nil {
+		h.runner.NotifyAllJobs()
+	}
+	return nil
 }
 
 // ImportLocalUIPrefsSubmit handles POST /backup/import/ui-prefs (multipart file upload).

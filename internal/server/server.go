@@ -221,6 +221,8 @@ func New(
 
 	mux.Handle("GET /api/v1/preferences/ui", s.requireAPIAuth(http.HandlerFunc(apiH.GetUIPreferences)))
 	mux.Handle("PUT /api/v1/preferences/ui", s.requireAPIAuth(http.HandlerFunc(apiH.UpdateUIPreferences)))
+	mux.Handle("GET /api/v1/preferences/crawl", s.requireAPIAuth(http.HandlerFunc(apiH.GetCrawlPreferences)))
+	mux.Handle("PUT /api/v1/preferences/crawl", s.requireAPIAuth(http.HandlerFunc(apiH.UpdateCrawlPreferences)))
 	mux.Handle("GET /api/v1/backup/webdav/config", s.requireAPIAuth(http.HandlerFunc(apiH.GetWebDAVConfig)))
 	mux.Handle("PUT /api/v1/backup/webdav/config", s.requireAPIAuth(http.HandlerFunc(apiH.UpdateWebDAVConfig)))
 	mux.Handle("POST /api/v1/backup/webdav/test", s.requireAPIAuth(http.HandlerFunc(apiH.TestWebDAV)))
@@ -292,6 +294,7 @@ func New(
 	mux.Handle("POST /jobs/resume", s.requireUIAuth(http.HandlerFunc(uiH.ResumeJobsSubmit)))
 	mux.Handle("POST /jobs/pause-host", s.requireUIAuth(http.HandlerFunc(uiH.PauseHostSubmit)))
 	mux.Handle("POST /jobs/resume-host", s.requireUIAuth(http.HandlerFunc(uiH.ResumeHostSubmit)))
+	mux.Handle("POST /jobs/crawl-prefs", s.requireUIAuth(http.HandlerFunc(uiH.UpdateCrawlPrefsSubmit)))
 	mux.Handle("POST /jobs/{id}/retry", s.requireUIAuth(http.HandlerFunc(uiH.RetryJobSubmit)))
 	mux.Handle("POST /jobs/{id}/cancel", s.requireUIAuth(http.HandlerFunc(uiH.CancelJobSubmit)))
 	mux.Handle("POST /jobs/cancel-queued", s.requireUIAuth(http.HandlerFunc(uiH.CancelQueuedSubmit)))

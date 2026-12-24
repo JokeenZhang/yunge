@@ -225,6 +225,7 @@ func (d *DB) ResetAll(ctx context.Context) error {
 		`DELETE FROM crawl_jobs`,
 		`DELETE FROM host_rate_limits`,
 		`DELETE FROM paused_hosts`,
+		`DELETE FROM user_queue_prefs`,
 		`DELETE FROM articles`,
 		`DELETE FROM sites`,
 		`DELETE FROM site_groups`,

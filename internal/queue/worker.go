@@ -60,6 +60,14 @@ type Runner struct {
 	dirtyMu sync.Mutex
 	dirty   map[string]struct{}
 	wg      sync.WaitGroup
+
+	manualMu          sync.Mutex
+	manualRunning     bool
+	manualPendingHint bool
+	manualClosed      bool
+	runCtx            context.Context
+	manualWake        chan struct{}
+	manualWg          sync.WaitGroup
 }
 
 // SetDiscoverFunc registers the callback that executes discover_site jobs in single-user mode.
@@ -88,7 +96,7 @@ func NewRunner(
 	logger *slog.Logger,
 ) *Runner {
 	if workers < 1 {
-		workers = 2
+		workers = 5
 	}
 	if logger == nil {
 		logger = slog.Default()
@@ -98,15 +106,16 @@ func NewRunner(
 		wakeCap = 2
 	}
 	return &Runner{
-		scheduler: scheduler,
-		pipeline:  pipeline,
-		metaDB:    metaDB,
-		searchDB:  searchDB,
-		vaultDir:  vaultDir,
-		workers:   workers,
-		logger:    logger,
-		jobWake:   make(chan struct{}, wakeCap),
-		ftsWake:   make(chan struct{}, 1),
+		scheduler:  scheduler,
+		pipeline:   pipeline,
+		metaDB:     metaDB,
+		searchDB:   searchDB,
+		vaultDir:   vaultDir,
+		workers:    workers,
+		logger:     logger,
+		jobWake:    make(chan struct{}, wakeCap),
+		ftsWake:    make(chan struct{}, 1),
+		manualWake: make(chan struct{}, 1),
 	}
 }
 
@@ -119,7 +128,7 @@ func NewMultiTenantRunner(
 	logger *slog.Logger,
 ) *Runner {
 	if workers < 1 {
-		workers = 2
+		workers = 5
 	}
 	if logger == nil {
 		logger = slog.Default()
@@ -129,32 +138,89 @@ func NewMultiTenantRunner(
 		wakeCap = 2
 	}
 	return &Runner{
-		scheduler: scheduler,
-		resolver:  resolver,
-		workers:   workers,
-		logger:    logger,
-		jobWake:   make(chan struct{}, wakeCap),
-		ftsWake:   make(chan struct{}, 1),
-		dirty:     make(map[string]struct{}),
+		scheduler:  scheduler,
+		resolver:   resolver,
+		workers:    workers,
+		logger:     logger,
+		jobWake:    make(chan struct{}, wakeCap),
+		ftsWake:    make(chan struct{}, 1),
+		manualWake: make(chan struct{}, 1),
+		dirty:      make(map[string]struct{}),
 	}
 }
 
-// NotifyJob wakes an idle capture worker immediately after enqueueing.
+// NotifyJob wakes an idle bulk worker and ensures the on-demand manual lane runs if needed.
 func (r *Runner) NotifyJob() {
 	select {
 	case r.jobWake <- struct{}{}:
 	default:
 	}
+	r.triggerManualIfPending()
 }
 
-// NotifyAllJobs wakes all idle capture workers (e.g., after resuming the queue or batch enqueueing).
+// NotifyAllJobs wakes all idle bulk workers and ensures the on-demand manual lane runs if needed.
 func (r *Runner) NotifyAllJobs() {
 	for i := 0; i < r.workers; i++ {
 		select {
 		case r.jobWake <- struct{}{}:
 		default:
+			r.triggerManualIfPending()
 			return
 		}
+	}
+	r.triggerManualIfPending()
+}
+
+// NotifyManualJob starts (if not already running) and wakes the dedicated on-demand manual fast lane.
+func (r *Runner) NotifyManualJob() {
+	r.manualMu.Lock()
+	if r.manualClosed || r.runCtx == nil || r.runCtx.Err() != nil {
+		r.manualMu.Unlock()
+		return
+	}
+	r.manualPendingHint = true
+	if !r.manualRunning {
+		r.manualRunning = true
+		r.manualWg.Add(1)
+		ctx := r.runCtx
+		r.manualMu.Unlock()
+		go r.manualLoop(ctx)
+	} else {
+		r.manualMu.Unlock()
+	}
+	select {
+	case r.manualWake <- struct{}{}:
+	default:
+	}
+}
+
+func (r *Runner) triggerManualIfPending() {
+	r.manualMu.Lock()
+	if r.manualClosed || r.runCtx == nil || r.runCtx.Err() != nil {
+		r.manualMu.Unlock()
+		return
+	}
+	if r.manualRunning {
+		r.manualPendingHint = true
+		r.manualMu.Unlock()
+		select {
+		case r.manualWake <- struct{}{}:
+		default:
+		}
+		return
+	}
+	ctx := r.runCtx
+	r.manualMu.Unlock()
+
+	hasPending, _, err := r.scheduler.NextManualWait(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			r.logger.Warn("check pending manual jobs failed", "err", err)
+		}
+		return
+	}
+	if hasPending {
+		r.NotifyManualJob()
 	}
 }
 
@@ -188,6 +254,11 @@ func (r *Runner) Start(ctx context.Context) {
 		r.logger.Info("recovered interrupted crawl jobs on startup", "count", recovered)
 	}
 
+	r.manualMu.Lock()
+	r.runCtx = ctx
+	r.manualClosed = false
+	r.manualMu.Unlock()
+
 	for i := 0; i < r.workers; i++ {
 		workerID := fmt.Sprintf("worker-%d", i+1)
 		r.wg.Add(1)
@@ -208,41 +279,176 @@ func (r *Runner) Start(ctx context.Context) {
 		defer r.wg.Done()
 		r.maintenanceLoop(ctx)
 	}()
+
+	r.triggerManualIfPending()
 }
 
-// Wait blocks until all background goroutines exit cleanly.
+// Wait blocks until all background goroutines (including any active manual fast lane) exit cleanly.
 func (r *Runner) Wait() {
 	r.wg.Wait()
+	r.manualMu.Lock()
+	r.manualClosed = true
+	r.manualMu.Unlock()
+	r.manualWg.Wait()
+}
+
+func stopTimer(t *time.Timer) {
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
+}
+
+func (r *Runner) manualLoop(ctx context.Context) {
+	defer r.manualWg.Done()
+
+	for {
+		if ctx.Err() != nil {
+			r.manualMu.Lock()
+			r.manualRunning = false
+			r.manualPendingHint = false
+			r.manualMu.Unlock()
+			return
+		}
+		if !r.scheduler.IsPaused() {
+			job, err := r.scheduler.ClaimManual(ctx, "manual-1")
+			if err != nil {
+				if ctx.Err() != nil {
+					r.manualMu.Lock()
+					r.manualRunning = false
+					r.manualPendingHint = false
+					r.manualMu.Unlock()
+					return
+				}
+				r.logger.Warn("claim manual job failed", "worker", "manual-1", "err", err)
+			} else if job != nil {
+				r.executeJob(ctx, "manual-1", *job)
+				continue
+			}
+		}
+
+		hasPending, wait, err := r.scheduler.NextManualWait(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				r.manualMu.Lock()
+				r.manualRunning = false
+				r.manualPendingHint = false
+				r.manualMu.Unlock()
+				return
+			}
+			r.logger.Warn("manual queue wait check failed", "err", err)
+			wait = time.Second
+		} else if !hasPending {
+			r.manualMu.Lock()
+			if r.manualPendingHint {
+				r.manualPendingHint = false
+				r.manualMu.Unlock()
+				continue
+			}
+			r.manualRunning = false
+			r.manualMu.Unlock()
+			return
+		}
+
+		sleepFor := time.Second
+		if !r.scheduler.IsPaused() && wait < time.Second {
+			sleepFor = wait
+			if sleepFor < 25*time.Millisecond {
+				sleepFor = 25 * time.Millisecond
+			}
+		}
+		timer := time.NewTimer(sleepFor)
+		select {
+		case <-ctx.Done():
+			stopTimer(timer)
+			r.manualMu.Lock()
+			r.manualRunning = false
+			r.manualPendingHint = false
+			r.manualMu.Unlock()
+			return
+		case <-r.manualWake:
+			stopTimer(timer)
+		case <-timer.C:
+		}
+	}
 }
 
 func (r *Runner) workerLoop(ctx context.Context, workerID string) {
-	ticker := time.NewTicker(1 * time.Second)
-	defer ticker.Stop()
-
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 		if !r.scheduler.IsPaused() {
-			job, err := r.scheduler.Claim(ctx, workerID)
+			job, err := r.scheduler.ClaimBulk(ctx, workerID)
 			if err != nil {
 				if ctx.Err() != nil {
 					return
 				}
-				r.logger.Warn("claim job failed", "worker", workerID, "err", err)
+				r.logger.Warn("claim bulk job failed", "worker", workerID, "err", err)
 			} else if job != nil {
 				r.executeJob(ctx, workerID, *job)
 				continue
 			}
 		}
 
+		sleepFor := time.Second
+		if !r.scheduler.IsPaused() {
+			if hasWaiting, wait, err := r.scheduler.NextBulkWait(ctx); err != nil {
+				if ctx.Err() == nil {
+					r.logger.Warn("bulk queue wait check failed", "worker", workerID, "err", err)
+				}
+			} else if hasWaiting && wait < time.Second {
+				sleepFor = wait
+				if sleepFor < 25*time.Millisecond {
+					sleepFor = 25 * time.Millisecond
+				}
+			}
+		}
+
+		timer := time.NewTimer(sleepFor)
 		select {
 		case <-ctx.Done():
+			stopTimer(timer)
 			return
 		case <-r.jobWake:
-		case <-ticker.C:
+			stopTimer(timer)
+		case <-timer.C:
 		}
 	}
+}
+
+func resolveSiteCooldown(ctx context.Context, metaDB *meta.DB, siteID, host string, logger *slog.Logger) time.Duration {
+	if metaDB == nil {
+		return 0
+	}
+	var (
+		site meta.Site
+		err  error
+	)
+	if siteID != "" {
+		site, err = metaDB.GetSite(ctx, siteID)
+		if errors.Is(err, meta.ErrNotFound) {
+			site, err = metaDB.FindSiteByHostOrAlias(ctx, host)
+		}
+	} else {
+		site, err = metaDB.FindSiteByHostOrAlias(ctx, host)
+	}
+	if err != nil {
+		if !errors.Is(err, meta.ErrNotFound) && logger != nil {
+			logger.Warn("resolve site rate_limit_ms failed; falling back to default cooldown", "site_id", siteID, "host", host, "err", err)
+		}
+		return 0
+	}
+	if site.Config.RateLimitMS < meta.MinSiteRateLimitMS {
+		return 0
+	}
+	ms := site.Config.RateLimitMS
+	if ms > meta.MaxSiteRateLimitMS {
+		ms = meta.MaxSiteRateLimitMS
+	}
+	return time.Duration(ms) * time.Millisecond
 }
 
 func (r *Runner) executeJob(ctx context.Context, workerID string, job meta.CrawlJob) {
@@ -315,6 +521,7 @@ func (r *Runner) executeJob(ctx context.Context, workerID string, job meta.Crawl
 	case "capture_static":
 		res, err := pipeline.CaptureURL(ctx, job.TargetURL, "manual", fmt.Sprintf("%d", job.ID))
 		stopHB()
+		cooldown := resolveSiteCooldown(ctx, metaDB, job.SiteID, job.TargetHost, r.logger)
 		if err != nil {
 			r.logger.Warn("capture job failed",
 				"job_id", job.ID,
@@ -322,26 +529,35 @@ func (r *Runner) executeJob(ctx context.Context, workerID string, job meta.Crawl
 				"http_status", res.HTTPStatus,
 				"err", err,
 			)
-			if failErr := r.scheduler.Fail(ctx, job, res.HTTPStatus, err); failErr != nil {
+			if failErr := r.scheduler.FailWithCooldown(ctx, job, res.HTTPStatus, err, cooldown); failErr != nil {
 				r.logger.Error("failed recording job failure", "job_id", job.ID, "err", failErr)
 			}
 			return
 		}
 		if res.NeedsBrowserFallback {
-			if _, enqErr := r.scheduler.EnqueueForUser(ctx, job.UserID, "capture_browser", job.TargetURL, job.SiteID, res.Article.ID, PriorityManual); enqErr != nil {
+			fallbackPrio := job.Priority
+			if fallbackPrio <= 0 {
+				fallbackPrio = PriorityManual
+			}
+			if _, enqErr := r.scheduler.EnqueueForUser(ctx, job.UserID, "capture_browser", job.TargetURL, job.SiteID, res.Article.ID, fallbackPrio); enqErr != nil {
 				r.logger.Warn("failed enqueueing L2 browser fallback", "job_id", job.ID, "err", enqErr)
 			} else {
-				r.logger.Info("enqueued L2 browser fallback", "job_id", job.ID, "user_id", job.UserID, "url", logging.RedactURL(job.TargetURL))
-				r.NotifyJob()
+				r.logger.Info("enqueued L2 browser fallback", "job_id", job.ID, "user_id", job.UserID, "priority", fallbackPrio, "url", logging.RedactURL(job.TargetURL))
+				if fallbackPrio <= PriorityManual {
+					r.NotifyManualJob()
+				} else {
+					r.NotifyJob()
+				}
 			}
 		}
 		if res.Article.ID != "" {
 			job.ArticleID = res.Article.ID
 		}
-		if res.Article.SiteID != "" {
+		if res.Article.SiteID != "" && res.Article.SiteID != job.SiteID {
 			job.SiteID = res.Article.SiteID
+			cooldown = resolveSiteCooldown(ctx, metaDB, job.SiteID, job.TargetHost, r.logger)
 		}
-		if err := r.scheduler.Complete(ctx, job, res.HTTPStatus); err != nil {
+		if err := r.scheduler.CompleteWithCooldown(ctx, job, res.HTTPStatus, cooldown); err != nil {
 			r.logger.Error("failed completing job", "job_id", job.ID, "err", err)
 		}
 		notifyFTS()
@@ -349,11 +565,15 @@ func (r *Runner) executeJob(ctx context.Context, workerID string, job meta.Crawl
 	case "check_watch":
 		if job.ArticleID == "" {
 			stopHB()
-			_ = r.scheduler.Fail(ctx, job, 0, fmt.Errorf("check_watch job missing article_id"))
+			cooldown := resolveSiteCooldown(ctx, metaDB, job.SiteID, job.TargetHost, r.logger)
+			if failErr := r.scheduler.FailWithCooldown(ctx, job, 0, fmt.Errorf("check_watch job missing article_id"), cooldown); failErr != nil {
+				r.logger.Error("failed recording watch job error", "job_id", job.ID, "err", failErr)
+			}
 			return
 		}
 		res, err := pipeline.CheckAndCaptureWatched(ctx, job.ArticleID, fmt.Sprintf("%d", job.ID))
 		stopHB()
+		cooldown := resolveSiteCooldown(ctx, metaDB, job.SiteID, job.TargetHost, r.logger)
 		if err != nil {
 			r.logger.Warn("content watch job failed",
 				"job_id", job.ID,
@@ -362,7 +582,7 @@ func (r *Runner) executeJob(ctx context.Context, workerID string, job meta.Crawl
 				"http_status", res.HTTPStatus,
 				"err", err,
 			)
-			if failErr := r.scheduler.Fail(ctx, job, res.HTTPStatus, err); failErr != nil {
+			if failErr := r.scheduler.FailWithCooldown(ctx, job, res.HTTPStatus, err, cooldown); failErr != nil {
 				r.logger.Error("failed recording watch job failure", "job_id", job.ID, "err", failErr)
 			}
 			return
@@ -370,10 +590,11 @@ func (r *Runner) executeJob(ctx context.Context, workerID string, job meta.Crawl
 		if res.Article.ID != "" {
 			job.ArticleID = res.Article.ID
 		}
-		if res.Article.SiteID != "" {
+		if res.Article.SiteID != "" && res.Article.SiteID != job.SiteID {
 			job.SiteID = res.Article.SiteID
+			cooldown = resolveSiteCooldown(ctx, metaDB, job.SiteID, job.TargetHost, r.logger)
 		}
-		if err := r.scheduler.Complete(ctx, job, res.HTTPStatus); err != nil {
+		if err := r.scheduler.CompleteWithCooldown(ctx, job, res.HTTPStatus, cooldown); err != nil {
 			r.logger.Error("failed completing watch job", "job_id", job.ID, "err", err)
 		}
 		if !res.Unchanged {
@@ -383,6 +604,7 @@ func (r *Runner) executeJob(ctx context.Context, workerID string, job meta.Crawl
 	case "capture_browser":
 		res, err := pipeline.CaptureURLBrowser(ctx, job.TargetURL, "manual", fmt.Sprintf("%d", job.ID))
 		stopHB()
+		cooldown := resolveSiteCooldown(ctx, metaDB, job.SiteID, job.TargetHost, r.logger)
 		if err != nil {
 			r.logger.Warn("browser capture job failed",
 				"job_id", job.ID,
@@ -390,7 +612,7 @@ func (r *Runner) executeJob(ctx context.Context, workerID string, job meta.Crawl
 				"http_status", res.HTTPStatus,
 				"err", err,
 			)
-			if failErr := r.scheduler.Fail(ctx, job, res.HTTPStatus, err); failErr != nil {
+			if failErr := r.scheduler.FailWithCooldown(ctx, job, res.HTTPStatus, err, cooldown); failErr != nil {
 				r.logger.Error("failed recording browser job failure", "job_id", job.ID, "err", failErr)
 			}
 			return
@@ -398,10 +620,11 @@ func (r *Runner) executeJob(ctx context.Context, workerID string, job meta.Crawl
 		if res.Article.ID != "" {
 			job.ArticleID = res.Article.ID
 		}
-		if res.Article.SiteID != "" {
+		if res.Article.SiteID != "" && res.Article.SiteID != job.SiteID {
 			job.SiteID = res.Article.SiteID
+			cooldown = resolveSiteCooldown(ctx, metaDB, job.SiteID, job.TargetHost, r.logger)
 		}
-		if err := r.scheduler.Complete(ctx, job, res.HTTPStatus); err != nil {
+		if err := r.scheduler.CompleteWithCooldown(ctx, job, res.HTTPStatus, cooldown); err != nil {
 			r.logger.Error("failed completing browser job", "job_id", job.ID, "err", err)
 		}
 		notifyFTS()
@@ -409,18 +632,24 @@ func (r *Runner) executeJob(ctx context.Context, workerID string, job meta.Crawl
 	case "discover_site":
 		if discoverFn == nil {
 			stopHB()
-			_ = r.scheduler.Fail(ctx, job, 0, fmt.Errorf("discovery engine not configured"))
+			cooldown := resolveSiteCooldown(ctx, metaDB, job.SiteID, job.TargetHost, r.logger)
+			if failErr := r.scheduler.FailWithCooldown(ctx, job, 0, fmt.Errorf("discovery engine not configured"), cooldown); failErr != nil {
+				r.logger.Error("failed recording discover job error", "job_id", job.ID, "err", failErr)
+			}
 			return
 		}
 		enqueued, err := discoverFn(ctx, job.TargetURL, job.SiteID)
 		stopHB()
+		cooldown := resolveSiteCooldown(ctx, metaDB, job.SiteID, job.TargetHost, r.logger)
 		if err != nil {
 			r.logger.Warn("discover_site job failed", "job_id", job.ID, "err", err)
-			_ = r.scheduler.Fail(ctx, job, 0, err)
+			if failErr := r.scheduler.FailWithCooldown(ctx, job, 0, err, cooldown); failErr != nil {
+				r.logger.Error("failed recording discover job failure", "job_id", job.ID, "err", failErr)
+			}
 			return
 		}
 		r.logger.Info("discover_site completed", "job_id", job.ID, "enqueued", enqueued)
-		if err := r.scheduler.Complete(ctx, job, 200); err != nil {
+		if err := r.scheduler.CompleteWithCooldown(ctx, job, 200, cooldown); err != nil {
 			r.logger.Error("failed completing discover job", "job_id", job.ID, "err", err)
 		}
 		if enqueued > 0 {
@@ -430,6 +659,7 @@ func (r *Runner) executeJob(ctx context.Context, workerID string, job meta.Crawl
 	case "check_origin":
 		status, httpCode, err := pipeline.CheckOrigin(ctx, job.TargetURL)
 		stopHB()
+		cooldown := resolveSiteCooldown(ctx, metaDB, job.SiteID, job.TargetHost, r.logger)
 		nowStr := meta.NowRFC3339()
 		if job.ArticleID != "" {
 			if updErr := metaDB.UpdateArticleOriginStatus(ctx, job.ArticleID, status, nowStr); updErr != nil {
@@ -439,18 +669,21 @@ func (r *Runner) executeJob(ctx context.Context, workerID string, job meta.Crawl
 			}
 		}
 		if err != nil && status == "unknown" {
-			_ = r.scheduler.Fail(ctx, job, httpCode, err)
+			if failErr := r.scheduler.FailWithCooldown(ctx, job, httpCode, err, cooldown); failErr != nil {
+				r.logger.Error("failed recording origin check failure", "job_id", job.ID, "err", failErr)
+			}
 			return
 		}
-		if err := r.scheduler.Complete(ctx, job, httpCode); err != nil {
+		if err := r.scheduler.CompleteWithCooldown(ctx, job, httpCode, cooldown); err != nil {
 			r.logger.Error("failed completing origin check", "job_id", job.ID, "err", err)
 		}
 
 	default:
 		stopHB()
+		cooldown := resolveSiteCooldown(ctx, metaDB, job.SiteID, job.TargetHost, r.logger)
 		err := fmt.Errorf("unsupported job_type %q", job.JobType)
 		r.logger.Warn("skipping unsupported job type", "job_id", job.ID, "job_type", job.JobType)
-		if failErr := r.scheduler.Fail(ctx, job, 0, err); failErr != nil {
+		if failErr := r.scheduler.FailWithCooldown(ctx, job, 0, err, cooldown); failErr != nil {
 			r.logger.Error("failed recording unsupported job error", "job_id", job.ID, "err", failErr)
 		}
 	}

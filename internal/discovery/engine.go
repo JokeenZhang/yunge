@@ -189,6 +189,7 @@ type CommitRequest struct {
 	Title            string   `json:"title"`
 	ContentSelector  string   `json:"content_selector"`
 	RemoveSelectors  []string `json:"remove_selectors"`
+	RateLimitMS      int      `json:"rate_limit_ms,omitempty"`
 	SyncEnabled      bool     `json:"sync_enabled"`
 }
 
@@ -544,6 +545,12 @@ func (e *Engine) Commit(ctx context.Context, batchID string, req CommitRequest) 
 	}
 	if strings.TrimSpace(req.ExcludeRegex) != "" {
 		cfg.ExcludePatterns = []string{strings.TrimSpace(req.ExcludeRegex)}
+	}
+	if err := meta.ValidateSiteRateLimitMS(req.RateLimitMS); err != nil {
+		return CommitResult{}, err
+	}
+	if req.RateLimitMS > 0 {
+		cfg.RateLimitMS = req.RateLimitMS
 	}
 	patch := meta.SitePatch{
 		Mode:        &mode,

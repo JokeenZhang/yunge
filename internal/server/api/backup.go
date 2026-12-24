@@ -1,14 +1,69 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"strings"
 
+	"github.com/yunge-org/yunge/internal/db/meta"
+	"github.com/yunge-org/yunge/internal/vault"
 	"github.com/yunge-org/yunge/internal/webdav"
 )
+
+// GetCrawlPreferences handles GET /api/v1/preferences/crawl.
+func (h *Handler) GetCrawlPreferences(w http.ResponseWriter, r *http.Request) {
+	prefs, err := h.metaDB.GetCrawlPrefs(r.Context())
+	if err != nil {
+		h.logger.Error("read crawl preferences failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "failed reading crawl preferences")
+		return
+	}
+	writeJSON(w, http.StatusOK, prefs)
+}
+
+// UpdateCrawlPreferences handles PUT /api/v1/preferences/crawl.
+func (h *Handler) UpdateCrawlPreferences(w http.ResponseWriter, r *http.Request) {
+	var req meta.CrawlPrefs
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := meta.ValidateCrawlPrefs(req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if h.vaultDir != "" {
+		if err := vault.SyncCrawlPrefs(h.vaultDir, req); err != nil {
+			h.logger.Error("sync crawl_prefs.json failed", "err", err)
+			writeError(w, http.StatusInternalServerError, "failed syncing crawl_prefs.json")
+			return
+		}
+	}
+	if err := h.metaDB.SetCrawlPrefs(r.Context(), req); err != nil {
+		h.logger.Error("save crawl preferences failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "failed saving crawl preferences")
+		return
+	}
+	if h.scheduler != nil {
+		if err := h.scheduler.SetMaxConcurrentSites(r.Context(), req.MaxConcurrentSites); err != nil {
+			h.logger.Error("update scheduler max_concurrent_sites failed", "err", err)
+			writeError(w, http.StatusInternalServerError, "failed updating scheduler quota")
+			return
+		}
+	}
+	if h.runner != nil {
+		h.runner.NotifyAllJobs()
+	}
+	userID := ""
+	if h.scheduler != nil {
+		userID = h.scheduler.ScopeUserID()
+	}
+	h.logger.Info("crawl concurrency preference updated", "user_id", userID, "max_concurrent_sites", req.MaxConcurrentSites)
+	writeJSON(w, http.StatusOK, req)
+}
 
 // GetUIPreferences handles GET /api/v1/preferences/ui.
 func (h *Handler) GetUIPreferences(w http.ResponseWriter, r *http.Request) {
@@ -168,8 +223,33 @@ func (h *Handler) ImportWebDAV(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	if res.UserData != nil {
+		if err := h.syncCrawlPrefsToScheduler(r.Context()); err != nil {
+			writeError(w, http.StatusInternalServerError, "imported backup but failed syncing crawl preferences to scheduler")
+			return
+		}
+	}
 	h.logger.Info("webdav backup imported", "scope", res.Scope, "mode", res.Mode)
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (h *Handler) syncCrawlPrefsToScheduler(ctx context.Context) error {
+	if h.scheduler == nil {
+		return nil
+	}
+	prefs, err := h.metaDB.GetCrawlPrefs(ctx)
+	if err != nil {
+		h.logger.Warn("read crawl prefs after import failed", "err", err)
+		return err
+	}
+	if err := h.scheduler.SetMaxConcurrentSites(ctx, prefs.MaxConcurrentSites); err != nil {
+		h.logger.Warn("sync crawl prefs to scheduler failed", "max_concurrent_sites", prefs.MaxConcurrentSites, "err", err)
+		return err
+	}
+	if h.runner != nil {
+		h.runner.NotifyAllJobs()
+	}
+	return nil
 }
 
 // ExportUserDataFile handles GET /api/v1/backup/export/user-data downloading yunge-user-data.json.
@@ -237,6 +317,10 @@ func (h *Handler) ImportUserDataFile(w http.ResponseWriter, r *http.Request) {
 		}
 		h.logger.Error("import user data file failed", "mode", mode, "err", err)
 		writeError(w, http.StatusInternalServerError, "failed importing user data")
+		return
+	}
+	if err := h.syncCrawlPrefsToScheduler(r.Context()); err != nil {
+		writeError(w, http.StatusInternalServerError, "imported backup but failed syncing crawl preferences to scheduler")
 		return
 	}
 	writeJSON(w, http.StatusOK, rep)

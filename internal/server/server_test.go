@@ -2627,3 +2627,118 @@ func TestP4HighlightsHubExportAndStats(t *testing.T) {
 		}
 	}
 }
+
+func TestCrawlPrefsAndSiteRateLimitAPIAndUI(t *testing.T) {
+	ctx := context.Background()
+	srv, metaDB, _, vaultDir := newTestServer(t, "")
+	h := srv.Handler()
+
+	// Default crawl preferences.
+	getRec := httptest.NewRecorder()
+	h.ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, "/api/v1/preferences/crawl", nil))
+	if getRec.Code != http.StatusOK || !strings.Contains(getRec.Body.String(), `"max_concurrent_sites":2`) {
+		t.Fatalf("GET /api/v1/preferences/crawl unexpected: code=%d body=%s", getRec.Code, getRec.Body.String())
+	}
+
+	// Reject out-of-range value.
+	badPut := httptest.NewRequest(http.MethodPut, "/api/v1/preferences/crawl", strings.NewReader(`{"max_concurrent_sites":6}`))
+	badPut.Header.Set("Content-Type", "application/json")
+	badRec := httptest.NewRecorder()
+	h.ServeHTTP(badRec, badPut)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for max_concurrent_sites=6, got %d body=%s", badRec.Code, badRec.Body.String())
+	}
+
+	// Valid PUT updates DB, vault/crawl_prefs.json, and scheduler table.
+	okPut := httptest.NewRequest(http.MethodPut, "/api/v1/preferences/crawl", strings.NewReader(`{"max_concurrent_sites":4}`))
+	okPut.Header.Set("Content-Type", "application/json")
+	okRec := httptest.NewRecorder()
+	h.ServeHTTP(okRec, okPut)
+	if okRec.Code != http.StatusOK || !strings.Contains(okRec.Body.String(), `"max_concurrent_sites":4`) {
+		t.Fatalf("PUT /api/v1/preferences/crawl failed: code=%d body=%s", okRec.Code, okRec.Body.String())
+	}
+	if _, ok, err := vault.ReadCrawlPrefs(vaultDir); err != nil || !ok {
+		t.Fatalf("expected vault/crawl_prefs.json synced, ok=%v err=%v", ok, err)
+	}
+
+	// UI POST /jobs/crawl-prefs updates preference to 1 and /jobs renders waiting badge on host #2.
+	uiForm := httptest.NewRequest(http.MethodPost, "/jobs/crawl-prefs", strings.NewReader("max_concurrent_sites=1&return_to=/jobs"))
+	uiForm.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	uiRec := httptest.NewRecorder()
+	h.ServeHTTP(uiRec, uiForm)
+	if uiRec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /jobs/crawl-prefs status=%d loc=%q", uiRec.Code, uiRec.Header().Get("Location"))
+	}
+
+	sched := queue.NewScheduler(metaDB)
+	_, _ = sched.Enqueue(ctx, "capture_static", "https://slot-a.example.com/1", "", "", queue.PrioritySiteHarvest)
+	_, _ = sched.Enqueue(ctx, "capture_static", "https://slot-b.example.com/1", "", "", queue.PrioritySiteHarvest)
+	jobsRec := httptest.NewRecorder()
+	h.ServeHTTP(jobsRec, httptest.NewRequest(http.MethodGet, "/jobs", nil))
+	jobsBody := jobsRec.Body.String()
+	for _, want := range []string{`action="/jobs/crawl-prefs"`, `同时抓取站点数`, `等待槽位`} {
+		if !strings.Contains(jobsBody, want) {
+			t.Fatalf("/jobs missing %q", want)
+		}
+	}
+
+	// Backup import syncs restored max_concurrent_sites to scheduler immediately.
+	importPayload := `{"schema_version":1,"kind":"yunge-user-data","crawl_prefs":{"max_concurrent_sites":3}}`
+	impReq := httptest.NewRequest(http.MethodPost, "/api/v1/backup/import/user-data?mode=merge", strings.NewReader(importPayload))
+	impReq.Header.Set("Content-Type", "application/json")
+	impRec := httptest.NewRecorder()
+	h.ServeHTTP(impRec, impReq)
+	if impRec.Code != http.StatusOK {
+		t.Fatalf("backup import failed: code=%d body=%s", impRec.Code, impRec.Body.String())
+	}
+	if got, err := sched.GetMaxConcurrentSites(ctx); err != nil || got != 3 {
+		t.Fatalf("expected scheduler synced to 3 after backup import, got %d err=%v", got, err)
+	}
+
+	// Site rate_limit_ms validation via PATCH /api/v1/sites/{id}.
+	site, err := metaDB.UpsertSite(ctx, meta.Site{
+		ID:      meta.NewID(),
+		SiteKey: "rl.example.com",
+		Host:    "rl.example.com",
+		Title:   "RL Blog",
+		BaseURL: "https://rl.example.com",
+		Mode:    "tracked",
+	})
+	if err != nil {
+		t.Fatalf("upsert site: %v", err)
+	}
+	badSiteReq := httptest.NewRequest(http.MethodPatch, "/api/v1/sites/"+site.ID, strings.NewReader(`{"config":{"rate_limit_ms":50}}`))
+	badSiteReq.Header.Set("Content-Type", "application/json")
+	badSiteRec := httptest.NewRecorder()
+	h.ServeHTTP(badSiteRec, badSiteReq)
+	if badSiteRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid rate_limit_ms, got %d body=%s", badSiteRec.Code, badSiteRec.Body.String())
+	}
+	okSiteReq := httptest.NewRequest(http.MethodPatch, "/api/v1/sites/"+site.ID, strings.NewReader(`{"config":{"rate_limit_ms":1200}}`))
+	okSiteReq.Header.Set("Content-Type", "application/json")
+	okSiteRec := httptest.NewRecorder()
+	h.ServeHTTP(okSiteRec, okSiteReq)
+	if okSiteRec.Code != http.StatusOK || !strings.Contains(okSiteRec.Body.String(), `"rate_limit_ms":1200`) {
+		t.Fatalf("PATCH site rate_limit_ms failed: code=%d body=%s", okSiteRec.Code, okSiteRec.Body.String())
+	}
+
+	// UI POST /manage/sites/{id} with rate_limit_ms=900 persists and invalid value redirects with err=.
+	badSiteUI := httptest.NewRequest(http.MethodPost, "/manage/sites/"+site.ID, strings.NewReader("rate_limit_ms=10"))
+	badSiteUI.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	badSiteUIRec := httptest.NewRecorder()
+	h.ServeHTTP(badSiteUIRec, badSiteUI)
+	if badSiteUIRec.Code != http.StatusSeeOther || !strings.Contains(badSiteUIRec.Header().Get("Location"), "err=") {
+		t.Fatalf("expected err= redirect on invalid ui rate_limit_ms, got %d loc=%q", badSiteUIRec.Code, badSiteUIRec.Header().Get("Location"))
+	}
+	okSiteUI := httptest.NewRequest(http.MethodPost, "/manage/sites/"+site.ID, strings.NewReader("rate_limit_ms=900"))
+	okSiteUI.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	okSiteUIRec := httptest.NewRecorder()
+	h.ServeHTTP(okSiteUIRec, okSiteUI)
+	if okSiteUIRec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /manage/sites/{id} failed: %d", okSiteUIRec.Code)
+	}
+	reloadedSite, _ := metaDB.GetSite(ctx, site.ID)
+	if reloadedSite.Config.RateLimitMS != 900 {
+		t.Fatalf("expected site rate_limit_ms=900, got %d", reloadedSite.Config.RateLimitMS)
+	}
+}

@@ -818,3 +818,417 @@ func TestSchedulerHostPauseResume(t *testing.T) {
 		t.Fatalf("expected ErrInvalidHost for host:port, got %v", err)
 	}
 }
+
+func TestFixedSlotBulkNoAutoRotationAndSlotStates(t *testing.T) {
+	ctx := context.Background()
+	metaDB, err := meta.Open(filepath.Join(t.TempDir(), "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+
+	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	sched := NewScheduler(metaDB)
+	sched.nowFn = func() time.Time { return now }
+
+	// Validate concurrency bounds.
+	if err := sched.SetMaxConcurrentSites(ctx, 0); !errors.Is(err, ErrInvalidConcurrency) {
+		t.Fatalf("expected ErrInvalidConcurrency for 0, got %v", err)
+	}
+	if err := sched.SetMaxConcurrentSites(ctx, 6); !errors.Is(err, ErrInvalidConcurrency) {
+		t.Fatalf("expected ErrInvalidConcurrency for 6, got %v", err)
+	}
+	if def, err := sched.GetMaxConcurrentSites(ctx); err != nil || def != meta.DefaultMaxConcurrentSites {
+		t.Fatalf("expected default max_concurrent_sites=2, got %d err=%v", def, err)
+	}
+
+	// Enqueue 3 bulk sites: alpha (2 jobs), beta (2 jobs), gamma (1 job).
+	a1, _ := sched.Enqueue(ctx, "capture_static", "https://alpha.example.com/1", "", "", PrioritySiteHarvest)
+	a2, _ := sched.Enqueue(ctx, "capture_static", "https://alpha.example.com/2", "", "", PrioritySiteHarvest)
+	b1, _ := sched.Enqueue(ctx, "capture_static", "https://beta.example.com/1", "", "", PrioritySiteHarvest)
+	b2, _ := sched.Enqueue(ctx, "capture_static", "https://beta.example.com/2", "", "", PrioritySiteHarvest)
+	c1, _ := sched.Enqueue(ctx, "capture_static", "https://gamma.example.com/1", "", "", PrioritySiteHarvest)
+
+	// K=1: only alpha is active; beta and gamma must be waiting.
+	if err := sched.SetMaxConcurrentSites(ctx, 1); err != nil {
+		t.Fatalf("set K=1: %v", err)
+	}
+	checkSlot := func(host, want string) {
+		t.Helper()
+		sums, err := sched.GetHostJobSummaries(ctx)
+		if err != nil {
+			t.Fatalf("get summaries: %v", err)
+		}
+		for _, hs := range sums {
+			if hs.Host == host {
+				if hs.SlotState != want {
+					t.Fatalf("host %s slot_state=%q want=%q (summaries=%+v)", host, hs.SlotState, want, sums)
+				}
+				return
+			}
+		}
+		t.Fatalf("host %s missing from summaries: %+v", host, sums)
+	}
+	checkSlot("alpha.example.com", "active")
+	checkSlot("beta.example.com", "waiting")
+	checkSlot("gamma.example.com", "waiting")
+
+	j1, err := sched.ClaimBulk(ctx, "bulk-1")
+	if err != nil || j1 == nil || j1.ID != a1.ID {
+		t.Fatalf("expected alpha job %d claimed, got %+v err=%v", a1.ID, j1, err)
+	}
+	// While alpha is running, ClaimBulk must NOT auto-rotate to beta or gamma.
+	if none, err := sched.ClaimBulk(ctx, "bulk-2"); err != nil || none != nil {
+		t.Fatalf("expected nil bulk claim while alpha running (K=1), got %+v err=%v", none, err)
+	}
+	// Complete alpha job 1 with 3s cooldown; during cooldown ClaimBulk must STILL NOT rotate to beta.
+	if err := sched.CompleteWithCooldown(ctx, *j1, 200, 3*time.Second); err != nil {
+		t.Fatalf("complete a1: %v", err)
+	}
+	now = now.Add(1 * time.Second)
+	if none, err := sched.ClaimBulk(ctx, "bulk-2"); err != nil || none != nil {
+		t.Fatalf("expected nil bulk claim during alpha cooldown (K=1), got %+v err=%v", none, err)
+	}
+	// Pausing alpha immediately frees slot 1 for beta.
+	if err := sched.SetHostPaused(ctx, "alpha.example.com", true); err != nil {
+		t.Fatalf("pause alpha: %v", err)
+	}
+	checkSlot("alpha.example.com", "paused")
+	checkSlot("beta.example.com", "active")
+	checkSlot("gamma.example.com", "waiting")
+	j2, err := sched.ClaimBulk(ctx, "bulk-2")
+	if err != nil || j2 == nil || j2.ID != b1.ID {
+		t.Fatalf("expected beta job %d after alpha paused, got %+v err=%v", b1.ID, j2, err)
+	}
+
+	// Raise K=2: gamma takes the second slot immediately while beta holds slot 1.
+	if err := sched.SetMaxConcurrentSites(ctx, 2); err != nil {
+		t.Fatalf("set K=2: %v", err)
+	}
+	checkSlot("gamma.example.com", "active")
+	j3, err := sched.ClaimBulk(ctx, "bulk-3")
+	if err != nil || j3 == nil || j3.ID != c1.ID {
+		t.Fatalf("expected gamma job %d after K=2, got %+v err=%v", c1.ID, j3, err)
+	}
+	// Finish beta and gamma, resume alpha and verify a2 completes.
+	if err := sched.CompleteWithCooldown(ctx, *j2, 200, 500*time.Millisecond); err != nil {
+		t.Fatalf("complete b1: %v", err)
+	}
+	if err := sched.CompleteWithCooldown(ctx, *j3, 200, 500*time.Millisecond); err != nil {
+		t.Fatalf("complete c1: %v", err)
+	}
+	now = now.Add(6 * time.Second)
+	j4, err := sched.ClaimBulk(ctx, "bulk-4")
+	if err != nil || j4 == nil || j4.ID != b2.ID {
+		t.Fatalf("expected b2 %d, got %+v err=%v", b2.ID, j4, err)
+	}
+	_ = sched.CompleteWithCooldown(ctx, *j4, 200, 500*time.Millisecond)
+	if err := sched.SetHostPaused(ctx, "alpha.example.com", false); err != nil {
+		t.Fatalf("resume alpha: %v", err)
+	}
+	j5, err := sched.ClaimBulk(ctx, "bulk-5")
+	if err != nil || j5 == nil || j5.ID != a2.ID {
+		t.Fatalf("expected a2 %d after resume, got %+v err=%v", a2.ID, j5, err)
+	}
+	_ = sched.CompleteWithCooldown(ctx, *j5, 200, 500*time.Millisecond)
+}
+
+func TestOnDemandManualFastLaneAndPerSiteCooldown(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dir := t.TempDir()
+	vaultDir := filepath.Join(dir, "vault")
+	if err := vault.Init(vaultDir); err != nil {
+		t.Fatalf("init vault: %v", err)
+	}
+	metaDB, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+	searchDB, err := search.Open(filepath.Join(dir, "search.sqlite"))
+	if err != nil {
+		t.Fatalf("open search db: %v", err)
+	}
+	defer func() { _ = searchDB.Close() }()
+
+	// Custom per-site cooldown (300ms) and 429 override check on Scheduler directly.
+	now := time.Date(2026, 12, 25, 11, 0, 0, 0, time.UTC)
+	sched := NewScheduler(metaDB)
+	sched.nowFn = func() time.Time { return now }
+
+	cdJob, _ := sched.Enqueue(ctx, "capture_static", "https://fast.example.com/1", "", "", PrioritySiteHarvest)
+	cdJob2, _ := sched.Enqueue(ctx, "capture_static", "https://fast.example.com/2", "", "", PrioritySiteHarvest)
+	claimedCD, err := sched.ClaimBulk(ctx, "w-cd")
+	if err != nil || claimedCD == nil || claimedCD.ID != cdJob.ID {
+		t.Fatalf("claim cdJob failed: %+v err=%v", claimedCD, err)
+	}
+	if err := sched.CompleteWithCooldown(ctx, *claimedCD, 200, 300*time.Millisecond); err != nil {
+		t.Fatalf("complete with cooldown: %v", err)
+	}
+	// Still cooling at +200ms.
+	now = now.Add(200 * time.Millisecond)
+	if none, _ := sched.ClaimBulk(ctx, "w-cd"); none != nil {
+		t.Fatalf("expected host still cooling at +200ms, got %+v", none)
+	}
+	// Ready at +350ms (well before default 2000ms jitter).
+	now = now.Add(150 * time.Millisecond)
+	claimedCD2, err := sched.ClaimBulk(ctx, "w-cd")
+	if err != nil || claimedCD2 == nil || claimedCD2.ID != cdJob2.ID {
+		t.Fatalf("expected cdJob2 ready at +350ms, got %+v err=%v", claimedCD2, err)
+	}
+	// 429 MUST override custom 300ms cooldown with exponential backoff (20s for consecutive_429=1).
+	if err := sched.FailWithCooldown(ctx, *claimedCD2, 429, errors.New("rate limited"), 300*time.Millisecond); err != nil {
+		t.Fatalf("fail 429: %v", err)
+	}
+	var nextAllowedRaw string
+	if err := metaDB.ReadPool().QueryRowContext(ctx, `SELECT next_allowed_at FROM host_rate_limits WHERE host = 'fast.example.com'`).Scan(&nextAllowedRaw); err != nil {
+		t.Fatalf("read next_allowed_at: %v", err)
+	}
+	nextAllowed, err := time.Parse(time.RFC3339Nano, nextAllowedRaw)
+	if err != nil || nextAllowed.Sub(now) < 19*time.Second {
+		t.Fatalf("expected 429 backoff >= 19s overriding 300ms cooldown, got %s (delta=%v err=%v)", nextAllowedRaw, nextAllowed.Sub(now), err)
+	}
+
+	// Clean up fast.example.com jobs before spinning up Runner with httptest server.
+	_, _ = metaDB.WritePool().ExecContext(ctx, `DELETE FROM crawl_jobs`)
+	_, _ = metaDB.WritePool().ExecContext(ctx, `DELETE FROM host_rate_limits`)
+	sched.nowFn = func() time.Time { return time.Now().UTC() }
+
+	var mu sync.Mutex
+	var hitOrder []string
+	bulkStarted := make(chan struct{}, 1)
+	releaseBulk := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hitOrder = append(hitOrder, r.URL.Path)
+		mu.Unlock()
+		if r.URL.Path == "/bulk-slow" {
+			select {
+			case bulkStarted <- struct{}{}:
+			default:
+			}
+			<-releaseBulk
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte("<!doctype html><html><head><title>Post</title></head><body><article><h1>Hello</h1><p>" + strings.Repeat("Content word ", 30) + "</p></article></body></html>"))
+	}))
+	defer ts.Close()
+
+	mediaStore := media.NewStore(vaultDir, metaDB, nil, nil)
+	pipeline := capture.NewPipeline(vaultDir, metaDB, mediaStore, "", "TestAgent/1.0", nil)
+	pipeline.SetHTTPClient(ts.Client())
+
+	if err := sched.SetMaxConcurrentSites(ctx, 1); err != nil {
+		t.Fatalf("set K=1: %v", err)
+	}
+	runner := NewRunner(sched, pipeline, metaDB, searchDB, vaultDir, 1, nil)
+	runner.Start(ctx)
+
+	// Start a slow bulk job occupying the single bulk slot.
+	if _, err := sched.Enqueue(ctx, "capture_static", ts.URL+"/bulk-slow", "", "", PrioritySiteHarvest); err != nil {
+		t.Fatalf("enqueue bulk: %v", err)
+	}
+	runner.NotifyAllJobs()
+	select {
+	case <-bulkStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for bulk job to start")
+	}
+
+	// Enqueue a manual job on a distinct URL host (same IP, different host? Use 127.0.0.1 vs localhost!).
+	manualURL := strings.Replace(ts.URL, "127.0.0.1", "localhost", 1) + "/manual-fast"
+	manualJob, err := sched.Enqueue(ctx, "capture_static", manualURL, "", "", PriorityManual)
+	if err != nil {
+		t.Fatalf("enqueue manual: %v", err)
+	}
+	runner.NotifyManualJob()
+
+	// Manual fast lane MUST finish BEFORE we release the blocked bulk job.
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		got, err := sched.GetJob(ctx, manualJob.ID)
+		if err == nil && got.Status == "done" {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(releaseBulk)
+			t.Fatalf("manual fast lane did not finish while bulk slot was occupied (last=%+v err=%v)", got, err)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// Wait briefly for manualLoop goroutine to drain and exit cleanly.
+	exitDeadline := time.Now().Add(2 * time.Second)
+	for {
+		runner.manualMu.Lock()
+		running := runner.manualRunning
+		runner.manualMu.Unlock()
+		if !running {
+			break
+		}
+		if time.Now().After(exitDeadline) {
+			close(releaseBulk)
+			t.Fatal("expected on-demand manual fast-lane goroutine to exit after draining")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	close(releaseBulk)
+	// Clean shutdown check under -race.
+	cancel()
+	runner.Wait()
+	_ = strconv.Itoa(len(hitOrder))
+}
+
+func TestManualHostLockPauseNoPreemptionAndCancelSlot(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	vaultDir := filepath.Join(dir, "vault")
+	if err := vault.Init(vaultDir); err != nil {
+		t.Fatalf("init vault: %v", err)
+	}
+	metaDB, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	sched := NewScheduler(metaDB)
+	sched.nowFn = func() time.Time { return now }
+	if err := sched.SetMaxConcurrentSites(ctx, 1); err != nil {
+		t.Fatalf("set K=1: %v", err)
+	}
+
+	// 1. Manual fast lane must respect in_flight=1 and paused_hosts on the same host.
+	bulkSame, _ := sched.Enqueue(ctx, "capture_static", "https://same.example.com/bulk", "", "", PrioritySiteHarvest)
+	manualSame, _ := sched.Enqueue(ctx, "capture_static", "https://same.example.com/manual", "", "", PriorityManual)
+	gotBulk, err := sched.ClaimBulk(ctx, "bulk-1")
+	if err != nil || gotBulk == nil || gotBulk.ID != bulkSame.ID {
+		t.Fatalf("claim bulkSame failed: %+v err=%v", gotBulk, err)
+	}
+	if blocked, err := sched.ClaimManual(ctx, "manual-1"); err != nil || blocked != nil {
+		t.Fatalf("expected ClaimManual blocked by in_flight=1 on same host, got %+v err=%v", blocked, err)
+	}
+	if err := sched.CompleteWithCooldown(ctx, *gotBulk, 200, 300*time.Millisecond); err != nil {
+		t.Fatalf("complete bulkSame: %v", err)
+	}
+	if err := sched.SetHostPaused(ctx, "same.example.com", true); err != nil {
+		t.Fatalf("pause same host: %v", err)
+	}
+	now = now.Add(500 * time.Millisecond)
+	if blocked, err := sched.ClaimManual(ctx, "manual-1"); err != nil || blocked != nil {
+		t.Fatalf("expected ClaimManual blocked by paused_hosts, got %+v err=%v", blocked, err)
+	}
+	if err := sched.SetHostPaused(ctx, "same.example.com", false); err != nil {
+		t.Fatalf("resume same host: %v", err)
+	}
+	gotManual, err := sched.ClaimManual(ctx, "manual-1")
+	if err != nil || gotManual == nil || gotManual.ID != manualSame.ID {
+		t.Fatalf("expected manualSame claimed after resume, got %+v err=%v", gotManual, err)
+	}
+	_ = sched.CompleteWithCooldown(ctx, *gotManual, 200, 300*time.Millisecond)
+
+	// 2. Newly queued priority-80 host must NOT preempt an active priority-90 host (FIFO fixed slot),
+	// and CancelQueuedJobs on the active host must actually free slot 1 for the waiting host.
+	watchJob, _ := sched.Enqueue(ctx, "check_watch", "https://watch.example.com/1", "", "", PriorityContentWatch)
+	_, _ = sched.Enqueue(ctx, "check_watch", "https://watch.example.com/2", "", "", PriorityContentWatch)
+	harvestJob, _ := sched.Enqueue(ctx, "capture_static", "https://harvest.example.com/1", "", "", PrioritySiteHarvest)
+	gotWatch, err := sched.ClaimBulk(ctx, "bulk-1")
+	if err != nil || gotWatch == nil || gotWatch.ID != watchJob.ID {
+		t.Fatalf("expected older priority-90 watch host to hold slot 1, got %+v err=%v", gotWatch, err)
+	}
+	_ = sched.CompleteWithCooldown(ctx, *gotWatch, 200, 300*time.Millisecond)
+	// watch.example.com/2 still holds slot 1 with lower MIN(id) than harvestJob -> harvest MUST stay blocked.
+	if blocked, err := sched.ClaimBulk(ctx, "bulk-1"); err != nil || blocked != nil {
+		t.Fatalf("expected harvest host blocked while watch/2 holds slot 1, got %+v err=%v", blocked, err)
+	}
+	// Canceling watch.example.com's queued job immediately frees slot 1 for harvestJob.
+	if n, err := sched.CancelQueuedJobs(ctx, "watch.example.com"); err != nil || n != 1 {
+		t.Fatalf("cancel watch queued: n=%d err=%v", n, err)
+	}
+	gotHarvest, err := sched.ClaimBulk(ctx, "bulk-1")
+	if err != nil || gotHarvest == nil || gotHarvest.ID != harvestJob.ID {
+		t.Fatalf("expected harvest host %d to take freed slot after cancel, got %+v err=%v", harvestJob.ID, gotHarvest, err)
+	}
+	_ = sched.CompleteWithCooldown(ctx, *gotHarvest, 200, 300*time.Millisecond)
+
+	// 3. Runner.executeJob applies persisted site rate_limit_ms and preserves bulk priority on L2 browser fallback.
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		if r.URL.Path == "/spa-fallback" {
+			_, _ = w.Write([]byte("<!doctype html><html><head><title>SPA</title></head><body><div id='__next'></div><script src='/app.js'></script></body></html>"))
+			return
+		}
+		_, _ = w.Write([]byte("<!doctype html><html><head><title>Custom RL</title></head><body><article><h1>Post</h1><p>" + strings.Repeat("Article content ", 30) + "</p></article></body></html>"))
+	}))
+	defer ts.Close()
+
+	sched.nowFn = func() time.Time { return time.Now().UTC() }
+	tsHost := strings.TrimPrefix(ts.URL, "http://")
+	if i := strings.Index(tsHost, ":"); i > 0 {
+		tsHost = tsHost[:i]
+	}
+	site, err := metaDB.UpsertSite(ctx, meta.Site{
+		ID:      meta.NewID(),
+		SiteKey: tsHost,
+		Host:    tsHost,
+		Title:   "Custom RL",
+		BaseURL: ts.URL,
+		Mode:    "tracked",
+		Config:  meta.SiteConfig{RateLimitMS: 650},
+	})
+	if err != nil {
+		t.Fatalf("upsert custom site: %v", err)
+	}
+	mediaStore := media.NewStore(vaultDir, metaDB, nil, nil)
+	pipeline := capture.NewPipeline(vaultDir, metaDB, mediaStore, "http://127.0.0.1:9999", "TestAgent/1.0", nil)
+	pipeline.SetHTTPClient(ts.Client())
+	runner := NewRunner(sched, pipeline, metaDB, nil, vaultDir, 1, nil)
+
+	customJob, err := sched.Enqueue(ctx, "capture_static", ts.URL+"/custom-rl", site.ID, "", PrioritySiteHarvest)
+	if err != nil {
+		t.Fatalf("enqueue customJob: %v", err)
+	}
+	claimedCustom, err := sched.ClaimBulk(ctx, "bulk-rl")
+	if err != nil || claimedCustom == nil || claimedCustom.ID != customJob.ID {
+		t.Fatalf("claim customJob failed: %+v err=%v", claimedCustom, err)
+	}
+	beforeExec := time.Now().UTC()
+	runner.executeJob(ctx, "bulk-rl", *claimedCustom)
+	var nextAllowedRaw string
+	if err := metaDB.ReadPool().QueryRowContext(ctx, `SELECT next_allowed_at FROM host_rate_limits WHERE host = ?`, claimedCustom.TargetHost).Scan(&nextAllowedRaw); err != nil {
+		t.Fatalf("read next_allowed_at: %v", err)
+	}
+	nextAllowed, err := time.Parse(time.RFC3339Nano, nextAllowedRaw)
+	if err != nil {
+		t.Fatalf("parse next_allowed_at %q: %v", nextAllowedRaw, err)
+	}
+	delta := nextAllowed.Sub(beforeExec)
+	if delta < 500*time.Millisecond || delta > 1500*time.Millisecond {
+		t.Fatalf("expected executeJob to apply ~650ms site cooldown, got delta=%v (raw=%s)", delta, nextAllowedRaw)
+	}
+
+	// Bulk SPA job triggering NeedsBrowserFallback must keep PrioritySiteHarvest (never hijack manual lane).
+	if _, err := metaDB.WritePool().ExecContext(ctx, `UPDATE host_rate_limits SET next_allowed_at = '2000-01-01T00:00:00.000000000Z' WHERE host = ?`, claimedCustom.TargetHost); err != nil {
+		t.Fatalf("reset host cooldown: %v", err)
+	}
+	spaJob, err := sched.Enqueue(ctx, "capture_static", ts.URL+"/spa-fallback", site.ID, "", PrioritySiteHarvest)
+	if err != nil {
+		t.Fatalf("enqueue spaJob: %v", err)
+	}
+	claimedSPA, err := sched.ClaimBulk(ctx, "bulk-spa")
+	if err != nil || claimedSPA == nil || claimedSPA.ID != spaJob.ID {
+		t.Fatalf("claim spaJob failed: %+v err=%v", claimedSPA, err)
+	}
+	runner.executeJob(ctx, "bulk-spa", *claimedSPA)
+	var fbPrio int
+	if err := metaDB.ReadPool().QueryRowContext(ctx, `SELECT priority FROM crawl_jobs WHERE job_type = 'capture_browser' AND target_url = ?`, ts.URL+"/spa-fallback").Scan(&fbPrio); err != nil {
+		t.Fatalf("expected capture_browser fallback enqueued: %v", err)
+	}
+	if fbPrio != PrioritySiteHarvest {
+		t.Fatalf("expected bulk browser fallback to keep priority %d, got %d", PrioritySiteHarvest, fbPrio)
+	}
+}

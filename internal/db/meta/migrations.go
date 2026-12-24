@@ -456,4 +456,15 @@ CREATE TABLE IF NOT EXISTS paused_hosts (
 );
 `,
 	},
+	{
+		version: 18,
+		sql: `
+-- Per-user fixed-slot bulk concurrency quota (user_id is empty string in single-user mode).
+CREATE TABLE IF NOT EXISTS user_queue_prefs (
+	user_id              TEXT PRIMARY KEY,
+	max_concurrent_sites INTEGER NOT NULL DEFAULT 2,
+	updated_at           TEXT NOT NULL
+);
+`,
+	},
 }

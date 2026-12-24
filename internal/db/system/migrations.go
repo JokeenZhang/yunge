@@ -105,4 +105,15 @@ CREATE TABLE IF NOT EXISTS paused_hosts (
 );
 `,
 	},
+	{
+		version: 3,
+		sql: `
+-- Per-user fixed-slot bulk concurrency quota synced from meta.sqlite crawl_prefs_json.
+CREATE TABLE IF NOT EXISTS user_queue_prefs (
+	user_id              TEXT PRIMARY KEY,
+	max_concurrent_sites INTEGER NOT NULL DEFAULT 2,
+	updated_at           TEXT NOT NULL
+);
+`,
+	},
 }

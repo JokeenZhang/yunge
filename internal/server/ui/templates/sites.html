@@ -127,6 +127,10 @@
             <input type="number" name="watch_interval_hours" min="1" max="720" value="{{if gt .WatchIntervalHours 0}}{{.WatchIntervalHours}}{{else}}24{{end}}">
           </div>
           <div>
+            <div class="nav-label" style="padding:0 0 3px;">抓取间隔(ms)</div>
+            <input type="number" name="rate_limit_ms" min="200" max="60000" step="1" value="{{if gt .Config.RateLimitMS 0}}{{.Config.RateLimitMS}}{{end}}" placeholder="默认 2000-4000">
+          </div>
+          <div>
             <button type="submit" class="btn btn-primary btn-sm">保存设置</button>
           </div>
         </form>

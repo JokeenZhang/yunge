@@ -71,6 +71,65 @@ type Scheduler struct {
 // ErrQueueForbidden is returned when a scoped user attempts a global queue control operation.
 var ErrQueueForbidden = errors.New("queue operation forbidden for scoped user")
 
+// ErrInvalidConcurrency is returned when max_concurrent_sites is outside [1, 5].
+var ErrInvalidConcurrency = errors.New("max_concurrent_sites must be between 1 and 5")
+
+// GetMaxConcurrentSites returns the configured bulk-site slot limit for the scheduler's scope.
+func (s *Scheduler) GetMaxConcurrentSites(ctx context.Context) (int, error) {
+	return s.GetMaxConcurrentSitesForUser(ctx, s.scopeUserID)
+}
+
+// GetMaxConcurrentSitesForUser returns the configured bulk-site slot limit for userID
+// (defaulting to meta.DefaultMaxConcurrentSites when absent, clamped to [1, 5]).
+func (s *Scheduler) GetMaxConcurrentSitesForUser(ctx context.Context, userID string) (int, error) {
+	if s.scopeUserID != "" {
+		userID = s.scopeUserID
+	}
+	var n int
+	err := s.metaDB.ReadPool().QueryRowContext(
+		ctx,
+		`SELECT max_concurrent_sites FROM user_queue_prefs WHERE user_id = ?`,
+		userID,
+	).Scan(&n)
+	if errors.Is(err, sql.ErrNoRows) {
+		return meta.DefaultMaxConcurrentSites, nil
+	}
+	if err != nil {
+		return meta.DefaultMaxConcurrentSites, err
+	}
+	if n < meta.MinMaxConcurrentSites {
+		return meta.MinMaxConcurrentSites, nil
+	}
+	if n > meta.MaxMaxConcurrentSites {
+		return meta.MaxMaxConcurrentSites, nil
+	}
+	return n, nil
+}
+
+// SetMaxConcurrentSites persists the bulk-site slot limit for the scheduler's scope.
+func (s *Scheduler) SetMaxConcurrentSites(ctx context.Context, n int) error {
+	return s.SetMaxConcurrentSitesForUser(ctx, s.scopeUserID, n)
+}
+
+// SetMaxConcurrentSitesForUser validates and upserts max_concurrent_sites for userID.
+func (s *Scheduler) SetMaxConcurrentSitesForUser(ctx context.Context, userID string, n int) error {
+	if n < meta.MinMaxConcurrentSites || n > meta.MaxMaxConcurrentSites {
+		return ErrInvalidConcurrency
+	}
+	if s.scopeUserID != "" {
+		userID = s.scopeUserID
+	}
+	nowStr := s.nowFn().Format(queueTimeLayout)
+	_, err := s.metaDB.WritePool().ExecContext(
+		ctx,
+		`INSERT INTO user_queue_prefs (user_id, max_concurrent_sites, updated_at)
+		 VALUES (?, ?, ?)
+		 ON CONFLICT(user_id) DO UPDATE SET max_concurrent_sites = excluded.max_concurrent_sites, updated_at = excluded.updated_at`,
+		userID, n, nowStr,
+	)
+	return err
+}
+
 // ErrInvalidHost is returned when a host argument for per-host pause/resume is malformed.
 var ErrInvalidHost = errors.New("invalid host")
 
@@ -172,7 +231,7 @@ func (s *Scheduler) SetHostPausedForUser(ctx context.Context, userID, host strin
 		return err
 	}
 	if paused {
-		nowStr := s.nowFn().Format(time.RFC3339Nano)
+		nowStr := s.nowFn().Format(queueTimeLayout)
 		_, err = s.metaDB.WritePool().ExecContext(
 			ctx,
 			`INSERT INTO paused_hosts (user_id, host, paused_at) VALUES (?, ?, ?)
@@ -256,7 +315,7 @@ func (s *Scheduler) EnqueueForUser(ctx context.Context, userID, jobType, targetU
 	if priority <= 0 {
 		priority = PriorityManual
 	}
-	nowStr := s.nowFn().Format(time.RFC3339Nano)
+	nowStr := s.nowFn().Format(queueTimeLayout)
 
 	tx, err := s.metaDB.WritePool().BeginTx(ctx, nil)
 	if err != nil {
@@ -364,7 +423,7 @@ func (s *Scheduler) EnqueueBatch(ctx context.Context, items []EnqueueItem) (int,
 		return 0, nil
 	}
 
-	nowStr := s.nowFn().Format(time.RFC3339Nano)
+	nowStr := s.nowFn().Format(queueTimeLayout)
 	tx, err := s.metaDB.WritePool().BeginTx(ctx, nil)
 	if err != nil {
 		return 0, fmt.Errorf("begin batch enqueue tx: %w", err)
@@ -447,7 +506,7 @@ func (s *Scheduler) EnqueueBatch(ctx context.Context, items []EnqueueItem) (int,
 
 // RenewLease extends lease_expires_at only if workerID still owns the running job.
 func (s *Scheduler) RenewLease(ctx context.Context, jobID int64, workerID string) error {
-	leaseStr := s.nowFn().Add(DefaultLeaseDuration).Format(time.RFC3339Nano)
+	leaseStr := s.nowFn().Add(DefaultLeaseDuration).Format(queueTimeLayout)
 	res, err := s.metaDB.WritePool().ExecContext(
 		ctx,
 		`UPDATE crawl_jobs SET lease_expires_at = ? WHERE id = ? AND status = 'running' AND locked_by = ?`,
@@ -462,22 +521,19 @@ func (s *Scheduler) RenewLease(ctx context.Context, jobID int64, workerID string
 	return nil
 }
 
-// Claim atomically selects the highest-priority runnable job whose host currently
-// has in_flight = 0 and next_allowed_at <= now. Returns nil, nil when idle or paused.
+// Claim atomically selects the highest-priority runnable job, checking the manual fast lane
+// before fixed-slot bulk jobs. Returns nil, nil when idle or paused.
 func (s *Scheduler) Claim(ctx context.Context, workerID string) (*meta.CrawlJob, error) {
-	if s.state.paused.Load() {
-		return nil, nil
+	job, err := s.ClaimManual(ctx, workerID)
+	if err != nil || job != nil {
+		return job, err
 	}
-	now := s.nowFn()
-	nowStr := now.Format(time.RFC3339Nano)
-	leaseStr := now.Add(DefaultLeaseDuration).Format(time.RFC3339Nano)
+	return s.ClaimBulk(ctx, workerID)
+}
 
-	tx, err := s.metaDB.WritePool().BeginTx(ctx, nil)
-	if err != nil {
-		return nil, fmt.Errorf("begin claim tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
+// ClaimManual atomically claims one runnable manual-priority job (priority <= PriorityManual),
+// bypassing bulk-site slot limits while still enforcing per-host concurrency=1 and paused_hosts.
+func (s *Scheduler) ClaimManual(ctx context.Context, workerID string) (*meta.CrawlJob, error) {
 	const selectQ = `
 SELECT
 	j.id, j.user_id, j.job_type, COALESCE(j.article_id, ''), COALESCE(j.site_id, ''),
@@ -487,14 +543,79 @@ FROM crawl_jobs j
 LEFT JOIN host_rate_limits h ON h.host = j.target_host
 LEFT JOIN paused_hosts p ON p.user_id = j.user_id AND p.host = j.target_host
 WHERE j.status IN ('queued', 'retrying')
+  AND j.priority <= ?
   AND j.run_after <= ?
   AND (h.host IS NULL OR (h.in_flight = 0 AND h.next_allowed_at <= ?))
   AND p.host IS NULL
 ORDER BY j.priority ASC, j.id ASC
 LIMIT 1`
+	return s.claimWithQuery(ctx, workerID, selectQ, PriorityManual)
+}
+
+const eligibleBulkHostsCTE = `
+WITH user_bulk_hosts AS (
+	SELECT j.user_id, j.target_host,
+	       ROW_NUMBER() OVER (
+	         PARTITION BY j.user_id
+	         ORDER BY MIN(j.id) ASC
+	       ) AS slot_rank
+	FROM crawl_jobs j
+	LEFT JOIN paused_hosts p ON p.user_id = j.user_id AND p.host = j.target_host
+	WHERE j.status IN ('queued', 'running', 'retrying')
+	  AND j.priority > ?
+	  AND p.host IS NULL
+	GROUP BY j.user_id, j.target_host
+),
+eligible_hosts AS (
+	SELECT u.user_id, u.target_host
+	FROM user_bulk_hosts u
+	LEFT JOIN user_queue_prefs q ON q.user_id = u.user_id
+	WHERE u.slot_rank <= COALESCE(q.max_concurrent_sites, ?)
+)
+`
+
+// ClaimBulk atomically claims one runnable bulk job (priority > PriorityManual) restricted
+// to each user's top-K unpaused active hosts so waiting hosts never auto-rotate during cooldowns.
+func (s *Scheduler) ClaimBulk(ctx context.Context, workerID string) (*meta.CrawlJob, error) {
+	const selectQ = eligibleBulkHostsCTE + `
+SELECT
+	j.id, j.user_id, j.job_type, COALESCE(j.article_id, ''), COALESCE(j.site_id, ''),
+	j.target_url, j.target_host, j.priority, j.status,
+	j.attempt, j.max_attempts, j.run_after, j.created_at
+FROM crawl_jobs j
+INNER JOIN eligible_hosts e ON e.user_id = j.user_id AND e.target_host = j.target_host
+LEFT JOIN host_rate_limits h ON h.host = j.target_host
+LEFT JOIN paused_hosts p ON p.user_id = j.user_id AND p.host = j.target_host
+WHERE j.status IN ('queued', 'retrying')
+  AND j.priority > ?
+  AND j.run_after <= ?
+  AND (h.host IS NULL OR (h.in_flight = 0 AND h.next_allowed_at <= ?))
+  AND p.host IS NULL
+ORDER BY j.priority ASC, j.id ASC
+LIMIT 1`
+	return s.claimWithQuery(ctx, workerID, selectQ, PriorityManual, meta.DefaultMaxConcurrentSites, PriorityManual)
+}
+
+func (s *Scheduler) claimWithQuery(ctx context.Context, workerID, selectQ string, prefixArgs ...any) (*meta.CrawlJob, error) {
+	if s.state.paused.Load() {
+		return nil, nil
+	}
+	now := s.nowFn()
+	nowStr := now.Format(queueTimeLayout)
+	leaseStr := now.Add(DefaultLeaseDuration).Format(queueTimeLayout)
+
+	tx, err := s.metaDB.WritePool().BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin claim tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	args := make([]any, 0, len(prefixArgs)+2)
+	args = append(args, prefixArgs...)
+	args = append(args, nowStr, nowStr)
 
 	var job meta.CrawlJob
-	err = tx.QueryRowContext(ctx, selectQ, nowStr, nowStr).Scan(
+	err = tx.QueryRowContext(ctx, selectQ, args...).Scan(
 		&job.ID, &job.UserID, &job.JobType, &job.ArticleID, &job.SiteID,
 		&job.TargetURL, &job.TargetHost, &job.Priority, &job.Status,
 		&job.Attempt, &job.MaxAttempts, &job.RunAfter, &job.CreatedAt,
@@ -542,12 +663,153 @@ LIMIT 1`
 	return &job, nil
 }
 
+const queueTimeLayout = "2006-01-02T15:04:05.000000000Z"
+
+func parseQueueTime(raw string) (time.Time, bool) {
+	if raw == "" {
+		return time.Time{}, false
+	}
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t, true
+	}
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t, true
+	}
+	return time.Time{}, false
+}
+
+// NextManualWait reports whether unpaused queued/retrying manual jobs exist and the shortest
+// duration until one becomes runnable (0 if ready immediately, 250ms if blocked by in_flight=1).
+func (s *Scheduler) NextManualWait(ctx context.Context) (bool, time.Duration, error) {
+	const q = `
+SELECT j.run_after, COALESCE(h.next_allowed_at, ''), COALESCE(h.in_flight, 0)
+FROM crawl_jobs j
+LEFT JOIN host_rate_limits h ON h.host = j.target_host
+LEFT JOIN paused_hosts p ON p.user_id = j.user_id AND p.host = j.target_host
+WHERE j.status IN ('queued', 'retrying')
+  AND j.priority <= ?
+  AND p.host IS NULL`
+	rows, err := s.metaDB.ReadPool().QueryContext(ctx, q, PriorityManual)
+	if err != nil {
+		return false, 0, err
+	}
+	defer rows.Close()
+
+	now := s.nowFn()
+	hasPending := false
+	var minWait time.Duration
+	first := true
+	for rows.Next() {
+		var runAfterRaw, nextAllowedRaw string
+		var inFlight int
+		if err := rows.Scan(&runAfterRaw, &nextAllowedRaw, &inFlight); err != nil {
+			return false, 0, err
+		}
+		hasPending = true
+		var w time.Duration
+		if inFlight != 0 {
+			w = 250 * time.Millisecond
+		} else {
+			if t, ok := parseQueueTime(runAfterRaw); ok && t.After(now) {
+				if d := t.Sub(now); d > w {
+					w = d
+				}
+			}
+			if t, ok := parseQueueTime(nextAllowedRaw); ok && t.After(now) {
+				if d := t.Sub(now); d > w {
+					w = d
+				}
+			}
+		}
+		if w <= 0 {
+			return true, 0, nil
+		}
+		if first || w < minWait {
+			minWait = w
+			first = false
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, 0, err
+	}
+	if !hasPending {
+		return false, 0, nil
+	}
+	return true, minWait, nil
+}
+
+// NextBulkWait reports whether eligible bulk jobs exist on idle hosts (in_flight = 0)
+// and the shortest duration until one becomes runnable (0 when ready immediately).
+func (s *Scheduler) NextBulkWait(ctx context.Context) (bool, time.Duration, error) {
+	const q = eligibleBulkHostsCTE + `
+SELECT j.run_after, COALESCE(h.next_allowed_at, '')
+FROM crawl_jobs j
+INNER JOIN eligible_hosts e ON e.user_id = j.user_id AND e.target_host = j.target_host
+LEFT JOIN host_rate_limits h ON h.host = j.target_host
+LEFT JOIN paused_hosts p ON p.user_id = j.user_id AND p.host = j.target_host
+WHERE j.status IN ('queued', 'retrying')
+  AND j.priority > ?
+  AND p.host IS NULL
+  AND COALESCE(h.in_flight, 0) = 0`
+	rows, err := s.metaDB.ReadPool().QueryContext(ctx, q, PriorityManual, meta.DefaultMaxConcurrentSites, PriorityManual)
+	if err != nil {
+		return false, 0, err
+	}
+	defer rows.Close()
+
+	now := s.nowFn()
+	hasWaiting := false
+	var minWait time.Duration
+	first := true
+	for rows.Next() {
+		var runAfterRaw, nextAllowedRaw string
+		if err := rows.Scan(&runAfterRaw, &nextAllowedRaw); err != nil {
+			return false, 0, err
+		}
+		hasWaiting = true
+		var w time.Duration
+		if t, ok := parseQueueTime(runAfterRaw); ok && t.After(now) {
+			if d := t.Sub(now); d > w {
+				w = d
+			}
+		}
+		if t, ok := parseQueueTime(nextAllowedRaw); ok && t.After(now) {
+			if d := t.Sub(now); d > w {
+				w = d
+			}
+		}
+		if w <= 0 {
+			return true, 0, nil
+		}
+		if first || w < minWait {
+			minWait = w
+			first = false
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, 0, err
+	}
+	if !hasWaiting {
+		return false, 0, nil
+	}
+	return true, minWait, nil
+}
+
 // Complete marks a job done and releases the host lock with 2-4s random politeness jitter.
 func (s *Scheduler) Complete(ctx context.Context, job meta.CrawlJob, httpStatus int) error {
+	return s.CompleteWithCooldown(ctx, job, httpStatus, 0)
+}
+
+// CompleteWithCooldown marks a job done and releases the host lock with cooldown when > 0,
+// or 2-4s random politeness jitter otherwise.
+func (s *Scheduler) CompleteWithCooldown(ctx context.Context, job meta.CrawlJob, httpStatus int, cooldown time.Duration) error {
 	now := s.nowFn()
-	nowStr := now.Format(time.RFC3339Nano)
-	jitter := time.Duration(2000+rand.Intn(2001)) * time.Millisecond
-	nextAllowed := now.Add(jitter).Format(time.RFC3339Nano)
+	nowStr := now.Format(queueTimeLayout)
+	delay := cooldown
+	if delay <= 0 {
+		delay = time.Duration(2000+rand.Intn(2001)) * time.Millisecond
+	}
+	nextAllowed := now.Add(delay).Format(queueTimeLayout)
 
 	tx, err := s.metaDB.WritePool().BeginTx(ctx, nil)
 	if err != nil {
@@ -586,8 +848,14 @@ func (s *Scheduler) Complete(ctx context.Context, job meta.CrawlJob, httpStatus 
 // Fail retries the job with exponential backoff or moves it to dead_letter when attempts are exhausted.
 // HTTP 429/503 responses apply longer exponential backoff on host_rate_limits.
 func (s *Scheduler) Fail(ctx context.Context, job meta.CrawlJob, httpStatus int, jobErr error) error {
+	return s.FailWithCooldown(ctx, job, httpStatus, jobErr, 0)
+}
+
+// FailWithCooldown behaves like Fail, using cooldown (> 0) for non-rate-limited host release.
+// HTTP 429/503 exponential backoff always overrides cooldown.
+func (s *Scheduler) FailWithCooldown(ctx context.Context, job meta.CrawlJob, httpStatus int, jobErr error, cooldown time.Duration) error {
 	now := s.nowFn()
-	nowStr := now.Format(time.RFC3339Nano)
+	nowStr := now.Format(queueTimeLayout)
 	errMsg := ""
 	if jobErr != nil {
 		errMsg = jobErr.Error()
@@ -619,7 +887,7 @@ func (s *Scheduler) Fail(ctx context.Context, job meta.CrawlJob, httpStatus int,
 		if isRateLimited {
 			delay *= 4
 		}
-		runAfter := now.Add(delay).Format(time.RFC3339Nano)
+		runAfter := now.Add(delay).Format(queueTimeLayout)
 		res, err = tx.ExecContext(
 			ctx,
 			`UPDATE crawl_jobs
@@ -642,7 +910,7 @@ func (s *Scheduler) Fail(ctx context.Context, job meta.CrawlJob, httpStatus int,
 	if isRateLimited {
 		consec++
 		hostDelay := time.Duration(1<<min(consec, 6)) * 10 * time.Second
-		nextHost := now.Add(hostDelay).Format(time.RFC3339Nano)
+		nextHost := now.Add(hostDelay).Format(queueTimeLayout)
 		if _, err := tx.ExecContext(
 			ctx,
 			`UPDATE host_rate_limits
@@ -653,8 +921,11 @@ func (s *Scheduler) Fail(ctx context.Context, job meta.CrawlJob, httpStatus int,
 			return err
 		}
 	} else {
-		jitter := time.Duration(2000+rand.Intn(2001)) * time.Millisecond
-		nextHost := now.Add(jitter).Format(time.RFC3339Nano)
+		hostCooldown := cooldown
+		if hostCooldown <= 0 {
+			hostCooldown = time.Duration(2000+rand.Intn(2001)) * time.Millisecond
+		}
+		nextHost := now.Add(hostCooldown).Format(queueTimeLayout)
 		if _, err := tx.ExecContext(
 			ctx,
 			`UPDATE host_rate_limits
@@ -672,7 +943,7 @@ func (s *Scheduler) Fail(ctx context.Context, job meta.CrawlJob, httpStatus int,
 // previous process instance and releases every stale host in_flight lock.
 // Call this once at startup before launching worker goroutines.
 func (s *Scheduler) RecoverAllRunningOnStartup(ctx context.Context) (int64, error) {
-	nowStr := s.nowFn().Format(time.RFC3339Nano)
+	nowStr := s.nowFn().Format(queueTimeLayout)
 	tx, err := s.metaDB.WritePool().BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -721,7 +992,7 @@ func (s *Scheduler) RecoverAllRunningOnStartup(ctx context.Context) (int64, erro
 // RecoverStaleLeases reclaims jobs stuck in running state beyond lease_expires_at
 // and releases their host in_flight locks.
 func (s *Scheduler) RecoverStaleLeases(ctx context.Context) (int64, error) {
-	nowStr := s.nowFn().Format(time.RFC3339Nano)
+	nowStr := s.nowFn().Format(queueTimeLayout)
 	tx, err := s.metaDB.WritePool().BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -796,7 +1067,7 @@ func (s *Scheduler) RecoverStaleLeases(ctx context.Context) (int64, error) {
 
 // PruneOldDoneJobs deletes completed jobs older than DoneRetentionDays.
 func (s *Scheduler) PruneOldDoneJobs(ctx context.Context) (int64, error) {
-	cutoff := s.nowFn().AddDate(0, 0, -DoneRetentionDays).Format(time.RFC3339Nano)
+	cutoff := s.nowFn().AddDate(0, 0, -DoneRetentionDays).Format(queueTimeLayout)
 	res, err := s.metaDB.WritePool().ExecContext(
 		ctx,
 		`DELETE FROM crawl_jobs WHERE status = 'done' AND finished_at IS NOT NULL AND finished_at < ?`,
@@ -810,7 +1081,7 @@ func (s *Scheduler) PruneOldDoneJobs(ctx context.Context) (int64, error) {
 
 // RetryJob resets a dead_letter or canceled job back to queued status.
 func (s *Scheduler) RetryJob(ctx context.Context, id int64) (meta.CrawlJob, error) {
-	nowStr := s.nowFn().Format(time.RFC3339Nano)
+	nowStr := s.nowFn().Format(queueTimeLayout)
 	q := `UPDATE crawl_jobs
 		 SET status = 'queued', attempt = 0, run_after = ?, locked_by = NULL,
 		     lease_expires_at = NULL, finished_at = NULL
@@ -930,22 +1201,24 @@ type HostJobSummary struct {
 	CurrentURL    string `json:"current_url,omitempty"`
 	CurrentStatus string `json:"current_status,omitempty"`
 	Paused        bool   `json:"paused"`
+	SlotState     string `json:"slot_state,omitempty"`
 }
 
 // JobListPage is a paginated slice of crawl jobs with global status and host summaries.
 type JobListPage struct {
-	Items         []meta.CrawlJob  `json:"items"`
-	NextBeforeID  int64            `json:"next_before_id,omitempty"`
-	PrevAfterID   int64            `json:"prev_after_id,omitempty"`
-	HasMore       bool             `json:"has_more"`
-	HasPrev       bool             `json:"has_prev"`
-	Page          int              `json:"page,omitempty"`
-	Limit         int              `json:"limit"`
-	TotalFiltered int              `json:"total_filtered"`
-	TotalPages    int              `json:"total_pages"`
-	Counts        JobStatusCounts  `json:"counts"`
-	Hosts         []HostJobSummary `json:"hosts"`
-	Paused        bool             `json:"paused"`
+	Items              []meta.CrawlJob  `json:"items"`
+	NextBeforeID       int64            `json:"next_before_id,omitempty"`
+	PrevAfterID        int64            `json:"prev_after_id,omitempty"`
+	HasMore            bool             `json:"has_more"`
+	HasPrev            bool             `json:"has_prev"`
+	Page               int              `json:"page,omitempty"`
+	Limit              int              `json:"limit"`
+	TotalFiltered      int              `json:"total_filtered"`
+	TotalPages         int              `json:"total_pages"`
+	Counts             JobStatusCounts  `json:"counts"`
+	Hosts              []HostJobSummary `json:"hosts"`
+	Paused             bool             `json:"paused"`
+	MaxConcurrentSites int              `json:"max_concurrent_sites"`
 }
 
 var validJobStatuses = map[string]bool{
@@ -1071,10 +1344,86 @@ func (s *Scheduler) GetHostJobSummariesForUser(ctx context.Context, userID strin
 		}
 	}
 
+	computeSlots := userID != "" || s.hasArticlesTable
+	var maxSites int
+	manualHosts := make(map[string]bool)
+	bulkRanks := make(map[string]int)
+	if computeSlots {
+		if maxSites, err = s.GetMaxConcurrentSitesForUser(ctx, userID); err != nil {
+			return nil, err
+		}
+		mRows, mErr := s.metaDB.ReadPool().QueryContext(
+			ctx,
+			`SELECT DISTINCT LOWER(target_host) FROM crawl_jobs
+			 WHERE user_id = ? AND status IN ('queued', 'running', 'retrying') AND priority <= ?`,
+			userID, PriorityManual,
+		)
+		if mErr != nil {
+			return nil, mErr
+		}
+		for mRows.Next() {
+			var h string
+			if err := mRows.Scan(&h); err != nil {
+				_ = mRows.Close()
+				return nil, err
+			}
+			manualHosts[h] = true
+		}
+		if err := mRows.Err(); err != nil {
+			_ = mRows.Close()
+			return nil, err
+		}
+		_ = mRows.Close()
+
+		bRows, bErr := s.metaDB.ReadPool().QueryContext(
+			ctx,
+			`SELECT LOWER(j.target_host),
+			        ROW_NUMBER() OVER (ORDER BY MIN(j.id) ASC) AS slot_rank
+			 FROM crawl_jobs j
+			 LEFT JOIN paused_hosts p ON p.user_id = j.user_id AND p.host = j.target_host
+			 WHERE j.user_id = ?
+			   AND j.status IN ('queued', 'running', 'retrying')
+			   AND j.priority > ?
+			   AND p.host IS NULL
+			 GROUP BY LOWER(j.target_host)`,
+			userID, PriorityManual,
+		)
+		if bErr != nil {
+			return nil, bErr
+		}
+		for bRows.Next() {
+			var h string
+			var rank int
+			if err := bRows.Scan(&h, &rank); err != nil {
+				_ = bRows.Close()
+				return nil, err
+			}
+			bulkRanks[h] = rank
+		}
+		if err := bRows.Err(); err != nil {
+			_ = bRows.Close()
+			return nil, err
+		}
+		_ = bRows.Close()
+	}
+
 	out := make([]HostJobSummary, 0, len(byHost))
 	for _, hs := range byHost {
 		hs.ActiveCount = hs.Queued + hs.Running + hs.Retrying
-		hs.Paused = pausedHosts[strings.ToLower(hs.Host)]
+		lowerHost := strings.ToLower(hs.Host)
+		hs.Paused = pausedHosts[lowerHost]
+		if computeSlots {
+			switch {
+			case hs.Paused:
+				hs.SlotState = "paused"
+			case hs.ActiveCount == 0:
+				hs.SlotState = ""
+			case manualHosts[lowerHost] || (bulkRanks[lowerHost] > 0 && bulkRanks[lowerHost] <= maxSites):
+				hs.SlotState = "active"
+			default:
+				hs.SlotState = "waiting"
+			}
+		}
 		denom := hs.Total - hs.Canceled
 		if denom > 0 {
 			pct := (hs.Done * 100) / denom
@@ -1088,7 +1437,7 @@ func (s *Scheduler) GetHostJobSummariesForUser(ctx context.Context, userID strin
 		}
 		if hs.ActiveCount > 0 {
 			if !hs.Paused {
-				since5m := s.nowFn().Add(-5 * time.Minute).Format(time.RFC3339)
+				since5m := s.nowFn().Add(-5 * time.Minute).Format(queueTimeLayout)
 				var done5m int
 				dq := `SELECT COUNT(*) FROM crawl_jobs WHERE target_host = ? AND status = 'done' AND finished_at >= ?`
 				dargs := []any{hs.Host, since5m}
@@ -1164,12 +1513,17 @@ func (s *Scheduler) ListJobsPage(ctx context.Context, f JobFilter) (JobListPage,
 	if err != nil {
 		return JobListPage{}, err
 	}
+	maxSites, err := s.GetMaxConcurrentSitesForUser(ctx, effectiveUser)
+	if err != nil {
+		return JobListPage{}, err
+	}
 	page := JobListPage{
-		Items:  []meta.CrawlJob{},
-		Limit:  f.Limit,
-		Counts: counts,
-		Hosts:  hosts,
-		Paused: s.IsPaused(),
+		Items:              []meta.CrawlJob{},
+		Limit:              f.Limit,
+		Counts:             counts,
+		Hosts:              hosts,
+		Paused:             s.IsPaused(),
+		MaxConcurrentSites: maxSites,
 	}
 
 	status := strings.TrimSpace(f.Status)
@@ -1416,7 +1770,7 @@ FROM crawl_jobs j`
 
 // CancelJob cancels a single queued or retrying job (scoped to scopeUserID when set).
 func (s *Scheduler) CancelJob(ctx context.Context, id int64) (meta.CrawlJob, error) {
-	nowStr := s.nowFn().Format(time.RFC3339Nano)
+	nowStr := s.nowFn().Format(queueTimeLayout)
 	q := `UPDATE crawl_jobs
 		 SET status = 'canceled', locked_by = NULL, lease_expires_at = NULL, finished_at = ?
 		 WHERE id = ? AND status IN ('queued', 'retrying')`
@@ -1446,7 +1800,7 @@ func (s *Scheduler) CancelQueuedJobsForUser(ctx context.Context, userID, host st
 	if s.scopeUserID != "" {
 		userID = s.scopeUserID
 	}
-	nowStr := s.nowFn().Format(time.RFC3339Nano)
+	nowStr := s.nowFn().Format(queueTimeLayout)
 	host = strings.ToLower(strings.TrimSpace(host))
 	selWhere := []string{"status IN ('queued', 'retrying')"}
 	var selArgs []any
@@ -1537,7 +1891,7 @@ func (s *Scheduler) RetryAllDeadJobsForUser(ctx context.Context, userID, host st
 	if s.scopeUserID != "" {
 		userID = s.scopeUserID
 	}
-	nowStr := s.nowFn().Format(time.RFC3339Nano)
+	nowStr := s.nowFn().Format(queueTimeLayout)
 	host = strings.ToLower(strings.TrimSpace(host))
 	where := []string{"status = 'dead_letter'"}
 	args := []any{nowStr}

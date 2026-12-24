@@ -111,6 +111,11 @@
       if (pausedBadgeEl) {
         pausedBadgeEl.style.display = isPaused ? "inline-flex" : "none";
       }
+      var isWaiting = !isPaused && h.slot_state === "waiting";
+      var waitingBadgeEl = document.querySelector('[data-host-waiting="' + hostKey + '"]');
+      if (waitingBadgeEl) {
+        waitingBadgeEl.style.display = isWaiting ? "inline-flex" : "none";
+      }
       var toggleFormEl = document.querySelector('[data-host-toggle-form="' + hostKey + '"]');
       var toggleBtnEl = document.querySelector('[data-host-toggle-btn="' + hostKey + '"]');
       if (toggleFormEl && toggleBtnEl) {
@@ -153,6 +158,8 @@
           } else {
             curEl.textContent = "已暂停";
           }
+        } else if (isWaiting) {
+          curEl.textContent = "等待槽位（前序站点完成或暂停后自动接替）";
         } else if (h.current_url) {
           var prefix = h.current_status === "running" ? "正在抓" : (h.current_status === "retrying" ? "重试中" : "下一条");
           curEl.textContent = prefix + " #" + h.current_job_id + "：" + h.current_url;

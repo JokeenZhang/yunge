@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/yunge-org/yunge/internal/db/meta"
 	"github.com/yunge-org/yunge/internal/db/search"
@@ -75,6 +76,22 @@ func RebuildIndex(ctx context.Context, vaultDir string, metaDB *meta.DB, searchD
 	} else if ok {
 		if err := metaDB.SetSetting(ctx, "ui_prefs_json", rawPrefs); err != nil {
 			return stats, fmt.Errorf("rebuild ui_prefs_json: %w", err)
+		}
+	}
+	if crawlPrefs, ok, rErr := ReadCrawlPrefs(vaultDir); rErr != nil {
+		logger.Warn("rebuild: read crawl_prefs.json failed", "err", rErr)
+	} else if ok {
+		if err := metaDB.SetCrawlPrefs(ctx, crawlPrefs); err != nil {
+			return stats, fmt.Errorf("rebuild crawl_prefs_json: %w", err)
+		}
+		if _, err := metaDB.WritePool().ExecContext(
+			ctx,
+			`INSERT INTO user_queue_prefs (user_id, max_concurrent_sites, updated_at)
+			 VALUES ('', ?, ?)
+			 ON CONFLICT(user_id) DO UPDATE SET max_concurrent_sites = excluded.max_concurrent_sites, updated_at = excluded.updated_at`,
+			crawlPrefs.MaxConcurrentSites, time.Now().UTC().Format("2006-01-02T15:04:05.000000000Z"),
+		); err != nil {
+			return stats, fmt.Errorf("rebuild user_queue_prefs: %w", err)
 		}
 	}
 
