@@ -6,12 +6,12 @@
       {{if .Paused}}
       <form method="post" action="/jobs/resume">
         <input type="hidden" name="return_to" value="{{.CurrentURL}}">
-        <button type="submit" class="btn btn-sm btn-primary">▶ 恢复队列</button>
+        <button type="submit" class="btn btn-sm btn-primary">恢复队列</button>
       </form>
       {{else}}
       <form method="post" action="/jobs/pause">
         <input type="hidden" name="return_to" value="{{.CurrentURL}}">
-        <button type="submit" class="btn btn-sm">⏸ 暂停队列</button>
+        <button type="submit" class="btn btn-sm">暂停队列</button>
       </form>
       {{end}}
     {{end}}
@@ -74,19 +74,30 @@
 {{if .ActiveHosts}}
 <div class="host-grid">
   {{range .ActiveHosts}}
-  <div class="host-card" data-host-card="{{.Host}}">
+  <div class="host-card{{if .Paused}} is-paused{{end}}" data-host-card="{{.Host}}">
     <div class="host-card-head">
-      <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">{{.Host}}</span>
+      <span class="host-card-title">
+        <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">{{.Host}}</span>
+        <span class="badge badge-warn host-paused-badge" data-host-paused="{{.Host}}"{{if not .Paused}} style="display:none;"{{end}}>已暂停</span>
+      </span>
       <span data-host-pct="{{.Host}}">{{.PercentDone}}%</span>
     </div>
     <div class="progress-track">
-      <div class="progress-fill {{if eq .ActiveCount 0}}done{{end}}" data-host-bar="{{.Host}}" style="width:{{.PercentDone}}%;"></div>
+      <div class="progress-fill {{if eq .ActiveCount 0}}done{{else if .Paused}}paused{{end}}" data-host-bar="{{.Host}}" style="width:{{.PercentDone}}%;"></div>
     </div>
     <div class="muted" style="font-size:12px; margin-bottom:6px;" data-host-stats="{{.Host}}">
       完成 {{.Done}} · 排队 {{.Queued}}{{if gt .Running 0}} · 执行中 {{.Running}}{{end}}{{if gt .Retrying 0}} · 重试 {{.Retrying}}{{end}}{{if gt .DeadLetter 0}} · 死信 {{.DeadLetter}}{{end}}{{if gt .Canceled 0}} · 已取消 {{.Canceled}}{{end}}{{if gt .ETAMinutes 0}} · 预计约 {{.ETAMinutes}} 分钟{{end}}
     </div>
     <div class="host-current" data-host-current="{{.Host}}">
-      {{if .CurrentURL}}
+      {{if .Paused}}
+        {{if and .CurrentURL (eq .CurrentStatus "running")}}
+          正在收尾 #{{.CurrentJobID}}：{{.CurrentURL}}（完成后暂停）
+        {{else if gt .ActiveCount 0}}
+          已暂停（剩余 {{.ActiveCount}} 条等待恢复）
+        {{else}}
+          已暂停
+        {{end}}
+      {{else if .CurrentURL}}
         {{if eq .CurrentStatus "running"}}正在抓{{else if eq .CurrentStatus "retrying"}}重试中{{else}}下一条{{end}} #{{.CurrentJobID}}：{{.CurrentURL}}
       {{else}}
         已全部处理完毕
@@ -94,6 +105,19 @@
     </div>
     <div style="display:flex; flex-wrap:wrap; gap:6px;">
       <a class="btn btn-sm" href="/jobs?host={{.Host | urlquery}}">只看该站</a>
+      {{if .Paused}}
+      <form method="post" action="/jobs/resume-host" data-host-toggle-form="{{.Host}}">
+        <input type="hidden" name="host" value="{{.Host}}">
+        <input type="hidden" name="return_to" value="{{$.CurrentURL}}">
+        <button type="submit" class="btn btn-sm btn-primary" data-host-toggle-btn="{{.Host}}">恢复该站</button>
+      </form>
+      {{else if gt .ActiveCount 0}}
+      <form method="post" action="/jobs/pause-host" data-host-toggle-form="{{.Host}}">
+        <input type="hidden" name="host" value="{{.Host}}">
+        <input type="hidden" name="return_to" value="{{$.CurrentURL}}">
+        <button type="submit" class="btn btn-sm" data-host-toggle-btn="{{.Host}}">暂停该站</button>
+      </form>
+      {{end}}
       {{if gt .ActiveCount 0}}
       <form method="post" action="/jobs/cancel-queued" onsubmit="return confirm('确认取消 {{.Host}} 的全部排队任务？');">
         <input type="hidden" name="host" value="{{.Host}}">
@@ -222,7 +246,7 @@
   <div class="pager-links">
     {{if .HasPrev}}
     <a class="btn btn-sm" href="{{.FirstPageURL}}">首页</a>
-    <a class="btn btn-sm btn-icon" href="{{.PrevPageURL}}" title="上一页" aria-label="上一页">←</a>
+    <a class="btn btn-sm btn-icon" href="{{.PrevPageURL}}" title="上一页" aria-label="上一页">{{icon "chevron-left"}}</a>
     {{end}}
     {{range .PageItems}}
       {{if .Ellipsis}}
@@ -232,7 +256,7 @@
       {{end}}
     {{end}}
     {{if .HasMore}}
-    <a class="btn btn-sm btn-icon" href="{{.NextPageURL}}" title="下一页" aria-label="下一页">→</a>
+    <a class="btn btn-sm btn-icon" href="{{.NextPageURL}}" title="下一页" aria-label="下一页">{{icon "chevron-right"}}</a>
     <a class="btn btn-sm" href="{{.LastPageURL}}">末页</a>
     {{end}}
   </div>

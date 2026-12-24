@@ -8,149 +8,181 @@
   <link rel="manifest" href="/manifest.json">
   <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
   <link rel="apple-touch-icon" href="/static/icon-192.png">
-  <meta name="theme-color" content="#0969da" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#0f1419" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#1f6373" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#111316" media="(prefers-color-scheme: dark)">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="芸阁">
-  <script>(function(){try{if(localStorage.getItem("yunge_theme")==="dark"){document.documentElement.setAttribute("data-theme","dark");}var lv=localStorage.getItem("yunge_list_view");if(lv==="compact"||lv==="card"){document.documentElement.setAttribute("data-list-view",lv);}var sw=parseInt(localStorage.getItem("yunge_sidebar_width")||"",10);if(sw>=200&&sw<=480){document.documentElement.style.setProperty("--sidebar-width",sw+"px");}}catch(e){}})();</script>
-  <link rel="stylesheet" href="/static/app.css">
+  <script>(function(){try{var th=localStorage.getItem("yunge_theme");if(th==="dark"||th==="sepia"){document.documentElement.setAttribute("data-theme",th);}var lv=localStorage.getItem("yunge_list_view");if(lv==="compact"||lv==="card"){document.documentElement.setAttribute("data-list-view",lv);}var fsz=localStorage.getItem("yunge_font_size");if(fsz==="sm"||fsz==="lg"||fsz==="xl"){document.documentElement.setAttribute("data-font-size",fsz);}var ff=localStorage.getItem("yunge_font_family");if(ff==="serif"){document.documentElement.setAttribute("data-font-family","serif");}var rw=localStorage.getItem("yunge_reader_width");if(rw==="narrow"||rw==="wide"||rw==="full"){document.documentElement.setAttribute("data-reader-width",rw);}if(localStorage.getItem("yunge_reader_sidebar_collapsed")==="1"){document.documentElement.setAttribute("data-reader-sidebar","collapsed");}var sw=parseInt(localStorage.getItem("yunge_sidebar_width")||"",10);if(sw>=200&&sw<=480){document.documentElement.style.setProperty("--sidebar-width",sw+"px");}}catch(e){}})();</script>
+  <link rel="stylesheet" href="/static/app.css?v={{assetVersion}}">
 </head>
 <body>
   <header class="mobile-header">
-    <button type="button" id="drawer-open-btn" class="btn btn-sm btn-icon" aria-label="打开菜单" title="打开菜单">☰</button>
+    <button type="button" id="drawer-open-btn" class="btn btn-sm btn-icon" aria-label="打开菜单" title="打开菜单">{{icon "menu"}}</button>
     <a href="/" class="brand-title" style="font-size:16px;">芸阁</a>
     <div style="display:flex; gap:6px; align-items:center;">
-      <button type="button" class="btn btn-sm btn-icon" data-open-search title="全局搜索 (⌘K / Ctrl+K)" aria-label="全局搜索">⌕</button>
-      <button type="button" class="btn btn-sm btn-icon" data-theme-toggle title="切换明暗主题" aria-label="切换明暗主题">◐</button>
+      <button type="button" class="btn btn-sm btn-primary btn-icon" data-open-capture title="快捷剪藏 (n)" aria-label="快捷剪藏">{{icon "plus"}}</button>
+      <button type="button" class="btn btn-sm btn-icon" data-open-search title="全局搜索 (⌘K / Ctrl+K)" aria-label="全局搜索">{{icon "search"}}</button>
+      <button type="button" class="btn btn-sm btn-icon" data-open-settings title="设置与偏好 (,)" aria-label="设置">{{icon "settings"}}</button>
     </div>
   </header>
   <div id="sidebar-backdrop" class="sidebar-backdrop"></div>
   <div class="app-shell">
     <aside class="sidebar">
-      <div class="brand">
-        <a href="/">
-          <div class="brand-title">芸阁</div>
-          <div class="brand-sub">Yunge Archive</div>
-        </a>
-        <div style="display:flex; gap:6px; align-items:center;">
-          <button type="button" class="btn btn-sm btn-icon" data-theme-toggle title="切换明暗主题" aria-label="切换明暗主题">◐</button>
-          {{if .Sidebar.MultiUser}}
-          <a href="/account" class="btn btn-sm {{if eq .Sidebar.ActiveView "account"}}btn-primary{{end}}" title="账号与 API 密钥（{{.Sidebar.Username}}）" style="max-width:96px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">{{.Sidebar.DisplayName}}</a>
-          {{end}}
-          {{if .Sidebar.AuthEnabled}}
-          <form method="post" action="/logout">
-            <button type="submit" class="btn btn-sm">退出</button>
-          </form>
-          {{end}}
+      <div class="sidebar-header">
+        <div class="brand">
+          <a href="/">
+            <div class="brand-title">芸阁</div>
+            <div class="brand-sub">Yunge Archive</div>
+          </a>
+          <button type="button" class="btn btn-sm btn-primary sidebar-capture-btn" data-open-capture title="快捷剪藏 (n)" aria-label="快捷剪藏">+ 剪藏</button>
+        </div>
+        <div class="sidebar-search-wrap">
+          <button type="button" class="sidebar-search-btn {{if eq .Sidebar.ActiveView "search"}}active{{end}}" data-open-search aria-label="打开全局搜索">
+            <span class="sidebar-search-left">{{icon "search"}}<span>全局搜索…</span></span>
+            <kbd class="kbd-hint">⌘K</kbd>
+          </button>
         </div>
       </div>
 
-      <div class="sidebar-search-wrap">
-        <button type="button" class="sidebar-search-btn {{if eq .Sidebar.ActiveView "search"}}active{{end}}" data-open-search aria-label="打开全局搜索">
-          <span class="sidebar-search-left"><span aria-hidden="true">⌕</span><span>全局搜索…</span></span>
-          <kbd class="kbd-hint">⌘K</kbd>
-        </button>
-      </div>
+      <div class="sidebar-scroll">
+        <div class="nav-section">
+          <div class="nav-label">智能视图</div>
+          <a class="nav-item {{if eq .Sidebar.ActiveView "all"}}active{{end}}" href="/?view=all">
+            <span>全部归档</span>
+            <span class="nav-count">{{.Sidebar.Counts.All}}</span>
+          </a>
+          <a class="nav-item {{if eq .Sidebar.ActiveView "recent_activity"}}active{{end}}" href="/?view=recent_activity">
+            <span>近期动态</span>
+            <span class="nav-count">{{.Sidebar.Counts.RecentActivity}}</span>
+          </a>
+          <a class="nav-item {{if eq .Sidebar.ActiveView "starred"}}active{{end}}" href="/?view=starred">
+            <span>星标精选</span>
+            <span class="nav-count">{{.Sidebar.Counts.Starred}}</span>
+          </a>
+          <a class="nav-item {{if eq .Sidebar.ActiveView "highlights"}}active{{end}}" href="/highlights">
+            <span>摘录与笔记</span>
+            <span class="nav-count">{{.Sidebar.Counts.Highlights}}</span>
+          </a>
+          <a class="nav-item {{if eq .Sidebar.ActiveView "origin_dead"}}active{{end}}" href="/?view=origin_dead">
+            <span>原站已失联</span>
+            <span class="nav-count">{{.Sidebar.Counts.OriginDead}}</span>
+          </a>
+          <a class="nav-item {{if eq .Sidebar.ActiveView "adhoc"}}active{{end}}" href="/?view=adhoc">
+            <span>零散单篇</span>
+            <span class="nav-count">{{.Sidebar.Counts.Adhoc}}</span>
+          </a>
+          <a class="nav-item {{if eq .Sidebar.ActiveView "needs_manual"}}active{{end}}" href="/?view=needs_manual">
+            <span>异常待处理</span>
+            <span class="nav-count">{{.Sidebar.Counts.NeedsManual}}</span>
+          </a>
+          <a class="nav-item {{if eq .Sidebar.ActiveView "low_value"}}active{{end}}" href="/?view=low_value">
+            <span>不重要</span>
+            <span class="nav-count">{{.Sidebar.Counts.LowValue}}</span>
+          </a>
+        </div>
 
-      <div class="nav-section">
-        <div class="nav-label">智能视图</div>
-        <a class="nav-item {{if eq .Sidebar.ActiveView "all"}}active{{end}}" href="/?view=all">
-          <span>全部归档</span>
-          <span class="nav-count">{{.Sidebar.Counts.All}}</span>
-        </a>
-        <a class="nav-item {{if eq .Sidebar.ActiveView "starred"}}active{{end}}" href="/?view=starred">
-          <span>星标精选</span>
-          <span class="nav-count">{{.Sidebar.Counts.Starred}}</span>
-        </a>
-        <a class="nav-item {{if eq .Sidebar.ActiveView "origin_dead"}}active{{end}}" href="/?view=origin_dead">
-          <span>原站已失联</span>
-          <span class="nav-count">{{.Sidebar.Counts.OriginDead}}</span>
-        </a>
-        <a class="nav-item {{if eq .Sidebar.ActiveView "adhoc"}}active{{end}}" href="/?view=adhoc">
-          <span>零散单篇</span>
-          <span class="nav-count">{{.Sidebar.Counts.Adhoc}}</span>
-        </a>
-        <a class="nav-item {{if eq .Sidebar.ActiveView "needs_manual"}}active{{end}}" href="/?view=needs_manual">
-          <span>异常待处理</span>
-          <span class="nav-count">{{.Sidebar.Counts.NeedsManual}}</span>
-        </a>
-        <a class="nav-item {{if eq .Sidebar.ActiveView "low_value"}}active{{end}}" href="/?view=low_value">
-          <span>不重要</span>
-          <span class="nav-count">{{.Sidebar.Counts.LowValue}}</span>
-        </a>
-      </div>
-
-      {{if or .Sidebar.Groups .Sidebar.UngroupedSites}}
-      <div class="nav-section">
-        <div class="nav-label">{{if .Sidebar.Groups}}博主分组{{else}}追踪博主{{end}}</div>
-        {{range .Sidebar.Groups}}
-        <details class="group-details" open>
-          <summary>{{if .Group.Icon}}{{.Group.Icon}} {{end}}{{.Group.Name}}</summary>
-          {{range .Sites}}
-          <a class="nav-item {{if eq $.Sidebar.ActiveSiteID .ID}}active{{end}}" href="/sites/{{.PublicID}}" title="{{.Title}}">
+        {{if or .Sidebar.Groups .Sidebar.UngroupedSites}}
+        <div class="nav-section">
+          <div class="nav-section-head">
+            <div class="nav-label">{{if .Sidebar.Groups}}博主分组{{else}}追踪博主{{end}}</div>
+          </div>
+          {{if ge .Sidebar.TrackedSiteCount 5}}
+          <input type="text" id="sidebar-site-filter" class="sidebar-site-filter" placeholder="筛选博主…" autocomplete="off" spellcheck="false" aria-label="筛选博主">
+          {{end}}
+          {{range .Sidebar.Groups}}
+          <details class="group-details" data-group-id="{{.Group.ID}}" open>
+            <summary>{{if .Group.Icon}}{{.Group.Icon}} {{end}}{{.Group.Name}}</summary>
+            {{range .Sites}}
+            <a class="nav-item sidebar-site-item {{if eq $.Sidebar.ActiveSiteID .ID}}active{{end}}" href="/sites/{{.PublicID}}" title="{{.Title}}" data-site-name="{{.Title}} {{.Host}}">
+              <span class="nav-item-label">
+                {{if .FaviconBlobSHA256}}<img class="site-fav" src="/api/v1/sites/{{.PublicID}}/favicon" alt="">{{else}}<span class="site-avatar">{{siteInitial .Title}}</span>{{end}}<span class="nav-item-text">{{.Title}}</span>
+                {{if gt .OriginDeadCount 0}}<span class="badge badge-rescue" style="font-size:10px; margin-left:4px;">失联</span>{{end}}
+              </span>
+              <span class="nav-count">{{.ArticleCount}}</span>
+            </a>
+            {{end}}
+          </details>
+          {{end}}
+          {{range .Sidebar.UngroupedSites}}
+          <a class="nav-item sidebar-site-item {{if eq $.Sidebar.ActiveSiteID .ID}}active{{end}}" href="/sites/{{.PublicID}}" title="{{.Title}}" data-site-name="{{.Title}} {{.Host}}">
             <span class="nav-item-label">
               {{if .FaviconBlobSHA256}}<img class="site-fav" src="/api/v1/sites/{{.PublicID}}/favicon" alt="">{{else}}<span class="site-avatar">{{siteInitial .Title}}</span>{{end}}<span class="nav-item-text">{{.Title}}</span>
-              {{if gt .OriginDeadCount 0}}<span class="badge badge-danger" style="font-size:10px; margin-left:4px;">失联</span>{{end}}
+              {{if gt .OriginDeadCount 0}}<span class="badge badge-rescue" style="font-size:10px; margin-left:4px;">失联</span>{{end}}
             </span>
             <span class="nav-count">{{.ArticleCount}}</span>
           </a>
           {{end}}
-        </details>
+        </div>
         {{end}}
-        {{range .Sidebar.UngroupedSites}}
-        <a class="nav-item {{if eq $.Sidebar.ActiveSiteID .ID}}active{{end}}" href="/sites/{{.PublicID}}" title="{{.Title}}">
-          <span class="nav-item-label">
-            {{if .FaviconBlobSHA256}}<img class="site-fav" src="/api/v1/sites/{{.PublicID}}/favicon" alt="">{{else}}<span class="site-avatar">{{siteInitial .Title}}</span>{{end}}<span class="nav-item-text">{{.Title}}</span>
-            {{if gt .OriginDeadCount 0}}<span class="badge badge-danger" style="font-size:10px; margin-left:4px;">失联</span>{{end}}
-          </span>
-          <span class="nav-count">{{.ArticleCount}}</span>
-        </a>
+
+        {{if .Sidebar.Collections}}
+        <div class="nav-section">
+          <div class="nav-label">专题合集</div>
+          {{range .Sidebar.Collections}}
+          <a class="nav-item {{if eq $.Sidebar.ActiveColID .ID}}active{{end}}" href="/?collection_id={{.ID}}">
+            <span>{{.Name}}</span>
+            <span class="nav-count">{{.ArticleCount}}</span>
+          </a>
+          {{end}}
+        </div>
+        {{end}}
+
+        {{if .Sidebar.Tags}}
+        <div class="nav-section">
+          <div class="nav-label">常用标签</div>
+          <div class="sidebar-tag-cloud" id="sidebar-tag-cloud">
+            {{range $i, $t := .Sidebar.Tags}}
+            <a class="sidebar-tag-chip {{if eq $.Sidebar.ActiveTag $t.Name}}active{{end}} {{if and (ge $i 12) (ne $.Sidebar.ActiveTag $t.Name)}}is-hidden-tag{{end}}" href="/?tag={{$t.Name | urlquery}}" title="{{$t.Name}} ({{$t.ArticleCount}} 篇)">
+              <span>#{{$t.Name}}</span>
+              <span class="muted" style="font-size:10.5px;">{{$t.ArticleCount}}</span>
+            </a>
+            {{end}}
+          </div>
+          {{if gt (len .Sidebar.Tags) 12}}
+          <button type="button" class="sidebar-tag-more" id="sidebar-tag-toggle" data-total="{{len .Sidebar.Tags}}">展开全部 ({{len .Sidebar.Tags}})</button>
+          {{end}}
+        </div>
         {{end}}
       </div>
-      {{end}}
 
-      {{if .Sidebar.Collections}}
-      <div class="nav-section">
-        <div class="nav-label">专题合集</div>
-        {{range .Sidebar.Collections}}
-        <a class="nav-item {{if eq $.Sidebar.ActiveColID .ID}}active{{end}}" href="/?collection_id={{.ID}}">
-          <span>{{.Name}}</span>
-          <span class="nav-count">{{.ArticleCount}}</span>
-        </a>
+      <div class="sidebar-footer">
+        <nav class="sidebar-footer-nav" aria-label="归档工具">
+          <a class="nav-item sidebar-footer-item {{if eq .Sidebar.ActiveView "discover"}}active{{end}}" href="/discover" title="整站历史发现">
+            <span class="sidebar-footer-label">{{icon "compass"}}<span>发现</span></span>
+          </a>
+          <a class="nav-item sidebar-footer-item {{if eq .Sidebar.ActiveView "jobs"}}active{{end}}" href="/jobs" title="抓取队列">
+            <span class="sidebar-footer-label">{{icon "layers"}}<span>队列</span></span>
+            <span class="nav-count" id="sidebar-job-count">{{.Sidebar.Counts.QueuedJobs}}</span>
+          </a>
+          <a class="nav-item sidebar-footer-item {{if eq .Sidebar.ActiveView "sites"}}active{{end}}" href="/manage" title="博主、合集与规则管理">
+            <span class="sidebar-footer-label">{{icon "sliders"}}<span>管理</span></span>
+          </a>
+          <button type="button" class="nav-item sidebar-footer-item {{if or (eq .Sidebar.ActiveView "backup") (eq .Sidebar.ActiveView "import")}}active{{end}}" data-open-settings title="设置与偏好 (,)">
+            <span class="sidebar-footer-label">{{icon "settings"}}<span>设置</span></span>
+            <kbd class="kbd-hint">,</kbd>
+          </button>
+        </nav>
+        {{if or .Sidebar.MultiUser .Sidebar.AuthEnabled}}
+        <div class="sidebar-account-bar">
+          {{if .Sidebar.MultiUser}}
+          <a href="/account" class="nav-item sidebar-account-link {{if eq .Sidebar.ActiveView "account"}}active{{end}}" title="账号与 API 密钥（{{.Sidebar.Username}}）">
+            <span class="site-avatar sidebar-account-avatar">{{siteInitial .Sidebar.DisplayName}}</span>
+            <span class="nav-item-text">{{.Sidebar.DisplayName}}</span>
+          </a>
+          {{if .Sidebar.AuthEnabled}}
+          <form method="post" action="/logout" class="sidebar-logout-form">
+            <button type="submit" class="btn btn-sm btn-icon sidebar-logout-btn" title="退出登录" aria-label="退出登录">{{icon "log-out"}}</button>
+          </form>
+          {{end}}
+          {{else if .Sidebar.AuthEnabled}}
+          <form method="post" action="/logout" class="sidebar-logout-form sidebar-logout-full">
+            <button type="submit" class="nav-item sidebar-footer-item sidebar-logout-item" title="退出登录">
+              <span class="sidebar-footer-label">{{icon "log-out"}}<span>退出登录</span></span>
+            </button>
+          </form>
+          {{end}}
+        </div>
         {{end}}
-      </div>
-      {{end}}
-
-      {{if .Sidebar.Tags}}
-      <div class="nav-section">
-        <div class="nav-label">标签</div>
-        {{range .Sidebar.Tags}}
-        <a class="nav-item {{if eq $.Sidebar.ActiveTag .Name}}active{{end}}" href="/?tag={{.Name | urlquery}}">
-          <span># {{.Name}}</span>
-          <span class="nav-count">{{.ArticleCount}}</span>
-        </a>
-        {{end}}
-      </div>
-      {{end}}
-
-      <div class="nav-section">
-        <div class="nav-label">归档工具</div>
-        <a class="nav-item {{if eq .Sidebar.ActiveView "discover"}}active{{end}}" href="/discover">
-          <span>整站历史发现</span>
-        </a>
-        <a class="nav-item {{if eq .Sidebar.ActiveView "jobs"}}active{{end}}" href="/jobs">
-          <span>抓取队列</span>
-          <span class="nav-count" id="sidebar-job-count">{{.Sidebar.Counts.QueuedJobs}}</span>
-        </a>
-        <a class="nav-item {{if eq .Sidebar.ActiveView "sites"}}active{{end}}" href="/manage">
-          <span>博主与合集</span>
-        </a>
-        <a class="nav-item {{if eq .Sidebar.ActiveView "import"}}active{{end}}" href="/import">
-          <span>书签导入</span>
-        </a>
-        <a class="nav-item {{if eq .Sidebar.ActiveView "backup"}}active{{end}}" href="/backup">
-          <span>配置备份 (WebDAV)</span>
-        </a>
       </div>
       <div id="sidebar-resizer" class="sidebar-resizer" role="separator" aria-orientation="vertical" aria-label="拖动调整侧边栏宽度" title="拖动调整宽度，双击恢复默认"></div>
     </aside>
@@ -159,16 +191,18 @@
       {{template "content" .}}
     </main>
   </div>
+
   <div id="lightbox" class="lightbox">
     <img src="" alt="预览图片">
   </div>
+
   <div id="global-search-modal" class="gsearch-modal" aria-hidden="true" role="dialog" aria-modal="true" aria-label="全局搜索">
     <div class="gsearch-backdrop" data-close-search></div>
     <div class="gsearch-dialog">
       <div class="gsearch-input-row">
-        <span class="gsearch-icon" aria-hidden="true">⌕</span>
+        <span class="gsearch-icon" aria-hidden="true">{{icon "search"}}</span>
         <input type="text" id="gsearch-input" class="gsearch-input" placeholder="搜索文章、笔记、作者、博主、合集或标签…" autocomplete="off" spellcheck="false">
-        <button type="button" class="btn btn-sm btn-icon" data-close-search aria-label="关闭搜索">×</button>
+        <button type="button" class="btn btn-sm btn-icon" data-close-search title="关闭搜索" aria-label="关闭搜索">{{icon "x"}}</button>
       </div>
       <div id="gsearch-results" class="gsearch-results">
         <div class="gsearch-empty">输入关键词开始检索（支持 ↑/↓ 选择，Enter 打开，Esc 关闭）</div>
@@ -179,7 +213,220 @@
       </div>
     </div>
   </div>
-  <script src="/static/app.js"></script>
+
+  <!-- Quick Capture modal supports single smart-capture and multi-line batch enqueue -->
+  <div id="quick-capture-modal" class="ui-modal" aria-hidden="true" role="dialog" aria-modal="true" aria-label="快捷剪藏">
+    <div class="ui-modal-backdrop" data-close-capture></div>
+    <div class="ui-modal-dialog">
+      <div class="ui-modal-head">
+        <h3>快捷剪藏</h3>
+        <button type="button" class="btn btn-sm btn-icon" data-close-capture title="关闭剪藏" aria-label="关闭剪藏">{{icon "x"}}</button>
+      </div>
+      <form id="qcap-form" method="post" action="/capture">
+        <div class="ui-modal-body" style="display:flex; flex-direction:column; gap:10px;">
+          <textarea id="qcap-urls" name="urls" rows="4" placeholder="粘贴 1 条或多条链接（每行 1 条，支持文章、博客主页、专栏或 GitHub 仓库）…" required></textarea>
+          <input type="hidden" id="qcap-single-url" name="url" value="">
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">
+            <select id="qcap-mode" name="mode" style="width:auto;">
+              <option value="auto" selected>自动识别</option>
+              <option value="single">仅当前页</option>
+              <option value="discover">批量发现</option>
+            </select>
+            <span id="qcap-hint" class="muted" style="font-size:12px;">单条支持自动识别整站/专栏/仓库发现</span>
+          </div>
+        </div>
+        <div class="ui-modal-foot">
+          <button type="button" class="btn btn-sm" data-close-capture>取消</button>
+          <button type="submit" id="qcap-submit" class="btn btn-sm btn-primary">加入剪藏</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Inline tag/collection organize dialog shared by single row and bulk bar -->
+  <div id="organize-popover" class="ui-modal" aria-hidden="true" role="dialog" aria-modal="true" aria-label="标签与合集">
+    <div class="ui-modal-backdrop" data-close-organize></div>
+    <div class="ui-modal-dialog">
+      <div class="ui-modal-head">
+        <h3 id="org-title">标签与合集</h3>
+        <button type="button" class="btn btn-sm btn-icon" data-close-organize title="关闭" aria-label="关闭">{{icon "x"}}</button>
+      </div>
+      <div class="ui-modal-body" id="org-body">
+        <div id="org-tags-section">
+          <div class="nav-label" style="padding:0 0 6px;" id="org-tags-label">标签</div>
+          <div class="chip-editor" id="org-chip-editor">
+            <input type="text" id="org-tag-input" placeholder="输入标签按回车添加…" autocomplete="off" spellcheck="false">
+          </div>
+          <div class="tag-suggest-list" id="org-tag-suggest"></div>
+        </div>
+        <div id="org-cols-section" style="margin-top:14px;">
+          <div class="nav-label" style="padding:0 0 6px;" id="org-cols-label">专题合集</div>
+          <div class="org-col-list" id="org-col-list"></div>
+        </div>
+        <div id="org-status-msg" class="muted" style="font-size:12px; margin-top:8px;"></div>
+      </div>
+      <div class="ui-modal-foot" id="org-foot">
+        <button type="button" class="btn btn-sm" data-close-organize>取消</button>
+        <button type="button" class="btn btn-sm btn-danger" id="org-remove-btn" style="display:none;">批量移除</button>
+        <button type="button" class="btn btn-sm btn-primary" id="org-save-btn">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Unified Settings modal consolidating theme, UI prefs, data tools, and shortcuts -->
+  <div id="settings-modal" class="ui-modal" aria-hidden="true" role="dialog" aria-modal="true" aria-label="设置">
+    <div class="ui-modal-backdrop" data-close-settings></div>
+    <div class="ui-modal-dialog">
+      <div class="ui-modal-head">
+        <h3>设置</h3>
+        <button type="button" class="btn btn-sm btn-icon" data-close-settings title="关闭设置" aria-label="关闭设置">{{icon "x"}}</button>
+      </div>
+      <div class="ui-modal-body">
+        <div class="settings-section">
+          <div class="nav-label" style="padding:0 0 8px;">外观主题</div>
+          <div class="theme-cards-grid" role="group" aria-label="外观主题">
+            <button type="button" class="theme-card" data-theme-set="light">
+              <span class="theme-swatch theme-swatch-light" aria-hidden="true"></span>
+              <span class="theme-card-title">素笺</span>
+              <span class="theme-card-sub">浅色纸白</span>
+            </button>
+            <button type="button" class="theme-card" data-theme-set="sepia">
+              <span class="theme-swatch theme-swatch-sepia" aria-hidden="true"></span>
+              <span class="theme-card-title">芸纸</span>
+              <span class="theme-card-sub">暖纸护眼</span>
+            </button>
+            <button type="button" class="theme-card" data-theme-set="dark">
+              <span class="theme-swatch theme-swatch-dark" aria-hidden="true"></span>
+              <span class="theme-card-title">松烟</span>
+              <span class="theme-card-sub">夜间深色</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="settings-section">
+          <div class="nav-label" style="padding:0 0 8px;">界面与阅读偏好（自动同步）</div>
+          <div class="settings-row">
+            <span>列表视图</span>
+            <div class="seg-group" role="group" aria-label="列表视图">
+              <button type="button" class="btn btn-sm" data-list-view-btn="list">标准</button>
+              <button type="button" class="btn btn-sm" data-list-view-btn="compact">紧凑</button>
+              <button type="button" class="btn btn-sm" data-list-view-btn="card">卡片</button>
+            </div>
+          </div>
+          <div class="settings-row">
+            <span>正文字号</span>
+            <div class="seg-group" role="group" aria-label="正文字号">
+              <button type="button" class="btn btn-sm" data-font-size="sm">小</button>
+              <button type="button" class="btn btn-sm" data-font-size="md">中</button>
+              <button type="button" class="btn btn-sm" data-font-size="lg">大</button>
+              <button type="button" class="btn btn-sm" data-font-size="xl">特大</button>
+            </div>
+          </div>
+          <div class="settings-row">
+            <span>正文字体</span>
+            <div class="seg-group" role="group" aria-label="正文字体">
+              <button type="button" class="btn btn-sm" data-font-family="sans">无衬线</button>
+              <button type="button" class="btn btn-sm" data-font-family="serif">书卷衬线</button>
+            </div>
+          </div>
+          <div class="settings-row">
+            <span>阅读版宽</span>
+            <div class="seg-group" role="group" aria-label="阅读版宽">
+              <button type="button" class="btn btn-sm" data-reader-width="narrow">窄</button>
+              <button type="button" class="btn btn-sm" data-reader-width="standard">标准</button>
+              <button type="button" class="btn btn-sm" data-reader-width="wide">宽</button>
+              <button type="button" class="btn btn-sm" data-reader-width="full">铺满</button>
+            </div>
+          </div>
+          <div class="settings-row">
+            <label for="settings-internal-links-toggle" style="cursor:pointer;">站内引用跳本地归档</label>
+            <input type="checkbox" id="settings-internal-links-toggle" checked style="width:16px; height:16px; accent-color:var(--accent); cursor:pointer;">
+          </div>
+        </div>
+
+        <div class="settings-section" style="margin-bottom:0;">
+          <div class="nav-label" style="padding:0 0 8px;">数据、账号与帮助</div>
+          <div class="settings-link-list">
+            <a class="settings-link-item" href="/import">
+              <span>书签与 Linkding 导入</span>
+              <span class="muted">→</span>
+            </a>
+            <a class="settings-link-item" href="/backup">
+              <span>配置备份与 WebDAV 同步</span>
+              <span class="muted">→</span>
+            </a>
+            {{if .Sidebar.MultiUser}}
+            <a class="settings-link-item" href="/account">
+              <span>账号与 API 密钥</span>
+              <span class="muted">→</span>
+            </a>
+            {{end}}
+            <button type="button" class="settings-link-item" data-open-shortcuts>
+              <span>快捷键速查</span>
+              <kbd class="kbd-hint">?</kbd>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Keyboard shortcuts cheat-sheet modal -->
+  <div id="shortcuts-modal" class="ui-modal" aria-hidden="true" role="dialog" aria-modal="true" aria-label="快捷键速查">
+    <div class="ui-modal-backdrop" data-close-shortcuts></div>
+    <div class="ui-modal-dialog">
+      <div class="ui-modal-head">
+        <h3>快捷键速查</h3>
+        <button type="button" class="btn btn-sm btn-icon" data-close-shortcuts title="关闭" aria-label="关闭">{{icon "x"}}</button>
+      </div>
+      <div class="ui-modal-body">
+        <div class="shortcuts-grid">
+          <div>
+            <div class="nav-label" style="padding:0 0 6px;">全局</div>
+            <div class="shortcut-row"><span>全局搜索</span><kbd>⌘K / Ctrl+K</kbd></div>
+            <div class="shortcut-row"><span>快捷剪藏</span><kbd>n</kbd></div>
+            <div class="shortcut-row"><span>打开设置</span><kbd>,</kbd></div>
+            <div class="shortcut-row"><span>聚焦筛选 / 搜索</span><kbd>/</kbd></div>
+            <div class="shortcut-row"><span>快捷键速查</span><kbd>?</kbd></div>
+            <div class="shortcut-row"><span>关闭浮层 / 清空多选</span><kbd>Esc</kbd></div>
+          </div>
+          <div>
+            <div class="nav-label" style="padding:0 0 6px;">列表整理</div>
+            <div class="shortcut-row"><span>上移 / 下移焦点行</span><kbd>k / j</kbd></div>
+            <div class="shortcut-row"><span>勾选 / 取消焦点行</span><kbd>x</kbd></div>
+            <div class="shortcut-row"><span>打开焦点文章</span><kbd>Enter / o</kbd></div>
+            <div class="shortcut-row"><span>星标焦点文章</span><kbd>s</kbd></div>
+            <div class="shortcut-row"><span>标签与合集</span><kbd>t / c</kbd></div>
+            <div class="shortcut-row"><span>移入 / 恢复不重要</span><kbd>e</kbd></div>
+          </div>
+          <div>
+            <div class="nav-label" style="padding:0 0 6px;">阅读器</div>
+            <div class="shortcut-row"><span>全屏阅读模式</span><kbd>f</kbd></div>
+            <div class="shortcut-row"><span>折叠 / 展开左侧导航</span><kbd>[</kbd></div>
+            <div class="shortcut-row"><span>立即保存笔记</span><kbd>⌘S / Ctrl+S</kbd></div>
+            <div class="shortcut-row"><span>星标当前文章</span><kbd>s</kbd></div>
+            <div class="shortcut-row"><span>上一篇 / 下一篇</span><kbd>k / j</kbd></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Floating bulk action bar shown when list checkboxes are selected -->
+  <div id="bulk-action-bar" class="bulk-action-bar" role="region" aria-label="批量操作">
+    <span class="bulk-count" id="bulk-count">已选 0 篇</span>
+    <button type="button" class="btn btn-sm btn-icon" id="bulk-select-all" title="全选本页" aria-label="全选本页">{{icon "check-square"}}</button>
+    <button type="button" class="btn btn-sm btn-icon" id="bulk-clear" title="清空选择" aria-label="清空选择">{{icon "x"}}</button>
+    <span class="bulk-divider" aria-hidden="true"></span>
+    <button type="button" class="btn btn-sm btn-icon" data-bulk-action="star" title="批量星标" aria-label="批量星标">{{icon "star"}}</button>
+    <button type="button" class="btn btn-sm btn-icon" data-bulk-action="tags" title="批量管理标签" aria-label="批量管理标签">{{icon "tag"}}</button>
+    <button type="button" class="btn btn-sm btn-icon" data-bulk-action="collection" title="批量归入合集" aria-label="批量归入合集">{{icon "folder"}}</button>
+    <button type="button" class="btn btn-sm btn-icon" id="bulk-triage-btn" data-bulk-action="triage_low" data-icon-toggle="1" title="批量移入不重要" aria-label="批量移入不重要"><span class="icon-off">{{icon "eye-off"}}</span><span class="icon-on">{{icon "undo"}}</span></button>
+    <button type="button" class="btn btn-sm btn-icon btn-danger" data-bulk-action="delete" title="批量删除" aria-label="批量删除">{{icon "trash"}}</button>
+  </div>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+  <script src="/static/app.js?v={{assetVersion}}"></script>
 </body>
 </html>
 {{end}}

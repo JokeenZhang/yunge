@@ -87,8 +87,9 @@ type ArticleMeta struct {
 	TriageSource  string      `json:"triage_source,omitempty"`
 	UserNote      string      `json:"user_note,omitempty"`
 	SiYuanBlockID string      `json:"siyuan_block_id,omitempty"`
-	Tags          []string    `json:"tags,omitempty"`
-	Collections   []string    `json:"collections,omitempty"`
+	Tags          []string                `json:"tags,omitempty"`
+	Collections   []string                `json:"collections,omitempty"`
+	Highlights    []meta.ArticleHighlight `json:"highlights,omitempty"`
 	ArchiveStatus string      `json:"archive_status"`
 	CaptureEngine string      `json:"capture_engine"`
 	IngestSource  string      `json:"ingest_source"`
@@ -360,6 +361,19 @@ func ReadArticleMeta(vaultDir, relDir string) (ArticleMeta, error) {
 	return am, nil
 }
 
+// CleanHighlightsForMeta clones highlights with ArticleID cleared for clean on-disk meta.json storage.
+func CleanHighlightsForMeta(list []meta.ArticleHighlight) []meta.ArticleHighlight {
+	if len(list) == 0 {
+		return nil
+	}
+	cleaned := make([]meta.ArticleHighlight, len(list))
+	for i, h := range list {
+		h.ArticleID = ""
+		cleaned[i] = h
+	}
+	return cleaned
+}
+
 // SyncArticleMeta atomically updates personal reading fields in <vaultDir>/<relDir>/meta.json.
 // Cold-tier articles stored inside immutable .vpack frames are skipped (metadata remains in meta.sqlite).
 func SyncArticleMeta(vaultDir string, a meta.Article) error {
@@ -396,6 +410,7 @@ func SyncArticleMeta(vaultDir string, a meta.Article) error {
 	am.SiYuanBlockID = a.SiYuanBlockID
 	am.Tags = a.Tags
 	am.Collections = a.CollectionNames
+	am.Highlights = CleanHighlightsForMeta(a.Highlights)
 	am.ArchiveStatus = a.ArchiveStatus
 	am.OriginStatus = a.OriginStatus
 	am.RevisionCount = a.RevisionCount
@@ -592,6 +607,35 @@ func ReadTriageRules(vaultDir string) ([]meta.TriageRule, error) {
 	var rules []meta.TriageRule
 	if err := json.Unmarshal(raw, &rules); err != nil {
 		return nil, fmt.Errorf("parse triage_rules.json: %w", err)
+	}
+	return rules, nil
+}
+
+// SyncOrganizeRules atomically persists all auto-organization rules to vault/organize_rules.json.
+func SyncOrganizeRules(vaultDir string, rules []meta.OrganizeRule) error {
+	if err := Init(vaultDir); err != nil {
+		return err
+	}
+	if rules == nil {
+		rules = []meta.OrganizeRule{}
+	}
+	dst := filepath.Join(vaultDir, "organize_rules.json")
+	return writeJSONAtomic(vaultDir, dst, rules)
+}
+
+// ReadOrganizeRules loads persisted auto-organization rules from vault/organize_rules.json (nil if absent).
+func ReadOrganizeRules(vaultDir string) ([]meta.OrganizeRule, error) {
+	path := filepath.Join(vaultDir, "organize_rules.json")
+	raw, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read organize_rules.json: %w", err)
+	}
+	var rules []meta.OrganizeRule
+	if err := json.Unmarshal(raw, &rules); err != nil {
+		return nil, fmt.Errorf("parse organize_rules.json: %w", err)
 	}
 	return rules, nil
 }

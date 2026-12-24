@@ -8,16 +8,16 @@
   <link rel="manifest" href="/manifest.json">
   <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
   <link rel="apple-touch-icon" href="/static/icon-192.png">
-  <meta name="theme-color" content="#0969da" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#0f1419" media="(prefers-color-scheme: dark)">
-  <script>(function(){try{if(localStorage.getItem("yunge_theme")==="dark"){document.documentElement.setAttribute("data-theme","dark");}}catch(e){}})();</script>
-  <link rel="stylesheet" href="/static/app.css">
+  <meta name="theme-color" content="#1f6373" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#111316" media="(prefers-color-scheme: dark)">
+  <script>(function(){try{var th=localStorage.getItem("yunge_theme");if(th==="dark"||th==="sepia"){document.documentElement.setAttribute("data-theme",th);}}catch(e){}})();</script>
+  <link rel="stylesheet" href="/static/app.css?v={{assetVersion}}">
 </head>
 <body>
   <header class="mobile-header">
-    <button type="button" id="drawer-open-btn" class="btn btn-sm btn-icon" aria-label="打开菜单" title="打开菜单">☰</button>
+    <button type="button" id="drawer-open-btn" class="btn btn-sm btn-icon" aria-label="打开菜单" title="打开菜单">{{icon "menu"}}</button>
     <a href="/admin" class="brand-title" style="font-size:16px;">芸阁 · 管理后台</a>
-    <button type="button" class="btn btn-sm btn-icon" data-theme-toggle title="切换明暗主题" aria-label="切换明暗主题">◐</button>
+    <button type="button" class="btn btn-sm btn-icon" data-theme-toggle title="切换主题（素笺 / 芸纸 / 松烟）" aria-label="切换主题">{{icon "theme"}}</button>
   </header>
   <div id="sidebar-backdrop" class="sidebar-backdrop"></div>
   <div class="app-shell">
@@ -28,7 +28,7 @@
           <div class="brand-sub">系统运维后台</div>
         </a>
         <div style="display:flex; gap:6px; align-items:center;">
-          <button type="button" class="btn btn-sm btn-icon" data-theme-toggle title="切换明暗主题" aria-label="切换明暗主题">◐</button>
+          <button type="button" class="btn btn-sm btn-icon" data-theme-toggle title="切换主题（素笺 / 芸纸 / 松烟）" aria-label="切换主题">{{icon "theme"}}</button>
           <form method="post" action="/logout">
             <button type="submit" class="btn btn-sm">退出</button>
           </form>
@@ -67,7 +67,7 @@
       {{template "admin_content" .}}
     </main>
   </div>
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v={{assetVersion}}"></script>
 </body>
 </html>
 {{end}}

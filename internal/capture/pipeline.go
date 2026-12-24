@@ -426,6 +426,69 @@ func (p *Pipeline) processAndStore(
 	}
 	sourceHost := strings.ToLower(strings.TrimSpace(host))
 
+	// Evaluate additive auto-organization rules for normal-triaged articles.
+	finalStarred := existing.IsStarred
+	mergedTags := append([]string(nil), existing.Tags...)
+	mergedColNames := append([]string(nil), existing.CollectionNames...)
+	var autoAddTags []string
+	var autoAddColIDs []string
+	if triageStatus != triage.StatusLowValue {
+		orgRules, oErr := p.metaDB.ListOrganizeRules(ctx)
+		if oErr != nil {
+			p.logger.Warn("load organize rules failed, skipping auto-organization", "err", oErr)
+		} else if orgMatch, matched := triage.EvaluateOrganize(orgRules, triage.Input{
+			URL:       canonURL,
+			Host:      host,
+			Title:     ext.Title,
+			Excerpt:   ext.Excerpt,
+			Body:      vault.StripFrontmatter(ext.ArticleMD),
+			Author:    ext.Author,
+			WordCount: ext.WordCount,
+		}); matched {
+			tagSeen := make(map[string]struct{}, len(mergedTags))
+			for _, t := range mergedTags {
+				tagSeen[strings.ToLower(strings.TrimSpace(t))] = struct{}{}
+			}
+			for _, t := range orgMatch.AddTags {
+				key := strings.ToLower(strings.TrimSpace(t))
+				if _, exists := tagSeen[key]; !exists {
+					tagSeen[key] = struct{}{}
+					autoAddTags = append(autoAddTags, t)
+					mergedTags = append(mergedTags, t)
+				}
+			}
+			colSeen := make(map[string]struct{}, len(existing.CollectionIDs))
+			for _, cid := range existing.CollectionIDs {
+				colSeen[cid] = struct{}{}
+			}
+			for _, cid := range orgMatch.CollectionIDs {
+				if _, exists := colSeen[cid]; exists {
+					continue
+				}
+				col, cErr := p.metaDB.GetCollection(ctx, cid)
+				if cErr != nil {
+					p.logger.Warn("organize rule referenced missing collection, skipping", "collection_id", cid, "err", cErr)
+					continue
+				}
+				colSeen[cid] = struct{}{}
+				autoAddColIDs = append(autoAddColIDs, cid)
+				mergedColNames = append(mergedColNames, col.Name)
+			}
+			if orgMatch.MarkStarred && !finalStarred {
+				finalStarred = true
+			}
+			if len(autoAddTags) > 0 || len(autoAddColIDs) > 0 || (finalStarred && !existing.IsStarred) {
+				p.logger.Info("article auto-organized",
+					"url", logging.RedactURL(canonURL),
+					"rules", orgMatch.RuleNames,
+					"add_tags", autoAddTags,
+					"add_collections", autoAddColIDs,
+					"mark_starred", finalStarred && !existing.IsStarred,
+				)
+			}
+		}
+	}
+
 	shortID := existing.ShortID
 	if shortID == "" {
 		shortID = meta.DeriveShortID(urlHash, 0)
@@ -446,15 +509,16 @@ func (p *Pipeline) processAndStore(
 		Excerpt:       ext.Excerpt,
 		PublishedAt:   ext.PublishedAt,
 		WordCount:     ext.WordCount,
-		IsStarred:     existing.IsStarred,
+		IsStarred:     finalStarred,
 		ReadStatus:    firstNonEmpty(existing.ReadStatus, "unread"),
 		TriageStatus:  triageStatus,
 		TriageReason:  triageReason,
 		TriageSource:  triageSource,
 		UserNote:      existing.UserNote,
 		SiYuanBlockID: existing.SiYuanBlockID,
-		Tags:          existing.Tags,
-		Collections:   existing.CollectionNames,
+		Tags:          mergedTags,
+		Collections:   mergedColNames,
+		Highlights:    vault.CleanHighlightsForMeta(existing.Highlights),
 		ArchiveStatus: archiveStatus,
 		CaptureEngine: engine,
 		IngestSource:  firstNonEmpty(ingestSource, "manual"),
@@ -523,7 +587,7 @@ func (p *Pipeline) processAndStore(
 		Excerpt:             ext.Excerpt,
 		PublishedAt:         ext.PublishedAt,
 		WordCount:           ext.WordCount,
-		IsStarred:           existing.IsStarred,
+		IsStarred:           finalStarred,
 		ReadStatus:          firstNonEmpty(existing.ReadStatus, "unread"),
 		TriageStatus:        triageStatus,
 		TriageReason:        triageReason,
@@ -551,6 +615,21 @@ func (p *Pipeline) processAndStore(
 	})
 	if err != nil {
 		return CaptureResult{HTTPStatus: status, QualityIssue: issue}, fmt.Errorf("commit article to meta db: %w", err)
+	}
+
+	if len(autoAddTags) > 0 || len(autoAddColIDs) > 0 {
+		mutated, mErr := p.metaDB.MutateArticleRelations(ctx, saved.ID, meta.ArticleRelationDelta{
+			AddTags:          autoAddTags,
+			AddCollectionIDs: autoAddColIDs,
+		})
+		if mErr != nil {
+			p.logger.Error("apply auto-organize relations failed, resyncing meta.json to DB state", "article_id", saved.ID, "err", mErr)
+			if syncErr := vault.SyncArticleMeta(p.vaultDir, saved); syncErr != nil {
+				p.logger.Warn("resync meta.json after auto-organize failure failed", "article_id", saved.ID, "err", syncErr)
+			}
+		} else {
+			saved = mutated
+		}
 	}
 
 	if oldSnap != nil {
@@ -874,6 +953,7 @@ func (p *Pipeline) RestoreRevision(ctx context.Context, articleID string, revNo 
 		SiYuanBlockID: art.SiYuanBlockID,
 		Tags:          art.Tags,
 		Collections:   art.CollectionNames,
+		Highlights:    vault.CleanHighlightsForMeta(art.Highlights),
 		ArchiveStatus: restoredArchiveStatus,
 		CaptureEngine: firstNonEmpty(targetSnap.CaptureEngine, art.CaptureEngine),
 		IngestSource:  firstNonEmpty(art.IngestSource, "manual"),

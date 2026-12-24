@@ -160,3 +160,73 @@ func TestMultiTenantRunnerContextCancelPreservesJob(t *testing.T) {
 		t.Fatalf("RecoverAllRunningOnStartup: n=%d err=%v", n, rErr)
 	}
 }
+
+func TestMultiUserHostPauseIsolation(t *testing.T) {
+	ctx := context.Background()
+	sysDB, err := system.Open(filepath.Join(t.TempDir(), "system.sqlite"))
+	if err != nil {
+		t.Fatalf("open system db: %v", err)
+	}
+	defer func() { _ = sysDB.Close() }()
+
+	globalSched := NewScheduler(sysDB)
+	schedA := globalSched.WithUser("user-a")
+	schedB := globalSched.WithUser("user-b")
+
+	jobA, err := schedA.Enqueue(ctx, "capture_static", "https://shared.example.com/a", "", "", PriorityManual)
+	if err != nil {
+		t.Fatalf("enqueue A: %v", err)
+	}
+	jobB, err := schedB.Enqueue(ctx, "capture_static", "https://shared.example.com/b", "", "", PriorityManual)
+	if err != nil {
+		t.Fatalf("enqueue B: %v", err)
+	}
+
+	// User A pauses shared.example.com; only User A's jobs are paused.
+	if err := schedA.SetHostPaused(ctx, "shared.example.com", true); err != nil {
+		t.Fatalf("user A pause host: %v", err)
+	}
+	if pA, err := schedA.IsHostPaused(ctx, "shared.example.com"); err != nil || !pA {
+		t.Fatalf("expected paused for A, got %v err=%v", pA, err)
+	}
+	if pB, err := schedB.IsHostPaused(ctx, "shared.example.com"); err != nil || pB {
+		t.Fatalf("expected not paused for B, got %v err=%v", pB, err)
+	}
+
+	sumA, err := schedA.GetHostJobSummaries(ctx)
+	if err != nil || len(sumA) != 1 || !sumA[0].Paused {
+		t.Fatalf("unexpected A summaries: %+v err=%v", sumA, err)
+	}
+	sumB, err := schedB.GetHostJobSummaries(ctx)
+	if err != nil || len(sumB) != 1 || sumB[0].Paused {
+		t.Fatalf("unexpected B summaries: %+v err=%v", sumB, err)
+	}
+	// Unscoped admin aggregate summary must not mark shared host globally paused because of user-a.
+	sumAdmin, err := globalSched.GetHostJobSummariesForUser(ctx, "")
+	if err != nil || len(sumAdmin) != 1 || sumAdmin[0].Paused {
+		t.Fatalf("expected unscoped admin summary Paused=false, got %+v err=%v", sumAdmin, err)
+	}
+
+	// Claim skips A's paused job and claims B's job on the same host.
+	claimed, err := globalSched.Claim(ctx, "w-1")
+	if err != nil || claimed == nil || claimed.ID != jobB.ID || claimed.UserID != "user-b" {
+		t.Fatalf("expected B job #%d claimed, got %+v err=%v", jobB.ID, claimed, err)
+	}
+	if err := globalSched.Complete(ctx, *claimed, 200); err != nil {
+		t.Fatalf("complete B: %v", err)
+	}
+	if none, err := globalSched.Claim(ctx, "w-1"); err != nil || none != nil {
+		t.Fatalf("expected nil claim while only A paused job remains, got %+v err=%v", none, err)
+	}
+
+	// After A resumes and polite host jitter elapses, A's job is claimable again.
+	baseNow := time.Now().UTC()
+	globalSched.nowFn = func() time.Time { return baseNow.Add(5 * time.Second) }
+	if err := schedA.SetHostPaused(ctx, "shared.example.com", false); err != nil {
+		t.Fatalf("user A resume host: %v", err)
+	}
+	claimedA, err := globalSched.Claim(ctx, "w-1")
+	if err != nil || claimedA == nil || claimedA.ID != jobA.ID {
+		t.Fatalf("expected A job #%d claimed after resume, got %+v err=%v", jobA.ID, claimedA, err)
+	}
+}

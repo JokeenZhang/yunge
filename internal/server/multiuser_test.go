@@ -298,6 +298,46 @@ func TestMultiUserSetupLoginRBACAndIsolation(t *testing.T) {
 		t.Fatalf("expected bob 404 on sync-note for alice article, got %d", bobSyncRec.Code)
 	}
 
+	// Per-host pause/resume is allowed for normal users and strictly isolated per tenant.
+	sharedHost := "shared-pause.example.com"
+	globalSched := queue.NewScheduler(sysDB)
+	if _, err := globalSched.EnqueueForUser(ctx, alice.ID, "capture_static", "https://"+sharedHost+"/alice", "", "", queue.PriorityManual); err != nil {
+		t.Fatalf("enqueue alice shared host job: %v", err)
+	}
+	if _, err := globalSched.EnqueueForUser(ctx, bob.ID, "capture_static", "https://"+sharedHost+"/bob", "", "", queue.PriorityManual); err != nil {
+		t.Fatalf("enqueue bob shared host job: %v", err)
+	}
+	alicePauseHostReq := httptest.NewRequest(http.MethodPost, "/api/v1/jobs/pause-host", strings.NewReader(`{"host":"`+sharedHost+`"}`))
+	alicePauseHostReq.Header.Set("Content-Type", "application/json")
+	alicePauseHostReq.AddCookie(aliceCookie)
+	alicePauseHostRec := httptest.NewRecorder()
+	h.ServeHTTP(alicePauseHostRec, alicePauseHostReq)
+	if alicePauseHostRec.Code != http.StatusOK || !strings.Contains(alicePauseHostRec.Body.String(), `"paused":true`) {
+		t.Fatalf("alice pause-host failed: code=%d body=%s", alicePauseHostRec.Code, alicePauseHostRec.Body.String())
+	}
+	aliceJobsReq := httptest.NewRequest(http.MethodGet, "/jobs", nil)
+	aliceJobsReq.AddCookie(aliceCookie)
+	aliceJobsRec := httptest.NewRecorder()
+	h.ServeHTTP(aliceJobsRec, aliceJobsReq)
+	if !strings.Contains(aliceJobsRec.Body.String(), "恢复该站") {
+		t.Fatalf("expected alice /jobs to show 恢复该站 after pausing host")
+	}
+	bobJobsReq := httptest.NewRequest(http.MethodGet, "/jobs", nil)
+	bobJobsReq.AddCookie(bobCookie)
+	bobJobsRec := httptest.NewRecorder()
+	h.ServeHTTP(bobJobsRec, bobJobsReq)
+	if !strings.Contains(bobJobsRec.Body.String(), "暂停该站") || strings.Contains(bobJobsRec.Body.String(), "恢复该站") {
+		t.Fatalf("expected bob /jobs host unaffected by alice pause-host")
+	}
+	aliceResumeForm := httptest.NewRequest(http.MethodPost, "/jobs/resume-host", strings.NewReader("host="+sharedHost+"&return_to=/jobs"))
+	aliceResumeForm.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	aliceResumeForm.AddCookie(aliceCookie)
+	aliceResumeFormRec := httptest.NewRecorder()
+	h.ServeHTTP(aliceResumeFormRec, aliceResumeForm)
+	if aliceResumeFormRec.Code != http.StatusSeeOther {
+		t.Fatalf("alice UI resume-host failed: code=%d", aliceResumeFormRec.Code)
+	}
+
 	// Admin exports all-users OPML (contains both Alice Blog & Bob Blog).
 	opmlReq := httptest.NewRequest(http.MethodGet, "/api/v1/admin/opml/export", nil)
 	opmlReq.AddCookie(adminCookie)
@@ -367,6 +407,59 @@ func TestMultiUserSetupLoginRBACAndIsolation(t *testing.T) {
 	h.ServeHTTP(roPostRec, roPost)
 	if roPostRec.Code != http.StatusForbidden {
 		t.Fatalf("expected readonly PAT POST blocked (403), got %d", roPostRec.Code)
+	}
+	roTags := httptest.NewRequest(http.MethodGet, "/api/v1/tags", nil)
+	roTags.Header.Set("Authorization", "Bearer "+roRaw)
+	roTagsRec := httptest.NewRecorder()
+	h.ServeHTTP(roTagsRec, roTags)
+	if roTagsRec.Code != http.StatusOK {
+		t.Fatalf("expected readonly PAT GET /api/v1/tags allowed (200), got %d", roTagsRec.Code)
+	}
+	roBatch := httptest.NewRequest(http.MethodPost, "/api/v1/articles/batch", strings.NewReader(`{"article_ids":["x"],"action":"star"}`))
+	roBatch.Header.Set("Authorization", "Bearer "+roRaw)
+	roBatchRec := httptest.NewRecorder()
+	h.ServeHTTP(roBatchRec, roBatch)
+	if roBatchRec.Code != http.StatusForbidden {
+		t.Fatalf("expected readonly PAT POST /api/v1/articles/batch blocked (403), got %d", roBatchRec.Code)
+	}
+	roHLPost := httptest.NewRequest(http.MethodPost, "/api/v1/articles/missing/highlights", strings.NewReader(`{"quote":"hi"}`))
+	roHLPost.Header.Set("Authorization", "Bearer "+roRaw)
+	roHLPostRec := httptest.NewRecorder()
+	h.ServeHTTP(roHLPostRec, roHLPost)
+	if roHLPostRec.Code != http.StatusForbidden {
+		t.Fatalf("expected readonly PAT POST highlights blocked (403), got %d", roHLPostRec.Code)
+	}
+	roOrgGet := httptest.NewRequest(http.MethodGet, "/api/v1/organize/rules", nil)
+	roOrgGet.Header.Set("Authorization", "Bearer "+roRaw)
+	roOrgGetRec := httptest.NewRecorder()
+	h.ServeHTTP(roOrgGetRec, roOrgGet)
+	if roOrgGetRec.Code != http.StatusOK {
+		t.Fatalf("expected readonly PAT GET /api/v1/organize/rules allowed (200), got %d", roOrgGetRec.Code)
+	}
+	for _, path := range []string{"/api/v1/highlights", "/api/v1/highlights/export", "/api/v1/stats"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer "+roRaw)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected readonly PAT GET %s allowed (200), got %d body=%s", path, rec.Code, rec.Body.String())
+		}
+	}
+	for _, tc := range []struct{ method, path, body string }{
+		{http.MethodPost, "/api/v1/organize/rules", `{"name":"x","conditions":[{"field":"title","operator":"contains","value":"a"}],"mark_starred":true}`},
+		{http.MethodPost, "/api/v1/organize/rescan", `{"dry_run":true}`},
+		{http.MethodPost, "/api/v1/tags/rename", `{"from":"a","to":"b"}`},
+		{http.MethodDelete, "/api/v1/tags/a", ""},
+		{http.MethodPost, "/api/v1/jobs/pause-host", `{"host":"example.com"}`},
+		{http.MethodPost, "/api/v1/jobs/resume-host", `{"host":"example.com"}`},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Authorization", "Bearer "+roRaw)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected readonly PAT 403 on %s %s, got %d body=%s", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
 	}
 
 	// Readonly PAT with cross-origin headers (e.g. Linkding Tampermonkey userscript) MUST be allowed on POST /api/v1/resolve.
@@ -487,6 +580,11 @@ func TestMultiUserSetupLoginRBACAndIsolation(t *testing.T) {
 		t.Fatalf("expected err= redirect on invalid job cancel, got code=%d loc=%q", badCancel.Code, badCancel.Header().Get("Location"))
 	}
 
+	// Pause a host for bob so we verify DeleteUser cleans paused_hosts rows too.
+	if err := queue.NewScheduler(sysDB).WithUser(bob.ID).SetHostPaused(ctx, "bob-paused.example.com", true); err != nil {
+		t.Fatalf("pause bob host before delete: %v", err)
+	}
+
 	// Admin deletes bob with delete_data=1 -> user record and disk workspace removed.
 	bobDBDir, _, _ := mgr.UserPaths(bob.ID)
 	delReq := httptest.NewRequest(http.MethodDelete, "/api/v1/admin/users/"+bob.ID+"?delete_data=1", nil)
@@ -498,6 +596,10 @@ func TestMultiUserSetupLoginRBACAndIsolation(t *testing.T) {
 	}
 	if _, err := os.Stat(bobDBDir); !os.IsNotExist(err) {
 		t.Fatalf("expected bob db dir deleted after delete_data=1")
+	}
+	var leftoverPaused int
+	if err := sysDB.ReadPool().QueryRowContext(ctx, `SELECT COUNT(*) FROM paused_hosts WHERE user_id = ?`, bob.ID).Scan(&leftoverPaused); err != nil || leftoverPaused != 0 {
+		t.Fatalf("expected bob paused_hosts cleaned on delete, got %d err=%v", leftoverPaused, err)
 	}
 
 	// Login rate limiting returns 429 after repeated failures.

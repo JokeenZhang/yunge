@@ -2,6 +2,7 @@ package meta
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -1061,5 +1062,324 @@ func TestAuthorFilterEntitySearchAndNoteFTSReset(t *testing.T) {
 	excerptStubs, err := db.ListSupplementarySearchCandidates(ctx, "Unique excerpt", 20)
 	if err != nil || len(excerptStubs) != 1 || excerptStubs[0].ID != a1.ID {
 		t.Fatalf("expected excerpt-only stub %s, got %+v err=%v", a1.ID, excerptStubs, err)
+	}
+}
+
+func TestArticleHighlightsCRUDAndCascade(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	site, err := db.UpsertSite(ctx, Site{
+		SiteKey: "hl.example.com",
+		Host:    "hl.example.com",
+		Title:   "Highlight Blog",
+		BaseURL: "https://hl.example.com",
+		Mode:    "tracked",
+	})
+	if err != nil {
+		t.Fatalf("upsert site: %v", err)
+	}
+	art, err := db.UpsertArticle(ctx, Article{
+		SiteID:        site.ID,
+		OriginalURL:   "https://hl.example.com/post-1",
+		CanonicalURL:  "https://hl.example.com/post-1",
+		URLHash:       "hlhash01",
+		Title:         "Deep Reading",
+		ArchiveStatus: "archived",
+		FTSIndexed:    true,
+	})
+	if err != nil {
+		t.Fatalf("upsert article: %v", err)
+	}
+
+	// Validation guards.
+	if _, err := db.CreateArticleHighlight(ctx, art.ID, ArticleHighlight{Quote: "   "}); err == nil {
+		t.Fatal("expected empty quote rejected")
+	}
+	if _, err := db.CreateArticleHighlight(ctx, art.ID, ArticleHighlight{Quote: "valid", Color: "neon"}); err == nil {
+		t.Fatal("expected invalid color rejected")
+	}
+
+	hl, err := db.CreateArticleHighlight(ctx, art.ID, ArticleHighlight{
+		Quote:  "Storage-First keeps truth in plain files.",
+		Prefix: "In Yunge, ",
+		Suffix: " SQLite is just an index.",
+		Color:  "teal",
+		Note:   "核心设计原则",
+	})
+	if err != nil {
+		t.Fatalf("create highlight: %v", err)
+	}
+	if hl.Color != "teal" || hl.Note != "核心设计原则" || hl.ID == "" {
+		t.Fatalf("unexpected created highlight: %+v", hl)
+	}
+	// Creating a highlight must mark FTS dirty.
+	reloaded, err := db.GetArticle(ctx, art.ID)
+	if err != nil || reloaded.FTSIndexed || len(reloaded.Highlights) != 1 {
+		t.Fatalf("expected fts_indexed=false and 1 hydrated highlight, got fts=%v hls=%+v err=%v", reloaded.FTSIndexed, reloaded.Highlights, err)
+	}
+
+	// Update color & note.
+	newColor := "rose"
+	newNote := "需要再核对冷包恢复"
+	updated, err := db.UpdateArticleHighlight(ctx, art.ID, hl.ID, HighlightPatch{Color: &newColor, Note: &newNote})
+	if err != nil || updated.Color != "rose" || updated.Note != newNote {
+		t.Fatalf("update highlight failed: %+v err=%v", updated, err)
+	}
+
+	// ReplaceArticleHighlights preserves IDs and drops empties.
+	err = db.ReplaceArticleHighlights(ctx, art.ID, []ArticleHighlight{
+		{ID: "hl-keep-1", Quote: "Keep me", Color: "yellow", Note: "rebuilt note"},
+		{ID: "hl-empty", Quote: "   ", Color: "yellow"},
+	})
+	if err != nil {
+		t.Fatalf("replace highlights: %v", err)
+	}
+	list, err := db.ListArticleHighlights(ctx, art.ID)
+	if err != nil || len(list) != 1 || list[0].ID != "hl-keep-1" {
+		t.Fatalf("unexpected replaced highlights: %+v err=%v", list, err)
+	}
+
+	// Delete single highlight.
+	if err := db.DeleteArticleHighlight(ctx, art.ID, "hl-keep-1"); err != nil {
+		t.Fatalf("delete highlight: %v", err)
+	}
+	if list, err := db.ListArticleHighlights(ctx, art.ID); err != nil || len(list) != 0 {
+		t.Fatalf("expected 0 highlights after delete, got %+v err=%v", list, err)
+	}
+	if err := db.DeleteArticleHighlight(ctx, art.ID, "hl-keep-1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound deleting missing highlight, got %v", err)
+	}
+
+	// Cascade delete with article.
+	if _, err := db.CreateArticleHighlight(ctx, art.ID, ArticleHighlight{Quote: "cascade me", Color: "yellow"}); err != nil {
+		t.Fatalf("create cascade highlight: %v", err)
+	}
+	if _, err := db.DeleteArticle(ctx, art.ID); err != nil {
+		t.Fatalf("delete article: %v", err)
+	}
+	var cnt int
+	if err := db.ReadPool().QueryRowContext(ctx, `SELECT COUNT(*) FROM article_highlights WHERE article_id = ?`, art.ID).Scan(&cnt); err != nil || cnt != 0 {
+		t.Fatalf("expected highlights cascade deleted, cnt=%d err=%v", cnt, err)
+	}
+}
+
+func TestP3OrganizeRulesTagGovernanceAndActivity(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	// OrganizeRule CRUD.
+	created, err := db.CreateOrganizeRule(ctx, OrganizeRule{
+		Name:         "Rust 归类",
+		Enabled:      true,
+		Priority:     20,
+		ScopeHost:    "Example.COM",
+		MatchMode:    "any",
+		Conditions:   []TriageCondition{{Field: "title", Operator: "contains", Value: "Rust"}},
+		AddTags:      []string{"Rust", "rust", " 后端 "},
+		CollectionID: "col-1",
+		MarkStarred:  true,
+	})
+	if err != nil {
+		t.Fatalf("create organize rule: %v", err)
+	}
+	if created.ScopeHost != "example.com" || len(created.AddTags) != 2 || !created.MarkStarred {
+		t.Fatalf("unexpected created organize rule: %+v", created)
+	}
+	off := false
+	updated, err := db.UpdateOrganizeRule(ctx, created.ID, OrganizeRulePatch{Enabled: &off})
+	if err != nil || updated.Enabled {
+		t.Fatalf("disable organize rule failed: %+v err=%v", updated, err)
+	}
+	rules, err := db.ListOrganizeRules(ctx)
+	if err != nil || len(rules) != 1 {
+		t.Fatalf("list organize rules: %+v err=%v", rules, err)
+	}
+	if err := db.DeleteOrganizeRule(ctx, created.ID); err != nil {
+		t.Fatalf("delete organize rule: %v", err)
+	}
+	if err := db.DeleteOrganizeRule(ctx, created.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound deleting missing organize rule, got %v", err)
+	}
+
+	// Tag governance: rename, case-fix, merge deduplication, and delete.
+	site, err := db.UpsertSite(ctx, Site{SiteKey: "tag.example.com", Host: "tag.example.com", Title: "Tag Blog", BaseURL: "https://tag.example.com", Mode: "tracked"})
+	if err != nil {
+		t.Fatalf("upsert site: %v", err)
+	}
+	now := NowRFC3339()
+	art1, _ := db.UpsertArticle(ctx, Article{
+		ID: NewID(), SiteID: site.ID, OriginalURL: "https://tag.example.com/1", CanonicalURL: "https://tag.example.com/1",
+		URLHash: "th1", Title: "One", ArchiveStatus: "archived", FTSIndexed: true, RevisionCount: 1, LastChangedAt: now, ArchivedAt: now,
+	})
+	art2, _ := db.UpsertArticle(ctx, Article{
+		ID: NewID(), SiteID: site.ID, OriginalURL: "https://tag.example.com/2", CanonicalURL: "https://tag.example.com/2",
+		URLHash: "th2", Title: "Two", ArchiveStatus: "archived", FTSIndexed: true, UserNote: "important note", ArchivedAt: "2020-01-01T00:00:00Z", CreatedAt: "2020-01-01T00:00:00Z",
+	})
+	_ = db.SetArticleTags(ctx, art1.ID, []string{"golang", "backend"})
+	_ = db.SetArticleTags(ctx, art2.ID, []string{"Go", "golang"})
+	if _, err := db.CreateArticleHighlight(ctx, art2.ID, ArticleHighlight{Quote: "quote here", Color: "teal"}); err != nil {
+		t.Fatalf("create highlight: %v", err)
+	}
+
+	// Merge golang -> Go (deduplicating art2 which already has Go).
+	affected, merged, _, err := db.RenameOrMergeTag(ctx, "golang", "Go")
+	if err != nil || !merged || len(affected) != 2 {
+		t.Fatalf("merge golang->Go failed: affected=%v merged=%v err=%v", affected, merged, err)
+	}
+	got1, _ := db.GetArticle(ctx, art1.ID)
+	got2, _ := db.GetArticle(ctx, art2.ID)
+	if got1.FTSIndexed || got2.FTSIndexed {
+		t.Fatalf("expected affected articles marked fts_indexed=0")
+	}
+	if len(got2.Tags) != 1 || got2.Tags[0] != "Go" {
+		t.Fatalf("expected art2 merged tags [Go], got %v", got2.Tags)
+	}
+
+	// Pure rename backend -> Server.
+	affected, merged, _, err = db.RenameOrMergeTag(ctx, "backend", "Server")
+	if err != nil || merged || len(affected) != 1 {
+		t.Fatalf("rename backend->Server failed: affected=%v merged=%v err=%v", affected, merged, err)
+	}
+	// Case-only update Server -> server.
+	affected, merged, _, err = db.RenameOrMergeTag(ctx, "Server", "server")
+	if err != nil || merged || len(affected) != 1 {
+		t.Fatalf("case-fix Server->server failed: affected=%v merged=%v err=%v", affected, merged, err)
+	}
+	// Delete tag.
+	affected, rulesChanged, err := db.DeleteTag(ctx, "server")
+	if err != nil || len(affected) != 1 {
+		t.Fatalf("delete tag server failed: affected=%v err=%v", affected, err)
+	}
+	_ = rulesChanged
+	if _, _, err := db.DeleteTag(ctx, "missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound deleting missing tag, got %v", err)
+	}
+
+	// Tag governance must rewrite organize_rules.add_tags_json and disable rules left with zero actions.
+	orgRule, err := db.CreateOrganizeRule(ctx, OrganizeRule{
+		Name:       "AutoTagSync",
+		Enabled:    true,
+		MatchMode:  "any",
+		Conditions: []TriageCondition{{Field: "title", Operator: "contains", Value: "Sync"}},
+		AddTags:    []string{"oldtag"},
+	})
+	if err != nil {
+		t.Fatalf("create org rule for tag sync: %v", err)
+	}
+	_ = db.SetArticleTags(ctx, art1.ID, []string{"oldtag"})
+	if _, _, rc, err := db.RenameOrMergeTag(ctx, "oldtag", "newtag"); err != nil || !rc {
+		t.Fatalf("expected rulesChanged=true on rename oldtag->newtag, rc=%v err=%v", rc, err)
+	}
+	gotRule, _ := db.GetOrganizeRule(ctx, orgRule.ID)
+	if !gotRule.Enabled || len(gotRule.AddTags) != 1 || gotRule.AddTags[0] != "newtag" {
+		t.Fatalf("expected organize rule tag renamed to newtag, got %+v", gotRule)
+	}
+	if _, rc, err := db.DeleteTag(ctx, "newtag"); err != nil || !rc {
+		t.Fatalf("expected rulesChanged=true on delete newtag, rc=%v err=%v", rc, err)
+	}
+	gotRule, _ = db.GetOrganizeRule(ctx, orgRule.ID)
+	if gotRule.Enabled || len(gotRule.AddTags) != 0 {
+		t.Fatalf("expected organize rule disabled after last action tag deleted, got %+v", gotRule)
+	}
+
+	// Activity views and batched HighlightCount.
+	vc, err := db.GetViewCounts(ctx)
+	if err != nil || vc.RecentActivity != 1 {
+		t.Fatalf("expected RecentActivity=1, got %+v err=%v", vc, err)
+	}
+	changedPage, err := db.ListArticles(ctx, ArticleFilter{ActivityMode: "changed", Limit: 10})
+	if err != nil || len(changedPage.Items) != 1 || changedPage.Items[0].ID != art1.ID {
+		t.Fatalf("changed activity mismatch: %+v err=%v", changedPage, err)
+	}
+	annotatedPage, err := db.ListArticles(ctx, ArticleFilter{ActivityMode: "annotated", Limit: 10})
+	if err != nil || len(annotatedPage.Items) != 1 || annotatedPage.Items[0].ID != art2.ID || annotatedPage.Items[0].HighlightCount != 1 {
+		t.Fatalf("annotated activity / highlight_count mismatch: %+v err=%v", annotatedPage, err)
+	}
+	if _, err := db.ListArticles(ctx, ArticleFilter{ActivityMode: "7d", SinceRFC3339: "2026-01-01T00:00:00Z", Limit: 10}); err != nil {
+		t.Fatalf("7d activity query failed: %v", err)
+	}
+}
+
+func TestP4HighlightHubQueriesAndLibraryStats(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	site, _ := db.UpsertSite(ctx, Site{SiteKey: "p4.example.com", Host: "p4.example.com", Title: "P4 Blog", BaseURL: "https://p4.example.com", Mode: "tracked"})
+	col, _ := db.CreateCollection(ctx, "P4 Col", "", 0)
+	art1, _ := db.UpsertArticle(ctx, Article{
+		ID: NewID(), SiteID: site.ID, OriginalURL: "https://p4.example.com/1", CanonicalURL: "https://p4.example.com/1",
+		URLHash: "p4h1", Title: "Deep Systems", WordCount: 1200, IsStarred: true, UserNote: "Overall note",
+		ArchiveStatus: "archived", OriginStatus: "dead_404", PublishedAt: "2025-06-01T00:00:00Z", TotalSizeBytes: 5000,
+	})
+	_ = db.SetArticleTags(ctx, art1.ID, []string{"Systems"})
+	_ = db.AddArticleToCollection(ctx, col.ID, art1.ID)
+
+	artLow, _ := db.UpsertArticle(ctx, Article{
+		ID: NewID(), SiteID: site.ID, OriginalURL: "https://p4.example.com/low", CanonicalURL: "https://p4.example.com/low",
+		URLHash: "p4low", Title: "Promo", WordCount: 200, ArchiveStatus: "archived", TriageStatus: "low_value",
+	})
+
+	_, _ = db.CreateArticleHighlight(ctx, art1.ID, ArticleHighlight{Quote: "Memory safety matters", Color: "teal", Note: "Key insight"})
+	_, _ = db.CreateArticleHighlight(ctx, art1.ID, ArticleHighlight{Quote: "Zero cost abstractions", Color: "yellow"})
+	_, _ = db.CreateArticleHighlight(ctx, artLow.ID, ArticleHighlight{Quote: "Hidden promo quote", Color: "rose"})
+	_ = db.UpsertBlob(ctx, Blob{SHA256: "b1", MimeType: "image/webp", Ext: "webp", SizeBytes: 400, OrigBytes: 1000}, "")
+
+	// ViewCounts.Highlights excludes low_value articles.
+	vc, err := db.GetViewCounts(ctx)
+	if err != nil || vc.Highlights != 2 {
+		t.Fatalf("expected ViewCounts.Highlights=2, got %+v err=%v", vc, err)
+	}
+
+	// Global filter query.
+	allPage, err := db.ListAllHighlights(ctx, HighlightFilter{Limit: 10})
+	if err != nil || allPage.Total != 2 || len(allPage.Items) != 2 {
+		t.Fatalf("expected 2 visible highlights, got %+v err=%v", allPage, err)
+	}
+	filtered, err := db.ListAllHighlights(ctx, HighlightFilter{Color: "teal", Tag: "systems", CollectionID: col.ID, OnlyWithNote: true, Query: "insight"})
+	if err != nil || filtered.Total != 1 || filtered.Items[0].Quote != "Memory safety matters" {
+		t.Fatalf("filtered highlights mismatch: %+v err=%v", filtered, err)
+	}
+	if _, err := db.ListAllHighlights(ctx, HighlightFilter{Color: "purple"}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for invalid color, got %v", err)
+	}
+
+	// Export includes parent user note and excludes low_value.
+	exp, err := db.ListHighlightsForExport(ctx, HighlightFilter{}, 100)
+	if err != nil || len(exp) != 2 || exp[0].ArticleUserNote != "Overall note" {
+		t.Fatalf("export highlights mismatch: %+v err=%v", exp, err)
+	}
+
+	// Random review sample respects limit.
+	randItems, err := db.ListRandomHighlights(ctx, 1)
+	if err != nil || len(randItems) != 1 {
+		t.Fatalf("random highlights mismatch: %+v err=%v", randItems, err)
+	}
+
+	// Empty filtered result with large page must clamp cleanly to Page=1, HasPrev=false.
+	emptyPage, err := db.ListAllHighlights(ctx, HighlightFilter{Query: "no_such_hl_token", Page: 5, Limit: 10})
+	if err != nil || emptyPage.Total != 0 || emptyPage.Page != 1 || emptyPage.HasPrev || len(emptyPage.Items) != 0 {
+		t.Fatalf("empty highlights page clamp mismatch: %+v err=%v", emptyPage, err)
+	}
+
+	// LibraryStats aggregation.
+	st, err := db.GetLibraryStats(ctx)
+	if err != nil {
+		t.Fatalf("get library stats: %v", err)
+	}
+	if st.NormalArticles != 1 || st.LowValueArticles != 1 || st.TotalWords != 1200 || st.TotalHighlights != 2 || st.OriginDeadCount != 1 || st.BlobSavedBytes != 600 || len(st.ByYear) != 1 || st.ByYear[0].Year != "2025" || len(st.TopSites) != 1 {
+		t.Fatalf("unexpected library stats: %+v", st)
 	}
 }

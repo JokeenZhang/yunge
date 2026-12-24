@@ -691,3 +691,172 @@ func TestRevisionsGCSafeColdPackAndRebuild(t *testing.T) {
 		t.Fatalf("adhoc watched site not faithfully rebuilt: %+v err=%v", rbAdhoc, err)
 	}
 }
+
+func TestHighlightsSyncColdPackAndRebuildIndex(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	vaultDir := filepath.Join(dir, "vault")
+	if err := Init(vaultDir); err != nil {
+		t.Fatalf("init vault: %v", err)
+	}
+	metaDB, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+	searchDB, err := search.Open(filepath.Join(dir, "search.sqlite"))
+	if err != nil {
+		t.Fatalf("open search db: %v", err)
+	}
+	defer func() { _ = searchDB.Close() }()
+
+	site, err := metaDB.UpsertSite(ctx, meta.Site{
+		SiteKey: "hlv.example.com",
+		Host:    "hlv.example.com",
+		Title:   "Highlight Vault",
+		BaseURL: "https://hlv.example.com",
+		Mode:    "tracked",
+	})
+	if err != nil {
+		t.Fatalf("upsert site: %v", err)
+	}
+	// Seed one hot article and one old article eligible for PackCold.
+	seed := func(hash, title, pubDate, note string) meta.Article {
+		relDir := ArticleRelDir("tracked", site.SiteKey, pubDate, hash, title)
+		am := ArticleMeta{
+			ID:            meta.NewID(),
+			SiteKey:       site.SiteKey,
+			SiteHost:      site.Host,
+			SiteMode:      "tracked",
+			OriginalURL:   "https://hlv.example.com/" + hash,
+			CanonicalURL:  "https://hlv.example.com/" + hash,
+			URLHash:       hash,
+			Title:         title,
+			PublishedAt:   pubDate,
+			ArchiveStatus: "archived",
+		}
+		if _, err := WriteArticleAtomic(vaultDir, "s-"+hash, relDir, am, "---\ntitle: "+title+"\n---\n\nplain body "+hash, "<p>body</p>"); err != nil {
+			t.Fatalf("write article %s: %v", hash, err)
+		}
+		art, err := metaDB.UpsertArticle(ctx, meta.Article{
+			ID:            am.ID,
+			SiteID:        site.ID,
+			OriginalURL:   am.OriginalURL,
+			CanonicalURL:  am.CanonicalURL,
+			URLHash:       hash,
+			Title:         title,
+			PublishedAt:   pubDate,
+			ArchiveStatus: "archived",
+			VaultRelPath:  relDir,
+		})
+		if err != nil {
+			t.Fatalf("upsert article %s: %v", hash, err)
+		}
+		if _, err := metaDB.CreateArticleHighlight(ctx, art.ID, meta.ArticleHighlight{
+			Quote: "important quote " + hash,
+			Color: "teal",
+			Note:  note,
+		}); err != nil {
+			t.Fatalf("create highlight %s: %v", hash, err)
+		}
+		hydrated, err := metaDB.GetArticle(ctx, art.ID)
+		if err != nil {
+			t.Fatalf("get hydrated %s: %v", hash, err)
+		}
+		if err := SyncArticleMeta(vaultDir, hydrated); err != nil {
+			t.Fatalf("sync meta.json %s: %v", hash, err)
+		}
+		return hydrated
+	}
+
+	hotArt := seed("hlhot001", "Hot Article", "2026-12-20T00:00:00Z", "独热批注令牌")
+	coldArt := seed("hlcold01", "Cold Article", "2022-01-10T00:00:00Z", "冷包批注令牌")
+
+	// Confirm meta.json omits redundant article_id inside highlights[].
+	diskHot, err := ReadArticleMeta(vaultDir, hotArt.VaultRelPath)
+	if err != nil || len(diskHot.Highlights) != 1 || diskHot.Highlights[0].ArticleID != "" {
+		t.Fatalf("unexpected meta.json highlights: %+v err=%v", diskHot.Highlights, err)
+	}
+
+	// Pack old article into cold .vpack.
+	if stats, err := PackCold(ctx, vaultDir, metaDB, 90, false); err != nil || stats.PackedCount != 1 {
+		t.Fatalf("pack cold failed: stats=%+v err=%v", stats, err)
+	}
+
+	// Rebuild into completely fresh SQLite databases.
+	rbMeta, err := meta.Open(filepath.Join(dir, "rb-meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open rebuild meta db: %v", err)
+	}
+	defer func() { _ = rbMeta.Close() }()
+	rbSearch, err := search.Open(filepath.Join(dir, "rb-search.sqlite"))
+	if err != nil {
+		t.Fatalf("open rebuild search db: %v", err)
+	}
+	defer func() { _ = rbSearch.Close() }()
+
+	if _, err := RebuildIndex(ctx, vaultDir, rbMeta, rbSearch, nil); err != nil {
+		t.Fatalf("rebuild index: %v", err)
+	}
+	gotHot, err := rbMeta.GetArticleByURLHash(ctx, hotArt.URLHash)
+	if err != nil || len(gotHot.Highlights) != 1 || gotHot.Highlights[0].Note != "独热批注令牌" {
+		t.Fatalf("hot highlight not restored: %+v err=%v", gotHot.Highlights, err)
+	}
+	gotCold, err := rbMeta.GetArticleByURLHash(ctx, coldArt.URLHash)
+	if err != nil || len(gotCold.Highlights) != 1 || gotCold.Highlights[0].Note != "冷包批注令牌" {
+		t.Fatalf("cold highlight not restored: %+v err=%v", gotCold.Highlights, err)
+	}
+	// Highlight notes must be searchable in FTS5 after rebuild.
+	hits, err := rbSearch.QueryIDs(ctx, "冷包批注令牌", "", 10)
+	if err != nil || len(hits) != 1 || hits[0].ArticleID != gotCold.ID {
+		t.Fatalf("expected cold highlight note indexed in FTS5, hits=%+v err=%v", hits, err)
+	}
+}
+
+func TestRebuildRestoresOrganizeRules(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	vaultDir := filepath.Join(dir, "vault")
+	if err := Init(vaultDir); err != nil {
+		t.Fatalf("init vault: %v", err)
+	}
+	rule := meta.OrganizeRule{
+		ID:             "org-rb-1",
+		Name:           "NAS 归类",
+		Enabled:        true,
+		Priority:       15,
+		ScopeHost:      "example.com",
+		MatchMode:      "all",
+		Conditions:     []meta.TriageCondition{{Field: "title", Operator: "contains", Value: "NAS"}},
+		AddTags:        []string{"NAS", "自托管"},
+		CollectionID:   "stale-old-ulid",
+		CollectionName: "NAS 精选",
+		MarkStarred:    true,
+	}
+	if err := SyncOrganizeRules(vaultDir, []meta.OrganizeRule{rule}); err != nil {
+		t.Fatalf("sync organize_rules.json: %v", err)
+	}
+
+	rbMeta, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = rbMeta.Close() }()
+	rbSearch, err := search.Open(filepath.Join(dir, "search.sqlite"))
+	if err != nil {
+		t.Fatalf("open search db: %v", err)
+	}
+	defer func() { _ = rbSearch.Close() }()
+
+	if _, err := RebuildIndex(ctx, vaultDir, rbMeta, rbSearch, nil); err != nil {
+		t.Fatalf("rebuild index: %v", err)
+	}
+	got, err := rbMeta.ListOrganizeRules(ctx)
+	if err != nil || len(got) != 1 || got[0].ID != "org-rb-1" || !got[0].MarkStarred || len(got[0].AddTags) != 2 {
+		t.Fatalf("expected organize rule restored on rebuild, got %+v err=%v", got, err)
+	}
+	col, err := rbMeta.GetCollection(ctx, got[0].CollectionID)
+	if err != nil || col.Name != "NAS 精选" || got[0].CollectionID == "stale-old-ulid" {
+		t.Fatalf("expected organize rule collection_id remapped to rebuilt ULID for NAS 精选, got rule=%+v col=%+v err=%v", got[0], col, err)
+	}
+}

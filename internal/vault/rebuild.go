@@ -270,6 +270,11 @@ func RebuildIndex(ctx context.Context, vaultDir string, metaDB *meta.DB, searchD
 					return fmt.Errorf("rebuild tags for %s: %w", art.ID, err)
 				}
 			}
+			if len(am.Highlights) > 0 {
+				if err := metaDB.ReplaceArticleHighlights(ctx, art.ID, am.Highlights); err != nil {
+					return fmt.Errorf("rebuild highlights for %s: %w", art.ID, err)
+				}
+			}
 
 			for _, cname := range am.Collections {
 				cname = strings.TrimSpace(cname)
@@ -327,7 +332,7 @@ func RebuildIndex(ctx context.Context, vaultDir string, metaDB *meta.DB, searchD
 			if mdBytes, err := os.ReadFile(filepath.Join(artDir, "article.md")); err == nil {
 				rawMD = string(mdBytes)
 			}
-			bodyText := BuildSearchBody(rawMD, am.UserNote)
+			bodyText := BuildSearchBodyWithHighlights(rawMD, am.UserNote, am.Highlights)
 			if err := searchDB.Upsert(ctx, search.Document{
 				ArticleID: art.ID,
 				SiteHost:  am.SiteHost,
@@ -466,6 +471,11 @@ func RebuildIndex(ctx context.Context, vaultDir string, metaDB *meta.DB, searchD
 						return fmt.Errorf("rebuild cold tags for %s: %w", art.ID, err)
 					}
 				}
+				if len(am.Highlights) > 0 {
+					if err := metaDB.ReplaceArticleHighlights(ctx, art.ID, am.Highlights); err != nil {
+						return fmt.Errorf("rebuild cold highlights for %s: %w", art.ID, err)
+					}
+				}
 				for _, cname := range am.Collections {
 					cname = strings.TrimSpace(cname)
 					if cname == "" {
@@ -522,7 +532,7 @@ func RebuildIndex(ctx context.Context, vaultDir string, metaDB *meta.DB, searchD
 					Title:     am.Title,
 					Author:    am.Author,
 					TagsText:  strings.Join(am.Tags, " "),
-					BodyText:  BuildSearchBody(bundle.ArticleMD, am.UserNote),
+					BodyText:  BuildSearchBodyWithHighlights(bundle.ArticleMD, am.UserNote, am.Highlights),
 				}); err != nil {
 					return fmt.Errorf("rebuild cold fts for %s: %w", art.ID, err)
 				}
@@ -546,6 +556,39 @@ func RebuildIndex(ctx context.Context, vaultDir string, metaDB *meta.DB, searchD
 	if err := metaDB.EnsureShortIDs(ctx); err != nil {
 		return stats, fmt.Errorf("ensure short_ids after rebuild: %w", err)
 	}
+	// Restore organize rules after articles so collection_name resolves to rebuilt collection ULIDs.
+	if orgRules, rErr := ReadOrganizeRules(vaultDir); rErr != nil {
+		logger.Warn("rebuild: read organize_rules.json failed, skipping", "err", rErr)
+	} else if len(orgRules) > 0 {
+		validColIDs := make(map[string]struct{}, len(collectionIDs))
+		for _, cid := range collectionIDs {
+			validColIDs[cid] = struct{}{}
+		}
+		for _, or := range orgRules {
+			if name := strings.TrimSpace(or.CollectionName); name != "" {
+				cid, exists := collectionIDs[name]
+				if !exists {
+					c, cErr := metaDB.EnsureCollection(ctx, name)
+					if cErr != nil {
+						return stats, fmt.Errorf("rebuild organize rule collection %q: %w", name, cErr)
+					}
+					cid = c.ID
+					collectionIDs[name] = cid
+					validColIDs[cid] = struct{}{}
+					stats.Collections++
+				}
+				or.CollectionID = cid
+			} else if or.CollectionID != "" {
+				if _, ok := validColIDs[or.CollectionID]; !ok {
+					or.CollectionID = ""
+				}
+			}
+			if err := metaDB.UpsertOrganizeRule(ctx, or); err != nil {
+				return stats, fmt.Errorf("rebuild organize rule %q: %w", or.ID, err)
+			}
+		}
+	}
+
 	logger.Info("rebuild-index completed",
 		"groups", stats.Groups,
 		"sites", stats.Sites,
@@ -574,15 +617,25 @@ func StripFrontmatter(md string) string {
 // BuildSearchBody strips YAML frontmatter from article Markdown and appends non-empty user_note text
 // so personal annotations participate in FTS5 full-text search.
 func BuildSearchBody(md, userNote string) string {
-	body := StripFrontmatter(md)
-	note := strings.TrimSpace(userNote)
-	if note == "" {
-		return body
+	return BuildSearchBodyWithHighlights(md, userNote, nil)
+}
+
+// BuildSearchBodyWithHighlights strips YAML frontmatter and appends non-empty user_note and
+// inline highlight notes so all personal annotations participate in FTS5 full-text search.
+func BuildSearchBodyWithHighlights(md, userNote string, highlights []meta.ArticleHighlight) string {
+	parts := make([]string, 0, 2+len(highlights))
+	if body := strings.TrimSpace(StripFrontmatter(md)); body != "" {
+		parts = append(parts, body)
 	}
-	if body == "" {
-		return note
+	if note := strings.TrimSpace(userNote); note != "" {
+		parts = append(parts, note)
 	}
-	return body + "\n\n" + note
+	for _, h := range highlights {
+		if hn := strings.TrimSpace(h.Note); hn != "" {
+			parts = append(parts, hn)
+		}
+	}
+	return strings.Join(parts, "\n\n")
 }
 
 func rebuildArticleRevisions(

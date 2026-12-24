@@ -89,9 +89,10 @@ type UserDataBundle struct {
 	ExportedAt    string            `json:"exported_at"`
 	SiteGroups    []SiteGroupEntry  `json:"site_groups"`
 	Sites         []SiteEntry       `json:"sites"`
-	Collections   []CollectionEntry `json:"collections"`
-	TriageRules   []meta.TriageRule `json:"triage_rules"`
-	AdClean       AdCleanBackup     `json:"ad_clean"`
+	Collections   []CollectionEntry   `json:"collections"`
+	TriageRules   []meta.TriageRule   `json:"triage_rules"`
+	OrganizeRules []meta.OrganizeRule `json:"organize_rules"`
+	AdClean       AdCleanBackup       `json:"ad_clean"`
 }
 
 // WebUIPrefs stores browser UI preferences separately from future desktop preferences.
@@ -99,6 +100,8 @@ type WebUIPrefs struct {
 	Theme                string `json:"theme,omitempty"`
 	SidebarWidth         int    `json:"sidebar_width,omitempty"`
 	FontSize             string `json:"font_size,omitempty"`
+	FontFamily           string `json:"font_family,omitempty"`
+	ReaderWidth          string `json:"reader_width,omitempty"`
 	ListView             string `json:"list_view,omitempty"`
 	RewriteInternalLinks *bool  `json:"rewrite_internal_links,omitempty"`
 }
@@ -123,6 +126,8 @@ type ImportUserDataReport struct {
 	CollectionsRemoved int    `json:"collections_removed"`
 	TriageImported     int    `json:"triage_rules_imported"`
 	TriageRemoved      int    `json:"triage_rules_removed"`
+	OrganizeImported   int    `json:"organize_rules_imported"`
+	OrganizeRemoved    int    `json:"organize_rules_removed"`
 	AdCleanImported    int    `json:"ad_clean_rules_imported"`
 	AdCleanRemoved     int    `json:"ad_clean_rules_removed"`
 }
@@ -364,6 +369,25 @@ func ExportUserData(ctx context.Context, metaDB *meta.DB) (UserDataBundle, error
 		triageRules = []meta.TriageRule{}
 	}
 
+	organizeRules, err := metaDB.ListOrganizeRules(ctx)
+	if err != nil {
+		return UserDataBundle{}, fmt.Errorf("list organize rules: %w", err)
+	}
+	if organizeRules == nil {
+		organizeRules = []meta.OrganizeRule{}
+	}
+	colNameByID := make(map[string]string, len(cols))
+	for _, c := range cols {
+		colNameByID[c.ID] = c.Name
+	}
+	for i := range organizeRules {
+		if organizeRules[i].CollectionID != "" {
+			organizeRules[i].CollectionName = colNameByID[organizeRules[i].CollectionID]
+		} else {
+			organizeRules[i].CollectionName = ""
+		}
+	}
+
 	adDefault, err := metaDB.GetAdCleanDefaultEnabled(ctx)
 	if err != nil {
 		return UserDataBundle{}, fmt.Errorf("read ad clean default: %w", err)
@@ -384,6 +408,7 @@ func ExportUserData(ctx context.Context, metaDB *meta.DB) (UserDataBundle, error
 		Sites:         siteEntries,
 		Collections:   colEntries,
 		TriageRules:   triageRules,
+		OrganizeRules: organizeRules,
 		AdClean: AdCleanBackup{
 			DefaultEnabled: &adDefault,
 			Rules:          adRules,
@@ -430,6 +455,11 @@ func ImportUserData(ctx context.Context, metaDB *meta.DB, vaultDir string, b Use
 		}
 		if err := triage.ValidateRule(r); err != nil {
 			return ImportUserDataReport{}, fmt.Errorf("%w: invalid triage rule %q: %v", ErrInvalidBackup, r.Name, err)
+		}
+	}
+	for _, r := range b.OrganizeRules {
+		if err := triage.ValidateOrganizeRule(r); err != nil {
+			return ImportUserDataReport{}, fmt.Errorf("%w: invalid organize rule %q: %v", ErrInvalidBackup, r.Name, err)
 		}
 	}
 	for _, r := range b.AdClean.Rules {
@@ -706,6 +736,74 @@ func ImportUserData(ctx context.Context, metaDB *meta.DB, vaultDir string, b Use
 		}
 	}
 
+	// 4b. Auto-organization rules (legacy backups omitting organize_rules decode as nil and leave local rules untouched).
+	if b.OrganizeRules != nil {
+		existingOrg, oErr := metaDB.ListOrganizeRules(ctx)
+		if oErr != nil {
+			return report, fmt.Errorf("list existing organize rules: %w", oErr)
+		}
+		validColIDs := make(map[string]struct{}, len(colByName))
+		for _, c := range colByName {
+			validColIDs[c.ID] = struct{}{}
+		}
+		keepOrg := make(map[string]bool, len(b.OrganizeRules))
+		for _, r := range b.OrganizeRules {
+			if strings.TrimSpace(r.ID) == "" {
+				continue
+			}
+			if cname := strings.TrimSpace(r.CollectionName); cname != "" {
+				c, ok := colByName[cname]
+				if !ok {
+					ensured, cErr := metaDB.EnsureCollection(ctx, cname)
+					if cErr != nil {
+						return report, fmt.Errorf("ensure collection %q for organize rule %s: %w", cname, r.ID, cErr)
+					}
+					c = ensured
+					colByName[cname] = c
+					validColIDs[c.ID] = struct{}{}
+				}
+				r.CollectionID = c.ID
+			} else if r.CollectionID != "" {
+				if _, ok := validColIDs[r.CollectionID]; !ok {
+					r.CollectionID = ""
+				}
+			}
+			keepOrg[r.ID] = true
+			if err := metaDB.UpsertOrganizeRule(ctx, r); err != nil {
+				return report, fmt.Errorf("upsert organize rule %s: %w", r.ID, err)
+			}
+			report.OrganizeImported++
+		}
+		if normMode == ModeOverwrite {
+			for _, r := range existingOrg {
+				if !keepOrg[r.ID] {
+					if err := metaDB.DeleteOrganizeRule(ctx, r.ID); err != nil && !errors.Is(err, meta.ErrNotFound) {
+						return report, fmt.Errorf("delete stale organize rule %s: %w", r.ID, err)
+					}
+					report.OrganizeRemoved++
+				}
+			}
+		}
+		if vaultDir != "" {
+			allOrg, oErr := metaDB.ListOrganizeRules(ctx)
+			if oErr != nil {
+				return report, fmt.Errorf("reload organize rules: %w", oErr)
+			}
+			nameByColID := make(map[string]string, len(colByName))
+			for _, c := range colByName {
+				nameByColID[c.ID] = c.Name
+			}
+			for i := range allOrg {
+				if allOrg[i].CollectionID != "" {
+					allOrg[i].CollectionName = nameByColID[allOrg[i].CollectionID]
+				}
+			}
+			if err := vault.SyncOrganizeRules(vaultDir, allOrg); err != nil {
+				return report, fmt.Errorf("sync organize_rules.json: %w", err)
+			}
+		}
+	}
+
 	// 5. Ad-cleaning global toggle and rules (builtins toggle Enabled only; unknown builtins skipped).
 	if b.AdClean.DefaultEnabled != nil {
 		if err := metaDB.SetAdCleanDefaultEnabled(ctx, *b.AdClean.DefaultEnabled); err != nil {
@@ -770,7 +868,7 @@ func ImportUserData(ctx context.Context, metaDB *meta.DB, vaultDir string, b Use
 func SanitizeWebUIPrefs(p WebUIPrefs) WebUIPrefs {
 	out := WebUIPrefs{}
 	switch strings.ToLower(strings.TrimSpace(p.Theme)) {
-	case "light", "dark":
+	case "light", "sepia", "dark":
 		out.Theme = strings.ToLower(strings.TrimSpace(p.Theme))
 	}
 	if p.SidebarWidth > 0 {
@@ -784,8 +882,16 @@ func SanitizeWebUIPrefs(p WebUIPrefs) WebUIPrefs {
 		out.SidebarWidth = w
 	}
 	switch strings.ToLower(strings.TrimSpace(p.FontSize)) {
-	case "sm", "md", "lg":
+	case "sm", "md", "lg", "xl":
 		out.FontSize = strings.ToLower(strings.TrimSpace(p.FontSize))
+	}
+	switch strings.ToLower(strings.TrimSpace(p.FontFamily)) {
+	case "sans", "serif":
+		out.FontFamily = strings.ToLower(strings.TrimSpace(p.FontFamily))
+	}
+	switch strings.ToLower(strings.TrimSpace(p.ReaderWidth)) {
+	case "narrow", "standard", "wide", "full":
+		out.ReaderWidth = strings.ToLower(strings.TrimSpace(p.ReaderWidth))
 	}
 	switch strings.ToLower(strings.TrimSpace(p.ListView)) {
 	case "list", "compact", "card":
@@ -889,6 +995,12 @@ func ImportUIPrefs(ctx context.Context, metaDB *meta.DB, vaultDir string, incomi
 		}
 		if incoming.Web.FontSize != "" {
 			cur.Web.FontSize = incoming.Web.FontSize
+		}
+		if incoming.Web.FontFamily != "" {
+			cur.Web.FontFamily = incoming.Web.FontFamily
+		}
+		if incoming.Web.ReaderWidth != "" {
+			cur.Web.ReaderWidth = incoming.Web.ReaderWidth
 		}
 		if incoming.Web.ListView != "" {
 			cur.Web.ListView = incoming.Web.ListView

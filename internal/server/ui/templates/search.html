@@ -6,7 +6,7 @@
     {{if .IncludeLowValue}}<input type="hidden" name="include_low_value" value="1">{{end}}
     <button type="submit" class="btn btn-primary">搜索</button>
     {{if .SearchQ}}
-    <a class="btn btn-sm btn-icon" href="/search" title="清除搜索" aria-label="清除搜索">×</a>
+    <a class="btn btn-sm btn-icon" href="/search" title="清除搜索" aria-label="清除搜索">{{icon "x"}}</a>
     {{end}}
   </form>
   <div class="seg-group" role="group" aria-label="视图模式">
@@ -168,7 +168,7 @@
     <div class="pager-links">
       {{if and .HasPrev (gt .TotalPages 1)}}
       <a class="btn btn-sm" href="{{.FirstPageURL}}">首页</a>
-      <a class="btn btn-sm btn-icon" href="{{.PrevPageURL}}" title="上一页" aria-label="上一页">←</a>
+      <a class="btn btn-sm btn-icon" href="{{.PrevPageURL}}" title="上一页" aria-label="上一页">{{icon "chevron-left"}}</a>
       {{end}}
       {{range .PageItems}}
         {{if .Ellipsis}}
@@ -178,7 +178,7 @@
         {{end}}
       {{end}}
       {{if .HasMore}}
-      <a class="btn btn-sm btn-icon" href="{{.NextURL}}" title="下一页" aria-label="下一页">→</a>
+      <a class="btn btn-sm btn-icon" href="{{.NextURL}}" title="下一页" aria-label="下一页">{{icon "chevron-right"}}</a>
       {{if gt .TotalPages 1}}<a class="btn btn-sm" href="{{.LastPageURL}}">末页</a>{{end}}
       {{end}}
     </div>

@@ -1972,6 +1972,18 @@ func TestQueuePauseAndUIExperienceOptimizations(t *testing.T) {
 		}
 	}
 
+	if strings.Contains(homeBody, "href=\"/static/app.css\"") {
+		t.Fatalf("GET / should version app.css for cache busting")
+	}
+	if !strings.Contains(homeBody, "/static/app.css?v=") || !strings.Contains(homeBody, "/static/app.js?v=") {
+		t.Fatalf("GET / missing versioned static asset links")
+	}
+	for _, want := range []string{`data-open-settings`, `id="settings-modal"`, `data-theme-set="light"`, `data-theme-set="sepia"`, `data-theme-set="dark"`} {
+		if !strings.Contains(homeBody, want) {
+			t.Fatalf("GET / missing unified settings/theme control %s", want)
+		}
+	}
+
 	// Legacy /?view=unread gracefully falls back to 全部归档.
 	legacyRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(legacyRec, httptest.NewRequest(http.MethodGet, "/?view=unread", nil))
@@ -2044,6 +2056,57 @@ func TestQueuePauseAndUIExperienceOptimizations(t *testing.T) {
 		t.Fatalf("POST /jobs/resume status=%d", uiResumeRec.Code)
 	}
 
+	// Per-host pause/resume API & UI endpoints and /jobs card rendering.
+	localSched := queue.NewScheduler(metaDB)
+	if _, err := localSched.Enqueue(ctx, "capture_static", "https://pause-host.example.com/1", "", "", queue.PriorityManual); err != nil {
+		t.Fatalf("enqueue pause-host job: %v", err)
+	}
+	badHostRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(badHostRec, httptest.NewRequest(http.MethodPost, "/api/v1/jobs/pause-host", nil))
+	if badHostRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for missing host on pause-host, got %d body=%s", badHostRec.Code, badHostRec.Body.String())
+	}
+	pauseHostReq := httptest.NewRequest(http.MethodPost, "/api/v1/jobs/pause-host", strings.NewReader(`{"host":"PAUSE-HOST.example.com"}`))
+	pauseHostReq.Header.Set("Content-Type", "application/json")
+	pauseHostRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(pauseHostRec, pauseHostReq)
+	if pauseHostRec.Code != http.StatusOK || !strings.Contains(pauseHostRec.Body.String(), `"paused":true`) || !strings.Contains(pauseHostRec.Body.String(), `"host":"pause-host.example.com"`) {
+		t.Fatalf("POST /api/v1/jobs/pause-host failed: code=%d body=%s", pauseHostRec.Code, pauseHostRec.Body.String())
+	}
+	jobsPausedHostRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(jobsPausedHostRec, httptest.NewRequest(http.MethodGet, "/jobs", nil))
+	jobsPausedHostBody := jobsPausedHostRec.Body.String()
+	for _, want := range []string{"is-paused", "已暂停", "恢复该站", "/jobs/resume-host"} {
+		if !strings.Contains(jobsPausedHostBody, want) {
+			t.Fatalf("/jobs missing %q when host paused", want)
+		}
+	}
+	resumeHostReq := httptest.NewRequest(http.MethodPost, "/api/v1/jobs/resume-host?host=pause-host.example.com", nil)
+	resumeHostRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(resumeHostRec, resumeHostReq)
+	if resumeHostRec.Code != http.StatusOK || !strings.Contains(resumeHostRec.Body.String(), `"paused":false`) {
+		t.Fatalf("POST /api/v1/jobs/resume-host failed: code=%d body=%s", resumeHostRec.Code, resumeHostRec.Body.String())
+	}
+	jobsResumedHostRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(jobsResumedHostRec, httptest.NewRequest(http.MethodGet, "/jobs", nil))
+	if !strings.Contains(jobsResumedHostRec.Body.String(), "暂停该站") || !strings.Contains(jobsResumedHostRec.Body.String(), "/jobs/pause-host") {
+		t.Fatalf("/jobs missing pause-host button after resuming host")
+	}
+	uiPauseHost := httptest.NewRequest(http.MethodPost, "/jobs/pause-host", bytes.NewBufferString("host=pause-host.example.com&return_to=/jobs"))
+	uiPauseHost.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	uiPauseHostRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(uiPauseHostRec, uiPauseHost)
+	if uiPauseHostRec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /jobs/pause-host status=%d", uiPauseHostRec.Code)
+	}
+	uiResumeHost := httptest.NewRequest(http.MethodPost, "/jobs/resume-host", bytes.NewBufferString("host=pause-host.example.com&return_to=/jobs"))
+	uiResumeHost.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	uiResumeHostRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(uiResumeHostRec, uiResumeHost)
+	if uiResumeHostRec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /jobs/resume-host status=%d", uiResumeHostRec.Code)
+	}
+
 	// Verify /discover?batch_id=... renders exact breakdown, default-excluded badge, and data-actionable.
 	batchID := "batch-ui-breakdown"
 	if err := metaDB.InsertDiscoveryCandidates(ctx, batchID, site.ID, []meta.DiscoveryCandidate{
@@ -2065,6 +2128,502 @@ func TestQueuePauseAndUIExperienceOptimizations(t *testing.T) {
 	} {
 		if !strings.Contains(discBody, want) {
 			t.Fatalf("/discover breakdown missing %q", want)
+		}
+	}
+}
+
+func TestTagsAndBatchArticlesAPI(t *testing.T) {
+	srv, metaDB, searchDB, vaultDir := newTestServer(t, "batch-token")
+	ctx := context.Background()
+
+	site, err := metaDB.UpsertSite(ctx, meta.Site{
+		SiteKey: "batch.example.com",
+		Host:    "batch.example.com",
+		Title:   "Batch Blog",
+		BaseURL: "https://batch.example.com",
+		Mode:    "tracked",
+	})
+	if err != nil {
+		t.Fatalf("upsert site: %v", err)
+	}
+	col, err := metaDB.CreateCollection(ctx, "精选架构", "batch test", 1)
+	if err != nil {
+		t.Fatalf("create collection: %v", err)
+	}
+
+	seedArticle := func(hash, title string) meta.Article {
+		relDir := vault.ArticleRelDir("tracked", site.SiteKey, "2026-05-01T00:00:00Z", hash, title)
+		am := vault.ArticleMeta{
+			ID:            meta.NewID(),
+			SiteKey:       site.SiteKey,
+			SiteHost:      site.Host,
+			SiteMode:      "tracked",
+			OriginalURL:   "https://batch.example.com/" + hash,
+			CanonicalURL:  "https://batch.example.com/" + hash,
+			URLHash:       hash,
+			Title:         title,
+			ArchiveStatus: "archived",
+		}
+		if _, err := vault.WriteArticleAtomic(vaultDir, "s-"+hash, relDir, am, "---\ntitle: "+title+"\n---\n\nbody "+hash, "<p>body</p>"); err != nil {
+			t.Fatalf("write article %s: %v", hash, err)
+		}
+		art, err := metaDB.UpsertArticle(ctx, meta.Article{
+			ID:            am.ID,
+			SiteID:        site.ID,
+			OriginalURL:   am.OriginalURL,
+			CanonicalURL:  am.CanonicalURL,
+			URLHash:       hash,
+			Title:         title,
+			ArchiveStatus: "archived",
+			VaultRelPath:  relDir,
+		})
+		if err != nil {
+			t.Fatalf("upsert article %s: %v", hash, err)
+		}
+		_ = searchDB.Upsert(ctx, search.Document{
+			ArticleID: art.ID,
+			SiteHost:  site.Host,
+			Title:     art.Title,
+			BodyText:  "batch body " + hash,
+		})
+		return art
+	}
+
+	a1 := seedArticle("bhash001", "Batch One")
+	a2 := seedArticle("bhash002", "Batch Two")
+
+	doBatch := func(payload string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/articles/batch", strings.NewReader(payload))
+		req.Header.Set("Authorization", "Bearer batch-token")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Empty tags endpoint returns [] rather than null.
+	emptyTagsReq := httptest.NewRequest(http.MethodGet, "/api/v1/tags", nil)
+	emptyTagsReq.Header.Set("Authorization", "Bearer batch-token")
+	emptyTagsRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(emptyTagsRec, emptyTagsReq)
+	if emptyTagsRec.Code != http.StatusOK || !strings.Contains(emptyTagsRec.Body.String(), `"tags":[]`) {
+		t.Fatalf("expected empty tags array, code=%d body=%s", emptyTagsRec.Code, emptyTagsRec.Body.String())
+	}
+
+	// Validation errors.
+	if rec := doBatch(`{"article_ids":[],"action":"star"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty article_ids, got %d", rec.Code)
+	}
+	if rec := doBatch(`{"article_ids":["` + a1.ID + `"],"action":"unknown"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unknown action, got %d", rec.Code)
+	}
+	if rec := doBatch(`{"article_ids":["` + a1.ID + `"],"action":"add_tags","tags":[]}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty tags, got %d", rec.Code)
+	}
+	if rec := doBatch(`{"article_ids":["` + a1.ID + `"],"action":"add_collection","collection_id":"missing-col"}`); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing collection, got %d", rec.Code)
+	}
+
+	// Star + unstar.
+	idsJSON := `["` + a1.ID + `","` + a2.ID + `","` + a1.ID + `"]`
+	if rec := doBatch(`{"article_ids":` + idsJSON + `,"action":"star"}`); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"updated":2`) {
+		t.Fatalf("batch star failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	dm1, err := vault.ReadArticleMeta(vaultDir, a1.VaultRelPath)
+	if err != nil || !dm1.IsStarred {
+		t.Fatalf("expected meta.json starred synced: %+v err=%v", dm1, err)
+	}
+	if rec := doBatch(`{"article_ids":["` + a2.ID + `"],"action":"unstar"}`); rec.Code != http.StatusOK {
+		t.Fatalf("batch unstar failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Triage low + normal lock manual source.
+	if rec := doBatch(`{"article_ids":["` + a1.ID + `"],"action":"triage_low"}`); rec.Code != http.StatusOK {
+		t.Fatalf("batch triage_low failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	gotA1, _ := metaDB.GetArticle(ctx, a1.ID)
+	if gotA1.TriageStatus != "low_value" || gotA1.TriageSource != "manual" {
+		t.Fatalf("expected manual low_value triage, got %+v", gotA1)
+	}
+	if rec := doBatch(`{"article_ids":["` + a1.ID + `"],"action":"triage_normal"}`); rec.Code != http.StatusOK {
+		t.Fatalf("batch triage_normal failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	gotA1, _ = metaDB.GetArticle(ctx, a1.ID)
+	if gotA1.TriageStatus != "normal" || gotA1.TriageSource != "manual" {
+		t.Fatalf("expected manual normal triage, got %+v", gotA1)
+	}
+
+	// Add tags + list tags + remove tags (case-insensitive dedup).
+	if rec := doBatch(`{"article_ids":["` + a1.ID + `","` + a2.ID + `"],"action":"add_tags","tags":["Go","NAS","go"]}`); rec.Code != http.StatusOK {
+		t.Fatalf("batch add_tags failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	tagsReq := httptest.NewRequest(http.MethodGet, "/api/v1/tags", nil)
+	tagsReq.Header.Set("Authorization", "Bearer batch-token")
+	tagsRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(tagsRec, tagsReq)
+	if tagsRec.Code != http.StatusOK || !strings.Contains(tagsRec.Body.String(), `"name":"Go"`) || !strings.Contains(tagsRec.Body.String(), `"article_count":2`) {
+		t.Fatalf("unexpected GET /api/v1/tags: code=%d body=%s", tagsRec.Code, tagsRec.Body.String())
+	}
+	dm1, _ = vault.ReadArticleMeta(vaultDir, a1.VaultRelPath)
+	if len(dm1.Tags) != 2 {
+		t.Fatalf("expected 2 synced tags in meta.json, got %+v", dm1.Tags)
+	}
+	if rec := doBatch(`{"article_ids":["` + a1.ID + `"],"action":"remove_tags","tags":["nas"]}`); rec.Code != http.StatusOK {
+		t.Fatalf("batch remove_tags failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	gotA1, _ = metaDB.GetArticle(ctx, a1.ID)
+	if len(gotA1.Tags) != 1 || gotA1.Tags[0] != "Go" {
+		t.Fatalf("expected only Go tag left, got %+v", gotA1.Tags)
+	}
+
+	// Add & remove collection (synced to meta.json).
+	if rec := doBatch(`{"article_ids":["` + a1.ID + `","` + a2.ID + `"],"action":"add_collection","collection_id":"` + col.ID + `"}`); rec.Code != http.StatusOK {
+		t.Fatalf("batch add_collection failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	dm1, _ = vault.ReadArticleMeta(vaultDir, a1.VaultRelPath)
+	if len(dm1.Collections) != 1 || dm1.Collections[0] != col.Name {
+		t.Fatalf("expected collection synced in meta.json, got %+v", dm1.Collections)
+	}
+	if rec := doBatch(`{"article_ids":["` + a1.ID + `"],"action":"remove_collection","collection_id":"` + col.ID + `"}`); rec.Code != http.StatusOK {
+		t.Fatalf("batch remove_collection failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	dm1, _ = vault.ReadArticleMeta(vaultDir, a1.VaultRelPath)
+	if len(dm1.Collections) != 0 {
+		t.Fatalf("expected collection removed from meta.json, got %+v", dm1.Collections)
+	}
+
+	// Partial failure reports succeeded_ids and stable redacted error without leaking internals.
+	partialRec := doBatch(`{"article_ids":["` + a1.ID + `","nonexistent-id"],"action":"star"}`)
+	if partialRec.Code != http.StatusOK ||
+		!strings.Contains(partialRec.Body.String(), `"updated":1`) ||
+		!strings.Contains(partialRec.Body.String(), `"failed":1`) ||
+		!strings.Contains(partialRec.Body.String(), `"succeeded_ids":["`+a1.ID+`"]`) ||
+		!strings.Contains(partialRec.Body.String(), `nonexistent-id: article not found`) {
+		t.Fatalf("unexpected partial batch response: code=%d body=%s", partialRec.Code, partialRec.Body.String())
+	}
+
+	// Delete removes DB row, FTS entry, and vault directory.
+	if rec := doBatch(`{"article_ids":["` + a2.ID + `"],"action":"delete"}`); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"updated":1`) {
+		t.Fatalf("batch delete failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if _, err := metaDB.GetArticle(ctx, a2.ID); err == nil {
+		t.Fatal("expected deleted article removed from metaDB")
+	}
+	if _, err := os.Stat(filepath.Join(vaultDir, filepath.FromSlash(a2.VaultRelPath))); !os.IsNotExist(err) {
+		t.Fatalf("expected deleted article dir removed from vault, err=%v", err)
+	}
+	hits, err := searchDB.QueryIDs(ctx, "bhash002", "", 10)
+	if err != nil || len(hits) != 0 {
+		t.Fatalf("expected deleted article removed from FTS, hits=%+v err=%v", hits, err)
+	}
+}
+
+func TestArticleHighlightsAPIAndReader2UI(t *testing.T) {
+	srv, metaDB, _, vaultDir := newTestServer(t, "hl-token")
+	ctx := context.Background()
+
+	site, err := metaDB.UpsertSite(ctx, meta.Site{
+		SiteKey: "reader.example.com",
+		Host:    "reader.example.com",
+		Title:   "Reader Blog",
+		BaseURL: "https://reader.example.com",
+		Mode:    "tracked",
+	})
+	if err != nil {
+		t.Fatalf("upsert site: %v", err)
+	}
+	relDir := vault.ArticleRelDir("tracked", site.SiteKey, "2026-10-01T00:00:00Z", "rdhash01", "Deep Note Essay")
+	am := vault.ArticleMeta{
+		ID:            meta.NewID(),
+		SiteKey:       site.SiteKey,
+		SiteHost:      site.Host,
+		SiteMode:      "tracked",
+		OriginalURL:   "https://reader.example.com/deep",
+		CanonicalURL:  "https://reader.example.com/deep",
+		URLHash:       "rdhash01",
+		Title:         "Deep Note Essay",
+		ArchiveStatus: "archived",
+		OriginStatus:  "dead_404",
+	}
+	if _, err := vault.WriteArticleAtomic(vaultDir, "s-rd", relDir, am, "---\ntitle: Deep Note Essay\n---\n\n## Section One\n\nOffline reading deserves great typography.\n", "<article><p>Offline reading deserves great typography.</p></article>"); err != nil {
+		t.Fatalf("write article: %v", err)
+	}
+	art, err := metaDB.UpsertArticle(ctx, meta.Article{
+		ID:            am.ID,
+		SiteID:        site.ID,
+		OriginalURL:   am.OriginalURL,
+		CanonicalURL:  am.CanonicalURL,
+		URLHash:       am.URLHash,
+		Title:         am.Title,
+		WordCount:     800,
+		ArchiveStatus: "archived",
+		OriginStatus:  "dead_404",
+		VaultRelPath:  relDir,
+	})
+	if err != nil {
+		t.Fatalf("upsert article: %v", err)
+	}
+
+	req := func(method, path, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer hl-token")
+		if body != "" {
+			r.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, r)
+		return rec
+	}
+
+	// Empty list returns [].
+	listRec := req(http.MethodGet, "/api/v1/articles/"+art.ID+"/highlights", "")
+	if listRec.Code != http.StatusOK || !strings.Contains(listRec.Body.String(), `"highlights":[]`) {
+		t.Fatalf("unexpected empty highlights list: code=%d body=%s", listRec.Code, listRec.Body.String())
+	}
+
+	// Validation errors.
+	if r := req(http.MethodPost, "/api/v1/articles/"+art.ID+"/highlights", `{"quote":""}`); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty quote, got %d", r.Code)
+	}
+	if r := req(http.MethodPost, "/api/v1/articles/missing-art/highlights", `{"quote":"abc"}`); r.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing article, got %d", r.Code)
+	}
+
+	// Create highlight syncs meta.json.
+	createRec := req(http.MethodPost, "/api/v1/articles/"+art.ID+"/highlights", `{"quote":"great typography","prefix":"deserves ","suffix":".","color":"teal","note":"排版重点"}`)
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("create highlight failed: code=%d body=%s", createRec.Code, createRec.Body.String())
+	}
+	var created meta.ArticleHighlight
+	if err := json.Unmarshal(createRec.Body.Bytes(), &created); err != nil || created.ID == "" {
+		t.Fatalf("decode created highlight failed: %v body=%s", err, createRec.Body.String())
+	}
+	dm, err := vault.ReadArticleMeta(vaultDir, relDir)
+	if err != nil || len(dm.Highlights) != 1 || dm.Highlights[0].Note != "排版重点" {
+		t.Fatalf("meta.json not synced after highlight create: %+v err=%v", dm.Highlights, err)
+	}
+
+	// Update highlight syncs meta.json.
+	patchRec := req(http.MethodPatch, "/api/v1/articles/"+art.ID+"/highlights/"+created.ID, `{"color":"rose","note":"修改后批注"}`)
+	if patchRec.Code != http.StatusOK || !strings.Contains(patchRec.Body.String(), `"color":"rose"`) {
+		t.Fatalf("patch highlight failed: code=%d body=%s", patchRec.Code, patchRec.Body.String())
+	}
+	dm, _ = vault.ReadArticleMeta(vaultDir, relDir)
+	if len(dm.Highlights) != 1 || dm.Highlights[0].Color != "rose" || dm.Highlights[0].Note != "修改后批注" {
+		t.Fatalf("meta.json not synced after highlight patch: %+v", dm.Highlights)
+	}
+
+	// Render Reader 2.0 article page and verify key elements.
+	uiReq := httptest.NewRequest(http.MethodGet, "/articles/"+art.PublicID(), nil)
+	uiReq.Header.Set("Authorization", "Bearer hl-token")
+	uiRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(uiRec, uiReq)
+	uiBody := uiRec.Body.String()
+	for _, want := range []string{
+		`id="reader-context"`,
+		`id="focus-mode-btn"`,
+		`class="dropdown reader-aa-dropdown"`,
+		`data-font-family="serif"`,
+		`data-reader-width="wide"`,
+		`class="rescue-banner"`,
+		`id="reader-tab-toc"`,
+		`id="reader-tab-notes"`,
+		`id="reader-note-textarea"`,
+		`id="selection-popover"`,
+		`id="read-resume-bar"`,
+		`data-ajax-watch="` + art.ID + `"`,
+		`约 2 分钟`,
+	} {
+		if !strings.Contains(uiBody, want) {
+			t.Fatalf("Reader 2.0 page missing %q", want)
+		}
+	}
+
+	// Delete highlight removes it from DB and meta.json.
+	delRec := req(http.MethodDelete, "/api/v1/articles/"+art.ID+"/highlights/"+created.ID, "")
+	if delRec.Code != http.StatusNoContent {
+		t.Fatalf("delete highlight failed: code=%d body=%s", delRec.Code, delRec.Body.String())
+	}
+	dm, _ = vault.ReadArticleMeta(vaultDir, relDir)
+	if len(dm.Highlights) != 0 {
+		t.Fatalf("expected meta.json highlights cleared after delete, got %+v", dm.Highlights)
+	}
+}
+
+func TestP3OrganizeTagGovernanceManageTabsAndRecentActivity(t *testing.T) {
+	srv, metaDB, _, vaultDir := newTestServer(t, "p3-token")
+	ctx := context.Background()
+	site, _ := metaDB.UpsertSite(ctx, meta.Site{SiteKey: "p3.example.com", Host: "p3.example.com", Title: "P3 Blog", BaseURL: "https://p3.example.com", Mode: "tracked"})
+	rel := vault.ArticleRelDir("tracked", site.SiteKey, "2026-12-20T00:00:00Z", "p3a", "Go Architecture")
+	am := vault.ArticleMeta{ID: meta.NewID(), SiteKey: site.SiteKey, SiteHost: site.Host, SiteMode: "tracked", OriginalURL: "https://p3.example.com/1", CanonicalURL: "https://p3.example.com/1", URLHash: "p3a", Title: "Go Architecture", ArchiveStatus: "archived"}
+	if _, err := vault.WriteArticleAtomic(vaultDir, "p3a", rel, am, "---\ntitle: Go Architecture\n---\n\nGo content.\n", "<p>Go content.</p>"); err != nil {
+		t.Fatalf("write article: %v", err)
+	}
+	now := meta.NowRFC3339()
+	art, _ := metaDB.UpsertArticle(ctx, meta.Article{
+		ID: am.ID, SiteID: site.ID, OriginalURL: am.OriginalURL, CanonicalURL: am.CanonicalURL, URLHash: am.URLHash,
+		Title: am.Title, WordCount: 600, ArchiveStatus: "archived", VaultRelPath: rel, ArchivedAt: now,
+	})
+	if _, err := metaDB.CreateArticleHighlight(ctx, art.ID, meta.ArticleHighlight{Quote: "Go content", Color: "yellow"}); err != nil {
+		t.Fatalf("create highlight: %v", err)
+	}
+
+	apiReq := func(method, path, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer p3-token")
+		if body != "" {
+			r.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, r)
+		return rec
+	}
+
+	// Create organize rule via API and verify vault sync.
+	cr := apiReq(http.MethodPost, "/api/v1/organize/rules", `{"name":"Go Rule","conditions":[{"field":"title","operator":"contains","value":"Go"}],"add_tags":["golang"],"mark_starred":true}`)
+	if cr.Code != http.StatusCreated {
+		t.Fatalf("create organize rule failed: %d %s", cr.Code, cr.Body.String())
+	}
+	var created meta.OrganizeRule
+	_ = json.Unmarshal(cr.Body.Bytes(), &created)
+	if _, err := os.Stat(filepath.Join(vaultDir, "organize_rules.json")); err != nil {
+		t.Fatalf("expected organize_rules.json synced: %v", err)
+	}
+
+	// Apply rescan via API.
+	rs := apiReq(http.MethodPost, "/api/v1/organize/rescan", `{"dry_run":false}`)
+	if rs.Code != http.StatusOK || !strings.Contains(rs.Body.String(), `"changed":1`) {
+		t.Fatalf("organize rescan failed: %d %s", rs.Code, rs.Body.String())
+	}
+
+	// Rename tag via API and confirm meta.json updated.
+	rn := apiReq(http.MethodPost, "/api/v1/tags/rename", `{"from":"golang","to":"Go"}`)
+	if rn.Code != http.StatusOK || !strings.Contains(rn.Body.String(), `"affected_articles":1`) {
+		t.Fatalf("rename tag failed: %d %s", rn.Code, rn.Body.String())
+	}
+	dm, _ := vault.ReadArticleMeta(vaultDir, rel)
+	if len(dm.Tags) != 1 || dm.Tags[0] != "Go" || !dm.IsStarred {
+		t.Fatalf("meta.json not synced after organize+rename: %+v", dm)
+	}
+
+	// Delete tag via API.
+	dt := apiReq(http.MethodDelete, "/api/v1/tags/Go", "")
+	if dt.Code != http.StatusOK || !strings.Contains(dt.Body.String(), `"affected_articles":1`) {
+		t.Fatalf("delete tag failed: %d %s", dt.Code, dt.Body.String())
+	}
+
+	// Delete organize rule via API.
+	if dr := apiReq(http.MethodDelete, "/api/v1/organize/rules/"+created.ID, ""); dr.Code != http.StatusNoContent {
+		t.Fatalf("delete organize rule failed: %d %s", dr.Code, dr.Body.String())
+	}
+
+	// Verify 5-Tab /manage renders all tabs and recent_activity view renders subtabs + highlight badge.
+	mReq := httptest.NewRequest(http.MethodGet, "/manage?tab=rules", nil)
+	mReq.Header.Set("Authorization", "Bearer p3-token")
+	mRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(mRec, mReq)
+	mBody := mRec.Body.String()
+	for _, want := range []string{`data-manage-tab="sites"`, `data-manage-tab="collections"`, `data-manage-tab="tags"`, `data-manage-tab="rules"`, `data-manage-tab="adclean"`, `id="organize-dryrun-btn"`, `id="manage-tag-filter"`} {
+		if !strings.Contains(mBody, want) {
+			t.Fatalf("/manage missing %q", want)
+		}
+	}
+
+	raReq := httptest.NewRequest(http.MethodGet, "/?view=recent_activity", nil)
+	raReq.Header.Set("Authorization", "Bearer p3-token")
+	raRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(raRec, raReq)
+	raBody := raRec.Body.String()
+	for _, want := range []string{`class="activity-subtabs"`, `近 7 天动态`, `正文有变更`, `笔记与摘录`, `1 摘录`} {
+		if !strings.Contains(raBody, want) {
+			t.Fatalf("recent_activity missing %q", want)
+		}
+	}
+}
+
+func TestP4HighlightsHubExportAndStats(t *testing.T) {
+	srv, metaDB, _, _ := newTestServer(t, "p4-token")
+	ctx := context.Background()
+
+	site, _ := metaDB.UpsertSite(ctx, meta.Site{SiteKey: "hub.example.com", Host: "hub.example.com", Title: "Hub Blog", BaseURL: "https://hub.example.com", Mode: "tracked"})
+	art, _ := metaDB.UpsertArticle(ctx, meta.Article{
+		ID: meta.NewID(), SiteID: site.ID, OriginalURL: "https://hub.example.com/p1", CanonicalURL: "https://hub.example.com/p1",
+		URLHash: "hubp1", Title: "Offline First Notes", WordCount: 950, UserNote: "Summary line",
+		ArchiveStatus: "archived", PublishedAt: "2026-11-10T00:00:00Z",
+	})
+	_, _ = metaDB.CreateArticleHighlight(ctx, art.ID, meta.ArticleHighlight{Quote: "Quote One", Color: "teal", Note: "Note One"})
+	_, _ = metaDB.CreateArticleHighlight(ctx, art.ID, meta.ArticleHighlight{Quote: "Quote Two", Color: "yellow"})
+	_, _ = metaDB.CreateArticleHighlight(ctx, art.ID, meta.ArticleHighlight{Quote: "Quote Three", Color: "rose"})
+
+	req := func(path string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, path, nil)
+		r.Header.Set("Authorization", "Bearer p4-token")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, r)
+		return rec
+	}
+
+	// API list + random + invalid color.
+	if rec := req("/api/v1/highlights?color=teal&has_note=1"); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"Quote One"`) || strings.Contains(rec.Body.String(), `"Quote Two"`) {
+		t.Fatalf("GET /api/v1/highlights filtered unexpected: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := req("/api/v1/highlights?random=2"); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"items"`) {
+		t.Fatalf("GET /api/v1/highlights?random=2 unexpected: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := req("/api/v1/highlights?color=invalid"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid color, got %d", rec.Code)
+	}
+
+	// Markdown export.
+	expRec := req("/api/v1/highlights/export?color=teal")
+	if expRec.Code != http.StatusOK || !strings.Contains(expRec.Header().Get("Content-Disposition"), "yunge-highlights.md") {
+		t.Fatalf("export highlights failed: code=%d cd=%q", expRec.Code, expRec.Header().Get("Content-Disposition"))
+	}
+	expBody := expRec.Body.String()
+	for _, want := range []string{"# 芸阁 · 摘录与笔记汇编", "## Offline First Notes", "> Quote One", "- 批注：Note One", "Summary line"} {
+		if !strings.Contains(expBody, want) {
+			t.Fatalf("export markdown missing %q:\n%s", want, expBody)
+		}
+	}
+
+	// Export sanitizes unsafe URL schemes and collapses title newlines.
+	unsafeArt, _ := metaDB.UpsertArticle(ctx, meta.Article{
+		ID: meta.NewID(), SiteID: site.ID, OriginalURL: "javascript:alert(1)", CanonicalURL: "javascript:alert(1)",
+		URLHash: "hubjs", Title: "Line1\nInjected", ArchiveStatus: "archived",
+	})
+	_, _ = metaDB.CreateArticleHighlight(ctx, unsafeArt.ID, meta.ArticleHighlight{Quote: "Safe quote", Color: "yellow"})
+	safeExp := req("/api/v1/highlights/export?color=yellow")
+	safeBody := safeExp.Body.String()
+	if strings.Contains(safeBody, "javascript:") || strings.Contains(safeBody, "Line1\nInjected") {
+		t.Fatalf("export markdown leaked unsafe URL or newline injection:\n%s", safeBody)
+	}
+
+	// Stats API.
+	stRec := req("/api/v1/stats")
+	if stRec.Code != http.StatusOK || !strings.Contains(stRec.Body.String(), `"total_highlights":4`) {
+		t.Fatalf("GET /api/v1/stats unexpected: code=%d body=%s", stRec.Code, stRec.Body.String())
+	}
+
+	// UI /highlights hub and /manage?tab=stats.
+	hlUI := req("/highlights")
+	if hlUI.Code != http.StatusOK {
+		t.Fatalf("GET /highlights status=%d", hlUI.Code)
+	}
+	hlBody := hlUI.Body.String()
+	for _, want := range []string{`id="hl-review-card"`, `id="hl-review-refresh"`, `id="global-highlights-list"`, `href="/api/v1/highlights/export"`, `#hl-`, `Quote One`} {
+		if !strings.Contains(hlBody, want) {
+			t.Fatalf("/highlights missing %q", want)
+		}
+	}
+
+	statsUI := req("/manage?tab=stats")
+	if statsUI.Code != http.StatusOK {
+		t.Fatalf("GET /manage?tab=stats status=%d", statsUI.Code)
+	}
+	statsBody := statsUI.Body.String()
+	for _, want := range []string{`data-manage-tab="stats"`, `data-manage-panel="stats"`, `归档总量`, `去重媒体存储`, `Hub Blog`} {
+		if !strings.Contains(statsBody, want) {
+			t.Fatalf("/manage?tab=stats missing %q", want)
 		}
 	}
 }

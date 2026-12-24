@@ -80,21 +80,25 @@ func ValidateRule(r meta.TriageRule) error {
 	if strings.TrimSpace(r.Name) == "" {
 		return fmt.Errorf("rule name is required")
 	}
-	if scope := strings.TrimSpace(r.ScopeHost); scope != "" {
+	if r.Action != "" && r.Action != "mark_low_value" {
+		return fmt.Errorf("unsupported action %q", r.Action)
+	}
+	return validateConditions(r.ScopeHost, r.MatchMode, r.Conditions)
+}
+
+func validateConditions(scopeHost, matchMode string, conds []meta.TriageCondition) error {
+	if scope := strings.TrimSpace(scopeHost); scope != "" {
 		if strings.Contains(scope, "://") || strings.ContainsAny(scope, "/ \t?#") {
 			return fmt.Errorf("scope_host must be a bare hostname such as example.com")
 		}
 	}
-	if r.MatchMode != "" && r.MatchMode != "any" && r.MatchMode != "all" {
-		return fmt.Errorf("invalid match_mode %q (expected any or all)", r.MatchMode)
+	if matchMode != "" && matchMode != "any" && matchMode != "all" {
+		return fmt.Errorf("invalid match_mode %q (expected any or all)", matchMode)
 	}
-	if r.Action != "" && r.Action != "mark_low_value" {
-		return fmt.Errorf("unsupported action %q", r.Action)
-	}
-	if len(r.Conditions) == 0 {
+	if len(conds) == 0 {
 		return fmt.Errorf("at least one condition is required")
 	}
-	for i, c := range r.Conditions {
+	for i, c := range conds {
 		field := strings.ToLower(strings.TrimSpace(c.Field))
 		op := strings.ToLower(strings.TrimSpace(c.Operator))
 		val := strings.TrimSpace(c.Value)

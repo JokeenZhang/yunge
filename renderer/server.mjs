@@ -46,7 +46,9 @@ function scheduleIdleClose() {
         console.warn("[yunge-renderer] close idle chromium failed:", err instanceof Error ? err.message : String(err));
       }
     });
-    activeLock = closing.catch(() => {});
+    activeLock = closing.catch((err) => {
+      console.warn("[yunge-renderer] idle close lock error:", err instanceof Error ? err.message : String(err));
+    });
   }, IDLE_CLOSE_MS);
   if (typeof idleTimer.unref === "function") {
     idleTimer.unref();
@@ -309,11 +311,13 @@ const server = http.createServer(async (req, res) => {
 
     // Serialize render execution on the single Chromium instance to bound peak RAM.
     const run = activeLock.then(() => renderPage(parsed));
+    // intentional: keep activeLock chain resolved; error is handled by await run below
     activeLock = run.catch(() => {});
     try {
       const result = await run;
       sendJSON(res, 200, result);
     } catch (err) {
+      console.warn("[yunge-renderer] render failed:", err instanceof Error ? err.message : String(err));
       sendJSON(res, 500, { error: err instanceof Error ? err.message : String(err) });
     }
   });

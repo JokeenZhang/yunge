@@ -211,6 +211,7 @@ func (d *DB) ResetAll(ctx context.Context) error {
 	defer func() { _ = tx.Rollback() }()
 
 	stmts := []string{
+		`DELETE FROM article_highlights`,
 		`DELETE FROM article_tags`,
 		`DELETE FROM tags`,
 		`DELETE FROM article_revision_blobs`,
@@ -223,9 +224,11 @@ func (d *DB) ResetAll(ctx context.Context) error {
 		`DELETE FROM discovery_candidates`,
 		`DELETE FROM crawl_jobs`,
 		`DELETE FROM host_rate_limits`,
+		`DELETE FROM paused_hosts`,
 		`DELETE FROM articles`,
 		`DELETE FROM sites`,
 		`DELETE FROM site_groups`,
+		`DELETE FROM organize_rules`,
 		`DELETE FROM triage_rules`,
 		`DELETE FROM ad_clean_rules`,
 	}

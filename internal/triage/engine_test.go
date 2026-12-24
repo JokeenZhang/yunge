@@ -299,3 +299,96 @@ func TestRescanLibraryManualLockAndAutoRestore(t *testing.T) {
 		t.Fatalf("meta.json not synced on auto restore: %+v err=%v", amDisk, err)
 	}
 }
+
+func TestOrganizeRuleValidationEvaluationAndRescan(t *testing.T) {
+	// Validation: requires at least one action.
+	if err := ValidateOrganizeRule(meta.OrganizeRule{
+		Name:       "NoAction",
+		Conditions: []meta.TriageCondition{{Field: "title", Operator: "contains", Value: "Go"}},
+	}); err == nil {
+		t.Fatal("expected validation error when no action is set")
+	}
+
+	// Evaluation merges all matching rules additively.
+	rules := []meta.OrganizeRule{
+		{
+			ID: "r1", Name: "Go Rule", Enabled: true, Priority: 10, MatchMode: "any",
+			Conditions:   []meta.TriageCondition{{Field: "title", Operator: "contains", Value: "Go"}},
+			AddTags:      []string{"Go", "后端"},
+			CollectionID: "col-a",
+		},
+		{
+			ID: "r2", Name: "Deep Rule", Enabled: true, Priority: 20, MatchMode: "any",
+			Conditions:   []meta.TriageCondition{{Field: "word_count", Operator: "gt", Value: "500"}},
+			AddTags:      []string{"go", "长文"},
+			CollectionID: "col-b",
+			MarkStarred:  true,
+		},
+		{
+			ID: "r3", Name: "Disabled", Enabled: false, Priority: 5, MatchMode: "any",
+			Conditions: []meta.TriageCondition{{Field: "title", Operator: "contains", Value: "Go"}},
+			AddTags:    []string{"Ignored"},
+		},
+	}
+	match, ok := EvaluateOrganize(rules, Input{Title: "Go Runtime Deep Dive", WordCount: 1200})
+	if !ok || !match.MarkStarred || len(match.AddTags) != 3 || len(match.CollectionIDs) != 2 {
+		t.Fatalf("unexpected merged match: ok=%v match=%+v", ok, match)
+	}
+
+	// RescanOrganizeLibrary: dry-run makes no writes; apply adds tags/valid collection/star and skips missing collection.
+	ctx := context.Background()
+	dir := t.TempDir()
+	vaultDir := filepath.Join(dir, "vault")
+	metaDB, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+
+	col, err := metaDB.CreateCollection(ctx, "Go 精选", "", 0)
+	if err != nil {
+		t.Fatalf("create collection: %v", err)
+	}
+	site, _ := metaDB.UpsertSite(ctx, meta.Site{SiteKey: "org.example.com", Host: "org.example.com", Title: "Org", BaseURL: "https://org.example.com", Mode: "tracked"})
+	rel := vault.ArticleRelDir("tracked", site.SiteKey, "2026-12-01T00:00:00Z", "org1", "Go Article")
+	id := meta.NewID()
+	am := vault.ArticleMeta{ID: id, SiteKey: site.SiteKey, SiteHost: site.Host, SiteMode: "tracked", OriginalURL: "https://org.example.com/1", CanonicalURL: "https://org.example.com/1", URLHash: "org1", Title: "Go Article", ArchiveStatus: "archived"}
+	if _, err := vault.WriteArticleAtomic(vaultDir, "org1", rel, am, "---\ntitle: Go Article\n---\n\nRust and Go.\n", "<p>Rust and Go.</p>"); err != nil {
+		t.Fatalf("write article: %v", err)
+	}
+	if _, err := metaDB.UpsertArticle(ctx, meta.Article{ID: id, SiteID: site.ID, OriginalURL: am.OriginalURL, CanonicalURL: am.CanonicalURL, URLHash: "org1", Title: am.Title, WordCount: 800, ArchiveStatus: "archived", VaultRelPath: rel}); err != nil {
+		t.Fatalf("upsert article: %v", err)
+	}
+	_, _ = metaDB.CreateOrganizeRule(ctx, meta.OrganizeRule{
+		Name: "Valid Col", Enabled: true, Priority: 10, MatchMode: "any",
+		Conditions: []meta.TriageCondition{{Field: "title", Operator: "contains", Value: "Go"}},
+		AddTags: []string{"Go"}, CollectionID: col.ID, MarkStarred: true,
+	})
+	_, _ = metaDB.CreateOrganizeRule(ctx, meta.OrganizeRule{
+		Name: "Missing Col", Enabled: true, Priority: 20, MatchMode: "any",
+		Conditions: []meta.TriageCondition{{Field: "body", Operator: "contains", Value: "Rust"}},
+		AddTags: []string{"Rust"}, CollectionID: "deleted-col-id",
+	})
+
+	dry, err := RescanOrganizeLibrary(ctx, metaDB, vaultDir, true, nil)
+	if err != nil || dry.Changed != 1 || dry.TagsAdded != 2 || dry.CollectionsAdded != 1 || dry.StarredCount != 1 {
+		t.Fatalf("unexpected dry-run result: %+v err=%v", dry, err)
+	}
+	before, _ := metaDB.GetArticle(ctx, id)
+	if before.IsStarred || len(before.Tags) != 0 {
+		t.Fatalf("dry-run mutated article: %+v", before)
+	}
+
+	applied, err := RescanOrganizeLibrary(ctx, metaDB, vaultDir, false, nil)
+	if err != nil || applied.Changed != 1 {
+		t.Fatalf("unexpected apply result: %+v err=%v", applied, err)
+	}
+	after, _ := metaDB.GetArticle(ctx, id)
+	if !after.IsStarred || len(after.Tags) != 2 || len(after.CollectionIDs) != 1 || after.CollectionIDs[0] != col.ID {
+		t.Fatalf("unexpected article after apply: %+v", after)
+	}
+	diskMeta, err := vault.ReadArticleMeta(vaultDir, rel)
+	if err != nil || !diskMeta.IsStarred || len(diskMeta.Tags) != 2 || len(diskMeta.Collections) != 1 {
+		t.Fatalf("meta.json not synced after organize rescan: %+v err=%v", diskMeta, err)
+	}
+}

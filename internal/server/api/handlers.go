@@ -794,8 +794,13 @@ func (h *Handler) UpdateArticle(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "article not found")
 		return
 	}
-	if err != nil {
+	if errors.Is(err, meta.ErrInvalidInput) {
 		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err != nil {
+		h.logger.Error("update article failed", "article_id", id, "err", err)
+		writeError(w, http.StatusInternalServerError, "failed updating article")
 		return
 	}
 	if err := vault.SyncArticleMeta(h.vaultDir, updated); err != nil {
@@ -807,6 +812,148 @@ func (h *Handler) UpdateArticle(w http.ResponseWriter, r *http.Request) {
 		h.notifyFTS()
 	}
 	writeJSON(w, http.StatusOK, updated)
+}
+
+// ListArticleHighlights handles GET /api/v1/articles/{id}/highlights.
+func (h *Handler) ListArticleHighlights(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	art, err := h.metaDB.GetArticle(r.Context(), id)
+	if errors.Is(err, meta.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "article not found")
+		return
+	}
+	if err != nil {
+		h.logger.Error("list highlights: load article failed", "article_id", id, "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to fetch article")
+		return
+	}
+	list := art.Highlights
+	if list == nil {
+		list = []meta.ArticleHighlight{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"highlights": list})
+}
+
+// CreateArticleHighlight handles POST /api/v1/articles/{id}/highlights with Storage-First sync.
+func (h *Handler) CreateArticleHighlight(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		Quote  string `json:"quote"`
+		Prefix string `json:"prefix"`
+		Suffix string `json:"suffix"`
+		Color  string `json:"color"`
+		Note   string `json:"note"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	hl, err := h.metaDB.CreateArticleHighlight(r.Context(), id, meta.ArticleHighlight{
+		Quote:  req.Quote,
+		Prefix: req.Prefix,
+		Suffix: req.Suffix,
+		Color:  req.Color,
+		Note:   req.Note,
+	})
+	if errors.Is(err, meta.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "article not found")
+		return
+	}
+	if errors.Is(err, meta.ErrInvalidInput) {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err != nil {
+		h.logger.Error("create highlight failed", "article_id", id, "err", err)
+		writeError(w, http.StatusInternalServerError, "failed creating highlight")
+		return
+	}
+	h.notifyFTS()
+	updated, gErr := h.metaDB.GetArticle(r.Context(), hl.ArticleID)
+	if gErr != nil {
+		h.logger.Error("create highlight: reload article failed", "article_id", hl.ArticleID, "err", gErr)
+		writeError(w, http.StatusInternalServerError, "created highlight but failed reloading article")
+		return
+	}
+	if sErr := vault.SyncArticleMeta(h.vaultDir, updated); sErr != nil {
+		h.logger.Error("create highlight: sync meta.json failed", "article_id", hl.ArticleID, "err", sErr)
+		writeError(w, http.StatusInternalServerError, "created highlight in database but failed syncing meta.json")
+		return
+	}
+	h.logger.Info("article highlight created", "article_id", hl.ArticleID, "highlight_id", hl.ID, "color", hl.Color)
+	writeJSON(w, http.StatusCreated, hl)
+}
+
+// UpdateArticleHighlight handles PATCH /api/v1/articles/{id}/highlights/{hl_id} with Storage-First sync.
+func (h *Handler) UpdateArticleHighlight(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	hlID := r.PathValue("hl_id")
+	var req struct {
+		Color *string `json:"color"`
+		Note  *string `json:"note"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	hl, err := h.metaDB.UpdateArticleHighlight(r.Context(), id, hlID, meta.HighlightPatch{
+		Color: req.Color,
+		Note:  req.Note,
+	})
+	if errors.Is(err, meta.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "highlight not found")
+		return
+	}
+	if errors.Is(err, meta.ErrInvalidInput) {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err != nil {
+		h.logger.Error("update highlight failed", "article_id", id, "highlight_id", hlID, "err", err)
+		writeError(w, http.StatusInternalServerError, "failed updating highlight")
+		return
+	}
+	h.notifyFTS()
+	updated, gErr := h.metaDB.GetArticle(r.Context(), hl.ArticleID)
+	if gErr != nil {
+		h.logger.Error("update highlight: reload article failed", "article_id", hl.ArticleID, "err", gErr)
+		writeError(w, http.StatusInternalServerError, "updated highlight but failed reloading article")
+		return
+	}
+	if sErr := vault.SyncArticleMeta(h.vaultDir, updated); sErr != nil {
+		h.logger.Error("update highlight: sync meta.json failed", "article_id", hl.ArticleID, "err", sErr)
+		writeError(w, http.StatusInternalServerError, "updated highlight in database but failed syncing meta.json")
+		return
+	}
+	writeJSON(w, http.StatusOK, hl)
+}
+
+// DeleteArticleHighlight handles DELETE /api/v1/articles/{id}/highlights/{hl_id} with Storage-First sync.
+func (h *Handler) DeleteArticleHighlight(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	hlID := r.PathValue("hl_id")
+	if err := h.metaDB.DeleteArticleHighlight(r.Context(), id, hlID); errors.Is(err, meta.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "highlight not found")
+		return
+	} else if err != nil {
+		h.logger.Error("delete highlight failed", "article_id", id, "highlight_id", hlID, "err", err)
+		writeError(w, http.StatusInternalServerError, "failed deleting highlight")
+		return
+	}
+	h.notifyFTS()
+	updated, gErr := h.metaDB.GetArticle(r.Context(), id)
+	if gErr != nil {
+		h.logger.Error("delete highlight: reload article failed", "article_id", id, "err", gErr)
+		writeError(w, http.StatusInternalServerError, "deleted highlight but failed reloading article")
+		return
+	}
+	if sErr := vault.SyncArticleMeta(h.vaultDir, updated); sErr != nil {
+		h.logger.Error("delete highlight: sync meta.json failed", "article_id", updated.ID, "err", sErr)
+		writeError(w, http.StatusInternalServerError, "deleted highlight in database but failed syncing meta.json")
+		return
+	}
+	h.logger.Info("article highlight deleted", "article_id", updated.ID, "highlight_id", hlID)
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // DeleteArticle handles DELETE /api/v1/articles/{id}, removing DB row, FTS entry, and hot vault directory.
@@ -1414,6 +1561,239 @@ func (h *Handler) syncTriageRulesVault(ctx context.Context) error {
 	return triage.SyncTriageRulesFromDB(ctx, h.metaDB, h.vaultDir)
 }
 
+func (h *Handler) syncOrganizeRulesVault(ctx context.Context) error {
+	return triage.SyncOrganizeRulesFromDB(ctx, h.metaDB, h.vaultDir)
+}
+
+// ListOrganizeRules handles GET /api/v1/organize/rules.
+func (h *Handler) ListOrganizeRules(w http.ResponseWriter, r *http.Request) {
+	rules, err := h.metaDB.ListOrganizeRules(r.Context())
+	if err != nil {
+		h.logger.Error("list organize rules failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to list organize rules")
+		return
+	}
+	if rules == nil {
+		rules = []meta.OrganizeRule{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": rules})
+}
+
+// CreateOrganizeRule handles POST /api/v1/organize/rules.
+func (h *Handler) CreateOrganizeRule(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name         string                 `json:"name"`
+		Enabled      *bool                  `json:"enabled"`
+		Priority     int                    `json:"priority"`
+		ScopeHost    string                 `json:"scope_host"`
+		MatchMode    string                 `json:"match_mode"`
+		Conditions   []meta.TriageCondition `json:"conditions"`
+		AddTags      []string               `json:"add_tags"`
+		CollectionID string                 `json:"collection_id"`
+		MarkStarred  bool                   `json:"mark_starred"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+	rule := meta.OrganizeRule{
+		Name:         strings.TrimSpace(req.Name),
+		Enabled:      enabled,
+		Priority:     req.Priority,
+		ScopeHost:    strings.TrimSpace(req.ScopeHost),
+		MatchMode:    strings.TrimSpace(req.MatchMode),
+		Conditions:   req.Conditions,
+		AddTags:      req.AddTags,
+		CollectionID: strings.TrimSpace(req.CollectionID),
+		MarkStarred:  req.MarkStarred,
+	}
+	if err := triage.ValidateOrganizeRule(rule); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if rule.CollectionID != "" {
+		if _, err := h.metaDB.GetCollection(r.Context(), rule.CollectionID); errors.Is(err, meta.ErrNotFound) {
+			writeError(w, http.StatusBadRequest, "collection not found")
+			return
+		} else if err != nil {
+			h.logger.Error("lookup collection for organize rule failed", "collection_id", rule.CollectionID, "err", err)
+			writeError(w, http.StatusInternalServerError, "failed to validate collection")
+			return
+		}
+	}
+	created, err := h.metaDB.CreateOrganizeRule(r.Context(), rule)
+	if err != nil {
+		if errors.Is(err, meta.ErrInvalidInput) {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		h.logger.Error("create organize rule failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to create organize rule")
+		return
+	}
+	if err := h.syncOrganizeRulesVault(r.Context()); err != nil {
+		h.logger.Error("sync vault organize_rules.json failed after create", "err", err)
+		writeError(w, http.StatusInternalServerError, "updated database but failed syncing organize_rules.json")
+		return
+	}
+	writeJSON(w, http.StatusCreated, created)
+}
+
+// UpdateOrganizeRule handles PATCH /api/v1/organize/rules/{id}.
+func (h *Handler) UpdateOrganizeRule(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	existing, err := h.metaDB.GetOrganizeRule(r.Context(), id)
+	if errors.Is(err, meta.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "organize rule not found")
+		return
+	}
+	if err != nil {
+		h.logger.Error("load organize rule failed", "id", id, "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to load organize rule")
+		return
+	}
+	var req struct {
+		Name         *string                 `json:"name"`
+		Enabled      *bool                   `json:"enabled"`
+		Priority     *int                    `json:"priority"`
+		ScopeHost    *string                 `json:"scope_host"`
+		MatchMode    *string                 `json:"match_mode"`
+		Conditions   *[]meta.TriageCondition `json:"conditions"`
+		AddTags      *[]string               `json:"add_tags"`
+		CollectionID *string                 `json:"collection_id"`
+		MarkStarred  *bool                   `json:"mark_starred"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	candidate := existing
+	if req.Name != nil {
+		candidate.Name = *req.Name
+	}
+	if req.ScopeHost != nil {
+		candidate.ScopeHost = *req.ScopeHost
+	}
+	if req.MatchMode != nil {
+		if strings.TrimSpace(*req.MatchMode) == "" {
+			writeError(w, http.StatusBadRequest, "match_mode cannot be empty")
+			return
+		}
+		candidate.MatchMode = *req.MatchMode
+	}
+	if req.Conditions != nil {
+		candidate.Conditions = *req.Conditions
+	}
+	if req.AddTags != nil {
+		candidate.AddTags = *req.AddTags
+	}
+	if req.CollectionID != nil {
+		candidate.CollectionID = strings.TrimSpace(*req.CollectionID)
+		if candidate.CollectionID != "" {
+			if _, cErr := h.metaDB.GetCollection(r.Context(), candidate.CollectionID); errors.Is(cErr, meta.ErrNotFound) {
+				writeError(w, http.StatusBadRequest, "collection not found")
+				return
+			} else if cErr != nil {
+				h.logger.Error("lookup collection for organize rule update failed", "collection_id", candidate.CollectionID, "err", cErr)
+				writeError(w, http.StatusInternalServerError, "failed to validate collection")
+				return
+			}
+		}
+	}
+	if req.MarkStarred != nil {
+		candidate.MarkStarred = *req.MarkStarred
+	}
+	if err := triage.ValidateOrganizeRule(candidate); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	updated, err := h.metaDB.UpdateOrganizeRule(r.Context(), id, meta.OrganizeRulePatch{
+		Name:         req.Name,
+		Enabled:      req.Enabled,
+		Priority:     req.Priority,
+		ScopeHost:    req.ScopeHost,
+		MatchMode:    req.MatchMode,
+		Conditions:   req.Conditions,
+		AddTags:      req.AddTags,
+		CollectionID: req.CollectionID,
+		MarkStarred:  req.MarkStarred,
+	})
+	if err != nil {
+		if errors.Is(err, meta.ErrInvalidInput) {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		h.logger.Error("update organize rule failed", "id", id, "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to update organize rule")
+		return
+	}
+	if err := h.syncOrganizeRulesVault(r.Context()); err != nil {
+		h.logger.Error("sync vault organize_rules.json failed after update", "err", err)
+		writeError(w, http.StatusInternalServerError, "updated database but failed syncing organize_rules.json")
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+// DeleteOrganizeRule handles DELETE /api/v1/organize/rules/{id}.
+func (h *Handler) DeleteOrganizeRule(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := h.metaDB.DeleteOrganizeRule(r.Context(), id); errors.Is(err, meta.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "organize rule not found")
+		return
+	} else if err != nil {
+		h.logger.Error("delete organize rule failed", "id", id, "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to delete organize rule")
+		return
+	}
+	if err := h.syncOrganizeRulesVault(r.Context()); err != nil {
+		h.logger.Error("sync vault organize_rules.json failed after delete", "err", err)
+		writeError(w, http.StatusInternalServerError, "updated database but failed syncing organize_rules.json")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// RescanOrganize handles POST /api/v1/organize/rescan ({"dry_run": true|false}).
+func (h *Handler) RescanOrganize(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		DryRun bool `json:"dry_run"`
+	}
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := decodeJSON(r, &req); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	res, err := triage.RescanOrganizeLibrary(r.Context(), h.metaDB, h.vaultDir, req.DryRun, h.logger)
+	if err != nil {
+		h.logger.Error("organize rescan failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "organize rescan failed")
+		return
+	}
+	if !req.DryRun && res.Changed > 0 {
+		h.notifyFTS()
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (h *Handler) syncArticlesMetaByIDs(ctx context.Context, ids []string) {
+	for _, id := range ids {
+		art, err := h.metaDB.GetArticle(ctx, id)
+		if err != nil {
+			h.logger.Warn("load article for meta sync failed", "article_id", id, "err", err)
+			continue
+		}
+		if err := vault.SyncArticleMeta(h.vaultDir, art); err != nil {
+			h.logger.Warn("sync article meta.json failed", "article_id", id, "err", err)
+		}
+	}
+}
+
 // ListSiteGroups handles GET /api/v1/site-groups.
 func (h *Handler) ListSiteGroups(w http.ResponseWriter, r *http.Request) {
 	groups, err := h.metaDB.ListSiteGroups(r.Context())
@@ -1575,6 +1955,511 @@ func (h *Handler) ListCollections(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": cols})
+}
+
+// ListTags handles GET /api/v1/tags returning all tags with article counts.
+func (h *Handler) ListTags(w http.ResponseWriter, r *http.Request) {
+	tags, err := h.metaDB.ListTags(r.Context())
+	if err != nil {
+		h.logger.Error("list tags failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to list tags")
+		return
+	}
+	if tags == nil {
+		tags = []meta.TagSummary{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tags": tags})
+}
+
+func parseHighlightFilter(r *http.Request) meta.HighlightFilter {
+	q := r.URL.Query()
+	limit := 25
+	if lim, err := strconv.Atoi(strings.TrimSpace(q.Get("limit"))); err == nil && lim > 0 && lim <= 100 {
+		limit = lim
+	}
+	page := 1
+	if pg, err := strconv.Atoi(strings.TrimSpace(q.Get("page"))); err == nil && pg > 0 {
+		page = pg
+	}
+	hasNote := strings.TrimSpace(q.Get("has_note")) == "1" || strings.EqualFold(strings.TrimSpace(q.Get("has_note")), "true")
+	return meta.HighlightFilter{
+		Color:        strings.TrimSpace(q.Get("color")),
+		SiteID:       strings.TrimSpace(q.Get("site_id")),
+		CollectionID: strings.TrimSpace(q.Get("collection_id")),
+		Tag:          strings.TrimSpace(q.Get("tag")),
+		Query:        strings.TrimSpace(q.Get("q")),
+		OnlyWithNote: hasNote,
+		Page:         page,
+		Limit:        limit,
+	}
+}
+
+// ListHighlights handles GET /api/v1/highlights (paginated filter query or random daily review sample).
+func (h *Handler) ListHighlights(w http.ResponseWriter, r *http.Request) {
+	if rawRand := strings.TrimSpace(r.URL.Query().Get("random")); rawRand != "" {
+		limit := 3
+		if n, err := strconv.Atoi(rawRand); err == nil && n > 0 {
+			limit = n
+		}
+		if limit > 10 {
+			limit = 10
+		}
+		items, err := h.metaDB.ListRandomHighlights(r.Context(), limit)
+		if err != nil {
+			h.logger.Error("list random highlights failed", "err", err)
+			writeError(w, http.StatusInternalServerError, "failed to load random highlights")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": items})
+		return
+	}
+	page, err := h.metaDB.ListAllHighlights(r.Context(), parseHighlightFilter(r))
+	if errors.Is(err, meta.ErrInvalidInput) {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err != nil {
+		h.logger.Error("list all highlights failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to list highlights")
+		return
+	}
+	writeJSON(w, http.StatusOK, page)
+}
+
+func sanitizeMarkdownInline(raw string) string {
+	s := strings.ReplaceAll(raw, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	return strings.TrimSpace(s)
+}
+
+func safeMarkdownURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	encoded := u.String()
+	encoded = strings.ReplaceAll(encoded, " ", "%20")
+	encoded = strings.ReplaceAll(encoded, "(", "%28")
+	encoded = strings.ReplaceAll(encoded, ")", "%29")
+	return encoded
+}
+
+// ExportHighlightsMarkdown handles GET /api/v1/highlights/export returning filtered highlights as Markdown.
+func (h *Handler) ExportHighlightsMarkdown(w http.ResponseWriter, r *http.Request) {
+	const maxExportItems = 2000
+	items, err := h.metaDB.ListHighlightsForExport(r.Context(), parseHighlightFilter(r), maxExportItems)
+	if errors.Is(err, meta.ErrInvalidInput) {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err != nil {
+		h.logger.Error("export highlights failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to export highlights")
+		return
+	}
+	truncated := len(items) >= maxExportItems
+
+	var sb strings.Builder
+	sb.WriteString("# 芸阁 · 摘录与笔记汇编\n\n")
+	if len(items) == 0 {
+		sb.WriteString("当前筛选条件下暂无摘录。\n")
+	} else {
+		var curArticleID string
+		var curUserNote string
+		for i, it := range items {
+			if it.ArticleID != curArticleID {
+				if curArticleID != "" && strings.TrimSpace(curUserNote) != "" {
+					sb.WriteString("**整篇笔记：**\n\n")
+					sb.WriteString(strings.TrimSpace(curUserNote))
+					sb.WriteString("\n\n")
+				}
+				if i > 0 {
+					sb.WriteString("---\n\n")
+				}
+				curArticleID = it.ArticleID
+				curUserNote = it.ArticleUserNote
+				title := sanitizeMarkdownInline(it.ArticleTitle)
+				if title == "" {
+					title = it.ArticlePublicID
+				}
+				fmt.Fprintf(&sb, "## %s\n\n", title)
+				var metaParts []string
+				if src := sanitizeMarkdownInline(it.SiteTitle); src != "" {
+					metaParts = append(metaParts, "来源："+src)
+				} else if host := sanitizeMarkdownInline(it.SiteHost); host != "" {
+					metaParts = append(metaParts, "来源："+host)
+				}
+				if safeURL := safeMarkdownURL(it.ArticleURL); safeURL != "" {
+					metaParts = append(metaParts, fmt.Sprintf("[原文](%s)", safeURL))
+				}
+				if h.publicBaseURL != "" {
+					if safeLocal := safeMarkdownURL(strings.TrimRight(h.publicBaseURL, "/") + "/articles/" + url.PathEscape(it.ArticlePublicID)); safeLocal != "" {
+						metaParts = append(metaParts, fmt.Sprintf("[芸阁归档](%s)", safeLocal))
+					}
+				}
+				if len(metaParts) > 0 {
+					sb.WriteString(strings.Join(metaParts, " · "))
+					sb.WriteString("\n\n")
+				}
+			}
+			for _, ln := range strings.Split(strings.TrimSpace(it.Quote), "\n") {
+				sb.WriteString("> ")
+				sb.WriteString(ln)
+				sb.WriteString("\n")
+			}
+			if note := strings.TrimSpace(it.Note); note != "" {
+				sb.WriteString("\n- 批注：")
+				sb.WriteString(strings.ReplaceAll(note, "\n", "\n  "))
+				sb.WriteString("\n")
+			}
+			sb.WriteString("\n")
+		}
+		if curArticleID != "" && strings.TrimSpace(curUserNote) != "" {
+			sb.WriteString("**整篇笔记：**\n\n")
+			sb.WriteString(strings.TrimSpace(curUserNote))
+			sb.WriteString("\n")
+		}
+		if truncated {
+			fmt.Fprintf(&sb, "\n---\n\n> 注：导出结果已达单次上限（%d 条），请缩小筛选范围后分段导出。\n", maxExportItems)
+		}
+	}
+
+	if truncated {
+		w.Header().Set("X-Yunge-Truncated", "true")
+	}
+	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="yunge-highlights.md"`)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(sb.String()))
+}
+
+// GetLibraryStats handles GET /api/v1/stats returning archive volume, health, and deduplication metrics.
+func (h *Handler) GetLibraryStats(w http.ResponseWriter, r *http.Request) {
+	stats, err := h.metaDB.GetLibraryStats(r.Context())
+	if err != nil {
+		h.logger.Error("get library stats failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to load library stats")
+		return
+	}
+	writeJSON(w, http.StatusOK, stats)
+}
+
+// RenameTag handles POST /api/v1/tags/rename (renames or merges a tag across all articles).
+func (h *Handler) RenameTag(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		From string `json:"from"`
+		To   string `json:"to"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	from := strings.TrimSpace(req.From)
+	to := strings.TrimSpace(req.To)
+	if from == "" || to == "" {
+		writeError(w, http.StatusBadRequest, "from and to tag names are required")
+		return
+	}
+	affected, merged, rulesChanged, err := h.metaDB.RenameOrMergeTag(r.Context(), from, to)
+	if errors.Is(err, meta.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "source tag not found")
+		return
+	}
+	if errors.Is(err, meta.ErrInvalidInput) {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err != nil {
+		h.logger.Error("rename/merge tag failed", "from", from, "to", to, "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to rename tag")
+		return
+	}
+	h.syncArticlesMetaByIDs(r.Context(), affected)
+	if rulesChanged {
+		if err := h.syncOrganizeRulesVault(r.Context()); err != nil {
+			h.logger.Error("sync vault organize_rules.json failed after tag rename", "err", err)
+			writeError(w, http.StatusInternalServerError, "updated tags but failed syncing organize_rules.json")
+			return
+		}
+	}
+	if len(affected) > 0 {
+		h.notifyFTS()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"from":              from,
+		"to":                to,
+		"merged":            merged,
+		"rules_updated":     rulesChanged,
+		"affected_articles": len(affected),
+	})
+}
+
+// DeleteTag handles DELETE /api/v1/tags/{name}.
+func (h *Handler) DeleteTag(w http.ResponseWriter, r *http.Request) {
+	// Go 1.22+ ServeMux already unescapes path segment parameters once.
+	name := strings.TrimSpace(r.PathValue("name"))
+	if name == "" {
+		writeError(w, http.StatusBadRequest, "tag name is required")
+		return
+	}
+	affected, rulesChanged, err := h.metaDB.DeleteTag(r.Context(), name)
+	if errors.Is(err, meta.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "tag not found")
+		return
+	}
+	if errors.Is(err, meta.ErrInvalidInput) {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err != nil {
+		h.logger.Error("delete tag failed", "tag", name, "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to delete tag")
+		return
+	}
+	h.syncArticlesMetaByIDs(r.Context(), affected)
+	if rulesChanged {
+		if err := h.syncOrganizeRulesVault(r.Context()); err != nil {
+			h.logger.Error("sync vault organize_rules.json failed after tag delete", "err", err)
+			writeError(w, http.StatusInternalServerError, "deleted tag but failed syncing organize_rules.json")
+			return
+		}
+	}
+	if len(affected) > 0 {
+		h.notifyFTS()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"deleted":           name,
+		"rules_updated":     rulesChanged,
+		"affected_articles": len(affected),
+	})
+}
+
+// BatchArticles handles POST /api/v1/articles/batch for bulk organize actions with Storage-First sync.
+func (h *Handler) BatchArticles(w http.ResponseWriter, r *http.Request) {
+	const maxBatchArticles = 200
+	const maxBatchErrors = 20
+
+	var req struct {
+		ArticleIDs   []string `json:"article_ids"`
+		Action       string   `json:"action"`
+		Tags         []string `json:"tags"`
+		CollectionID string   `json:"collection_id"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	switch action {
+	case "star", "unstar", "triage_low", "triage_normal", "add_tags", "remove_tags", "add_collection", "remove_collection", "delete":
+	default:
+		writeError(w, http.StatusBadRequest, "unsupported batch action")
+		return
+	}
+
+	seenIDs := make(map[string]struct{}, len(req.ArticleIDs))
+	ids := make([]string, 0, len(req.ArticleIDs))
+	for _, raw := range req.ArticleIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, exists := seenIDs[id]; exists {
+			continue
+		}
+		seenIDs[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		writeError(w, http.StatusBadRequest, "article_ids is required")
+		return
+	}
+	if len(ids) > maxBatchArticles {
+		writeError(w, http.StatusBadRequest, "batch limit is 200 articles")
+		return
+	}
+
+	var normTags []string
+	if action == "add_tags" || action == "remove_tags" {
+		seenTags := make(map[string]struct{}, len(req.Tags))
+		for _, raw := range req.Tags {
+			t := strings.TrimSpace(raw)
+			if t == "" {
+				continue
+			}
+			key := strings.ToLower(t)
+			if _, exists := seenTags[key]; exists {
+				continue
+			}
+			seenTags[key] = struct{}{}
+			normTags = append(normTags, t)
+		}
+		if len(normTags) == 0 {
+			writeError(w, http.StatusBadRequest, "tags is required for tag actions")
+			return
+		}
+	}
+
+	colID := strings.TrimSpace(req.CollectionID)
+	ctx := r.Context()
+	if action == "add_collection" || action == "remove_collection" {
+		if colID == "" {
+			writeError(w, http.StatusBadRequest, "collection_id is required for collection actions")
+			return
+		}
+		col, err := h.metaDB.GetCollection(ctx, colID)
+		if errors.Is(err, meta.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "collection not found")
+			return
+		}
+		if err != nil {
+			h.logger.Error("batch articles lookup collection failed", "collection_id", colID, "err", err)
+			writeError(w, http.StatusInternalServerError, "failed to load collection")
+			return
+		}
+		colID = col.ID
+	}
+
+	updatedCount := 0
+	failedCount := 0
+	succeededIDs := make([]string, 0, len(ids))
+	errMsgs := make([]string, 0)
+	ftsDirty := false
+
+	recordErr := func(articleID, publicReason string, err error) {
+		failedCount++
+		h.logger.Warn("batch article action failed", "action", action, "article_id", articleID, "reason", publicReason, "err", err)
+		if len(errMsgs) < maxBatchErrors {
+			errMsgs = append(errMsgs, fmt.Sprintf("%s: %s", articleID, publicReason))
+		}
+	}
+
+	classifyDBErr := func(fallback string, err error) string {
+		if errors.Is(err, meta.ErrNotFound) {
+			return "article not found"
+		}
+		return fallback
+	}
+
+	for _, id := range ids {
+		switch action {
+		case "star", "unstar":
+			starred := action == "star"
+			updated, err := h.metaDB.UpdateArticle(ctx, id, meta.ArticlePatch{IsStarred: &starred})
+			if err != nil {
+				recordErr(id, classifyDBErr("failed to update article", err), err)
+				continue
+			}
+			if err := vault.SyncArticleMeta(h.vaultDir, updated); err != nil {
+				recordErr(id, "updated database but failed syncing meta.json", err)
+				continue
+			}
+			succeededIDs = append(succeededIDs, id)
+			updatedCount++
+
+		case "triage_low", "triage_normal":
+			st := "low_value"
+			if action == "triage_normal" {
+				st = "normal"
+			}
+			src := "manual"
+			updated, err := h.metaDB.UpdateArticle(ctx, id, meta.ArticlePatch{
+				TriageStatus: &st,
+				TriageSource: &src,
+			})
+			if err != nil {
+				recordErr(id, classifyDBErr("failed to update article", err), err)
+				continue
+			}
+			if err := vault.SyncArticleMeta(h.vaultDir, updated); err != nil {
+				recordErr(id, "updated database but failed syncing meta.json", err)
+				continue
+			}
+			succeededIDs = append(succeededIDs, id)
+			updatedCount++
+
+		case "add_tags", "remove_tags":
+			delta := meta.ArticleRelationDelta{}
+			if action == "add_tags" {
+				delta.AddTags = normTags
+			} else {
+				delta.RemoveTags = normTags
+			}
+			updated, err := h.metaDB.MutateArticleRelations(ctx, id, delta)
+			if err != nil {
+				recordErr(id, classifyDBErr("failed to update tags", err), err)
+				continue
+			}
+			// Mark FTS dirty as soon as the database commit succeeds even if meta.json sync fails.
+			ftsDirty = true
+			if err := vault.SyncArticleMeta(h.vaultDir, updated); err != nil {
+				recordErr(id, "updated database but failed syncing meta.json", err)
+				continue
+			}
+			succeededIDs = append(succeededIDs, id)
+			updatedCount++
+
+		case "add_collection", "remove_collection":
+			delta := meta.ArticleRelationDelta{}
+			if action == "add_collection" {
+				delta.AddCollectionID = colID
+			} else {
+				delta.RemoveCollectionID = colID
+			}
+			updated, err := h.metaDB.MutateArticleRelations(ctx, id, delta)
+			if err != nil {
+				recordErr(id, classifyDBErr("failed to update collections", err), err)
+				continue
+			}
+			if err := vault.SyncArticleMeta(h.vaultDir, updated); err != nil {
+				recordErr(id, "updated database but failed syncing meta.json", err)
+				continue
+			}
+			succeededIDs = append(succeededIDs, id)
+			updatedCount++
+
+		case "delete":
+			art, err := h.metaDB.DeleteArticle(ctx, id)
+			if err != nil {
+				recordErr(id, classifyDBErr("failed to delete article", err), err)
+				continue
+			}
+			if h.searchDB != nil {
+				if delErr := h.searchDB.Delete(ctx, art.ID); delErr != nil {
+					h.logger.Warn("batch delete fts entry failed", "article_id", art.ID, "err", delErr)
+				}
+			}
+			if delErr := vault.DeleteArticleDir(h.vaultDir, art.VaultRelPath); delErr != nil {
+				h.logger.Warn("batch delete vault article dir failed", "article_id", art.ID, "path", art.VaultRelPath, "err", delErr)
+			}
+			succeededIDs = append(succeededIDs, id)
+			updatedCount++
+		}
+	}
+
+	if ftsDirty {
+		h.notifyFTS()
+	}
+	h.logger.Info("batch articles processed", "action", action, "requested", len(ids), "updated", updatedCount, "failed", failedCount)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"action":        action,
+		"updated":       updatedCount,
+		"failed":        failedCount,
+		"succeeded_ids": succeededIDs,
+		"errors":        errMsgs,
+	})
 }
 
 // CreateCollection handles POST /api/v1/collections.
@@ -1781,6 +2666,39 @@ func (h *Handler) ResumeJobs(w http.ResponseWriter, r *http.Request) {
 	}
 	h.logger.Info("crawl queue resumed")
 	writeJSON(w, http.StatusOK, map[string]any{"paused": false})
+}
+
+// PauseHostJobs handles POST /api/v1/jobs/pause-host pausing claiming for a single host in caller scope.
+func (h *Handler) PauseHostJobs(w http.ResponseWriter, r *http.Request) {
+	host := strings.ToLower(strings.TrimSpace(readOptionalHost(r)))
+	if err := h.scheduler.SetHostPaused(r.Context(), host, true); errors.Is(err, queue.ErrInvalidHost) {
+		writeError(w, http.StatusBadRequest, "invalid or missing host")
+		return
+	} else if err != nil {
+		h.logger.Error("pause host queue failed", "user_id", h.scheduler.ScopeUserID(), "host", host, "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to pause host queue")
+		return
+	}
+	h.logger.Info("crawl host paused", "user_id", h.scheduler.ScopeUserID(), "host", host)
+	writeJSON(w, http.StatusOK, map[string]any{"host": host, "paused": true})
+}
+
+// ResumeHostJobs handles POST /api/v1/jobs/resume-host resuming claiming for a single host in caller scope.
+func (h *Handler) ResumeHostJobs(w http.ResponseWriter, r *http.Request) {
+	host := strings.ToLower(strings.TrimSpace(readOptionalHost(r)))
+	if err := h.scheduler.SetHostPaused(r.Context(), host, false); errors.Is(err, queue.ErrInvalidHost) {
+		writeError(w, http.StatusBadRequest, "invalid or missing host")
+		return
+	} else if err != nil {
+		h.logger.Error("resume host queue failed", "user_id", h.scheduler.ScopeUserID(), "host", host, "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to resume host queue")
+		return
+	}
+	if h.runner != nil {
+		h.runner.NotifyAllJobs()
+	}
+	h.logger.Info("crawl host resumed", "user_id", h.scheduler.ScopeUserID(), "host", host)
+	writeJSON(w, http.StatusOK, map[string]any{"host": host, "paused": false})
 }
 
 // ClearFinishedJobs handles POST /api/v1/jobs/clear-finished.

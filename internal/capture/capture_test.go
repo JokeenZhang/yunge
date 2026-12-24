@@ -951,6 +951,13 @@ func TestTriageAffLinkAndWatchEngineGuardsAndColdRestore(t *testing.T) {
 	}, []meta.ArticleRevisionBlobRef{{ArticleID: coldArt.ID, BlobSHA256: oldSHA}}); err != nil {
 		t.Fatalf("insert cold rev 1: %v", err)
 	}
+	if _, err := metaDB.CreateArticleHighlight(ctx, coldArt.ID, meta.ArticleHighlight{
+		Quote: "Cold historical body v1.",
+		Color: "teal",
+		Note:  "preserve across restore",
+	}); err != nil {
+		t.Fatalf("create cold highlight: %v", err)
+	}
 	if _, err := vault.PackCold(ctx, vaultDir, metaDB, 90, false); err != nil {
 		t.Fatalf("pack cold: %v", err)
 	}
@@ -960,6 +967,10 @@ func TestTriageAffLinkAndWatchEngineGuardsAndColdRestore(t *testing.T) {
 	}
 	if restored.StorageTier != "hot" || restored.Title != "Cold V1" || restored.RevisionCount != 2 {
 		t.Fatalf("unexpected cold restored article: %+v", restored)
+	}
+	restoredDiskMeta, err := vault.ReadArticleMeta(vaultDir, restored.VaultRelPath)
+	if err != nil || len(restoredDiskMeta.Highlights) != 1 || restoredDiskMeta.Highlights[0].Note != "preserve across restore" {
+		t.Fatalf("expected highlights preserved in meta.json after RestoreRevision, got %+v err=%v", restoredDiskMeta.Highlights, err)
 	}
 	var blobCount int
 	if err := metaDB.ReadPool().QueryRowContext(ctx, `SELECT COUNT(*) FROM article_blobs WHERE article_id = ? AND blob_sha256 = ?`, restored.ID, oldSHA).Scan(&blobCount); err != nil || blobCount != 1 {
@@ -1203,5 +1214,58 @@ func TestRecapturePreservesSiYuanBlockID(t *testing.T) {
 	}
 	if am.SiYuanBlockID != blockID {
 		t.Fatalf("meta.json lost siyuan_block_id after recapture: got %q, want %q", am.SiYuanBlockID, blockID)
+	}
+}
+
+func TestCaptureAutoOrganizesTagsCollectionAndStar(t *testing.T) {
+	body := strings.Repeat("深入讲解 Go 并发模型与调度器实现的完整文章内容。", 20)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<html><head><title>Go Scheduler Deep Dive</title></head><body><article><h1>Go Scheduler Deep Dive</h1><p>` + body + `</p></article></body></html>`))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	vaultDir := filepath.Join(dir, "vault")
+	metaDB, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+
+	ctx := context.Background()
+	col, err := metaDB.CreateCollection(ctx, "Go 内核", "", 0)
+	if err != nil {
+		t.Fatalf("create collection: %v", err)
+	}
+	if _, err := metaDB.CreateOrganizeRule(ctx, meta.OrganizeRule{
+		Name:         "Go 并发自动归类",
+		Enabled:      true,
+		Priority:     10,
+		MatchMode:    "any",
+		Conditions:   []meta.TriageCondition{{Field: "title", Operator: "contains", Value: "Scheduler"}},
+		AddTags:      []string{"Go", "并发"},
+		CollectionID: col.ID,
+		MarkStarred:  true,
+	}); err != nil {
+		t.Fatalf("create organize rule: %v", err)
+	}
+
+	p := NewPipeline(vaultDir, metaDB, media.NewStore(vaultDir, metaDB, nil, nil), "", "YungeTest/1.0", nil)
+	p.SetHTTPClient(srv.Client())
+
+	res, err := p.CaptureURL(ctx, srv.URL+"/go-scheduler", "manual", "org-cap-1")
+	if err != nil {
+		t.Fatalf("capture: %v", err)
+	}
+	if !res.Article.IsStarred || len(res.Article.Tags) != 2 || len(res.Article.CollectionIDs) != 1 || res.Article.CollectionIDs[0] != col.ID {
+		t.Fatalf("expected auto-organized article in DB, got %+v", res.Article)
+	}
+	am, err := vault.ReadArticleMeta(vaultDir, res.Article.VaultRelPath)
+	if err != nil {
+		t.Fatalf("read meta.json: %v", err)
+	}
+	if !am.IsStarred || len(am.Tags) != 2 || len(am.Collections) != 1 || am.Collections[0] != col.Name {
+		t.Fatalf("expected auto-organized metadata in meta.json, got %+v", am)
 	}
 }

@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html/template"
@@ -12,6 +13,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/yunge-org/yunge/internal/adclean"
@@ -62,19 +64,20 @@ type NavGroup struct {
 
 // SidebarData populates the persistent left navigation panel.
 type SidebarData struct {
-	Counts         meta.ViewCounts
-	Groups         []NavGroup
-	UngroupedSites []meta.Site
-	Collections    []meta.Collection
-	Tags           []meta.TagSummary
-	ActiveView     string
-	ActiveSiteID   string
-	ActiveColID    string
-	ActiveTag      string
-	AuthEnabled    bool
-	MultiUser      bool
-	Username       string
-	DisplayName    string
+	Counts           meta.ViewCounts
+	Groups           []NavGroup
+	UngroupedSites   []meta.Site
+	TrackedSiteCount int
+	Collections      []meta.Collection
+	Tags             []meta.TagSummary
+	ActiveView       string
+	ActiveSiteID     string
+	ActiveColID      string
+	ActiveTag        string
+	AuthEnabled      bool
+	MultiUser        bool
+	Username         string
+	DisplayName      string
 }
 
 // SearchItem pairs an article with an optional FTS snippet and cover thumbnail URL.
@@ -281,6 +284,15 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 	engine := ""
 	includeLowValue := q.Get("include_low_value") == "1"
 	hiddenLowValue := 0
+	activityMode := ""
+	if view == "recent_activity" {
+		switch strings.TrimSpace(q.Get("activity")) {
+		case "changed", "annotated", "30d":
+			activityMode = strings.TrimSpace(q.Get("activity"))
+		default:
+			activityMode = "7d"
+		}
+	}
 
 	if searchQ != "" {
 		heading = fmt.Sprintf("检索：%s", searchQ)
@@ -434,6 +446,20 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 		case view == "low_value":
 			f.TriageStatus = "low_value"
 			heading = "不重要"
+		case view == "recent_activity":
+			f.ActivityMode = activityMode
+			switch activityMode {
+			case "changed":
+				heading = "近期动态 · 正文有变更"
+			case "annotated":
+				heading = "近期动态 · 笔记与摘录"
+			case "30d":
+				f.SinceRFC3339 = time.Now().UTC().AddDate(0, 0, -30).Format(time.RFC3339Nano)
+				heading = "近期动态 · 近 30 天"
+			default:
+				f.SinceRFC3339 = time.Now().UTC().AddDate(0, 0, -7).Format(time.RFC3339Nano)
+				heading = "近期动态 · 近 7 天"
+			}
 		}
 		page, err := h.metaDB.ListArticles(ctx, f)
 		if err != nil {
@@ -519,11 +545,28 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 	includeLowParams.Del("err")
 	includeLowURL := "/?" + includeLowParams.Encode()
 
+	buildActivityURL := func(mode string) string {
+		ap := url.Values{}
+		ap.Set("view", "recent_activity")
+		if mode != "" && mode != "7d" {
+			ap.Set("activity", mode)
+		}
+		if limit != 25 {
+			ap.Set("limit", strconv.Itoa(limit))
+		}
+		return "/?" + ap.Encode()
+	}
+
 	h.exec(w, "list.html", map[string]any{
 		"Title":               heading + " · 芸阁",
 		"Sidebar":             sidebar,
 		"Heading":             heading,
 		"ActiveView":          view,
+		"ActivityMode":        activityMode,
+		"Activity7dURL":       buildActivityURL("7d"),
+		"ActivityChangedURL":  buildActivityURL("changed"),
+		"ActivityAnnotatedURL": buildActivityURL("annotated"),
+		"Activity30dURL":      buildActivityURL("30d"),
 		"SiteID":              siteID,
 		"CollectionID":        colID,
 		"Tag":                 tag,
@@ -1219,10 +1262,25 @@ func (h *Handler) ArticlePage(w http.ResponseWriter, r *http.Request) {
 	baseURL := h.effectiveBaseURL(r)
 	publicArticleURL := baseURL + "/articles/" + art.PublicID()
 	publicGoURL := baseURL + "/go/" + art.PublicID()
+	hlList := art.Highlights
+	if hlList == nil {
+		hlList = []meta.ArticleHighlight{}
+	}
+	hlJSONBytes, jErr := json.Marshal(hlList)
+	if jErr != nil {
+		h.logger.Warn("article page: marshal highlights failed", "article_id", art.ID, "err", jErr)
+		hlJSONBytes = []byte("[]")
+	}
+	estMinutes := (art.WordCount + 399) / 400
+	if estMinutes < 1 {
+		estMinutes = 1
+	}
 	h.exec(w, "article.html", map[string]any{
 		"Title":                art.Title + " · 芸阁",
 		"Sidebar":              sidebar,
 		"Article":              art,
+		"HighlightsJSON":       string(hlJSONBytes),
+		"EstimatedMinutes":     estMinutes,
 		"PublicArticleURL":     publicArticleURL,
 		"PublicGoURL":          publicGoURL,
 		"SiYuanConfigured":     siyuanCfg.Endpoint != "",
@@ -1434,7 +1492,7 @@ func (h *Handler) JobsPage(w http.ResponseWriter, r *http.Request) {
 
 	var activeHosts, completedHosts []queue.HostJobSummary
 	for _, hs := range page.Hosts {
-		if hs.ActiveCount > 0 || hs.DeadLetter > 0 {
+		if hs.ActiveCount > 0 || hs.DeadLetter > 0 || hs.Paused {
 			activeHosts = append(activeHosts, hs)
 		} else {
 			completedHosts = append(completedHosts, hs)
@@ -1649,6 +1707,43 @@ func (h *Handler) ResumeJobsSubmit(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, safeJobsReturnURL(ret, "已恢复抓取队列"), http.StatusSeeOther)
 }
 
+// PauseHostSubmit handles POST /jobs/pause-host for a single host within the caller's scope.
+func (h *Handler) PauseHostSubmit(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	ret := r.FormValue("return_to")
+	host := strings.ToLower(strings.TrimSpace(r.FormValue("host")))
+	if err := h.scheduler.SetHostPaused(r.Context(), host, true); errors.Is(err, queue.ErrInvalidHost) {
+		http.Redirect(w, r, appendQueryMsg(safeJobsBaseURL(ret), "err", "站点域名无效或为空"), http.StatusSeeOther)
+		return
+	} else if err != nil {
+		h.logger.Error("ui pause host failed", "user_id", h.scheduler.ScopeUserID(), "host", host, "err", err)
+		http.Redirect(w, r, appendQueryMsg(safeJobsBaseURL(ret), "err", "暂停该站失败，请查看服务日志"), http.StatusSeeOther)
+		return
+	}
+	h.logger.Info("crawl host paused via ui", "user_id", h.scheduler.ScopeUserID(), "host", host)
+	http.Redirect(w, r, safeJobsReturnURL(ret, fmt.Sprintf("已暂停 %s 的后续抓取（正在执行的任务会平稳结束，重启后保持暂停）", host)), http.StatusSeeOther)
+}
+
+// ResumeHostSubmit handles POST /jobs/resume-host for a single host within the caller's scope.
+func (h *Handler) ResumeHostSubmit(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	ret := r.FormValue("return_to")
+	host := strings.ToLower(strings.TrimSpace(r.FormValue("host")))
+	if err := h.scheduler.SetHostPaused(r.Context(), host, false); errors.Is(err, queue.ErrInvalidHost) {
+		http.Redirect(w, r, appendQueryMsg(safeJobsBaseURL(ret), "err", "站点域名无效或为空"), http.StatusSeeOther)
+		return
+	} else if err != nil {
+		h.logger.Error("ui resume host failed", "user_id", h.scheduler.ScopeUserID(), "host", host, "err", err)
+		http.Redirect(w, r, appendQueryMsg(safeJobsBaseURL(ret), "err", "恢复该站失败，请查看服务日志"), http.StatusSeeOther)
+		return
+	}
+	if h.runner != nil {
+		h.runner.NotifyAllJobs()
+	}
+	h.logger.Info("crawl host resumed via ui", "user_id", h.scheduler.ScopeUserID(), "host", host)
+	http.Redirect(w, r, safeJobsReturnURL(ret, fmt.Sprintf("已恢复 %s 的抓取队列", host)), http.StatusSeeOther)
+}
+
 func safeJobsBaseURL(raw string) string {
 	ret := strings.TrimSpace(raw)
 	if ret == "" || !strings.HasPrefix(ret, "/jobs") || strings.HasPrefix(ret, "//") || strings.HasPrefix(ret, "/\\") {
@@ -1670,9 +1765,179 @@ func (h *Handler) ClearFinishedSubmit(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, safeJobsReturnURL(ret, fmt.Sprintf("已清理 %d 条已完成/已取消记录（不影响已归档文章）", n)), http.StatusSeeOther)
 }
 
-// SitesPage manages blogger groups, tracked sites, and collections.
+func normalizeManageTab(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "collections", "tags", "rules", "adclean", "stats":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return "sites"
+	}
+}
+
+type yearBarItem struct {
+	Year    string
+	Count   int
+	Percent int
+}
+
+// HighlightsPage renders the global highlights & inline notes hub at GET /highlights.
+func (h *Handler) HighlightsPage(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	q := r.URL.Query()
+	color := strings.ToLower(strings.TrimSpace(q.Get("color")))
+	if color != "" && color != "yellow" && color != "teal" && color != "rose" {
+		color = ""
+	}
+	siteID := strings.TrimSpace(q.Get("site_id"))
+	colID := strings.TrimSpace(q.Get("collection_id"))
+	tag := strings.TrimSpace(q.Get("tag"))
+	searchQ := strings.TrimSpace(q.Get("q"))
+	hasNote := strings.TrimSpace(q.Get("has_note")) == "1"
+	limit := 25
+	if lim, err := strconv.Atoi(strings.TrimSpace(q.Get("limit"))); err == nil && (lim == 25 || lim == 50 || lim == 100) {
+		limit = lim
+	}
+	pageNum := 1
+	if pg, err := strconv.Atoi(strings.TrimSpace(q.Get("page"))); err == nil && pg > 0 {
+		pageNum = pg
+	}
+
+	sidebar, err := h.buildSidebar(ctx, "highlights", "", "", "")
+	if err != nil {
+		h.logger.Error("highlights build sidebar failed", "err", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+
+	filter := meta.HighlightFilter{
+		Color:        color,
+		SiteID:       siteID,
+		CollectionID: colID,
+		Tag:          tag,
+		Query:        searchQ,
+		OnlyWithNote: hasNote,
+		Page:         pageNum,
+		Limit:        limit,
+	}
+	page, err := h.metaDB.ListAllHighlights(ctx, filter)
+	if err != nil {
+		h.logger.Error("list all highlights page failed", "err", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+
+	hasFilters := color != "" || siteID != "" || colID != "" || tag != "" || searchQ != "" || hasNote
+	var reviewItems []meta.HighlightEntry
+	if !hasFilters && page.Total >= 3 {
+		if rev, rErr := h.metaDB.ListRandomHighlights(ctx, 3); rErr == nil {
+			reviewItems = rev
+		} else {
+			h.logger.Warn("load random review highlights failed", "err", rErr)
+		}
+	}
+
+	allSites, err := h.metaDB.ListSites(ctx, "")
+	if err != nil {
+		h.logger.Warn("highlights list sites failed", "err", err)
+	}
+	cols, err := h.metaDB.ListCollections(ctx)
+	if err != nil {
+		h.logger.Warn("highlights list collections failed", "err", err)
+	}
+	tags, err := h.metaDB.ListTags(ctx)
+	if err != nil {
+		h.logger.Warn("highlights list tags failed", "err", err)
+	}
+
+	exportParams := url.Values{}
+	if color != "" {
+		exportParams.Set("color", color)
+	}
+	if siteID != "" {
+		exportParams.Set("site_id", siteID)
+	}
+	if colID != "" {
+		exportParams.Set("collection_id", colID)
+	}
+	if tag != "" {
+		exportParams.Set("tag", tag)
+	}
+	if searchQ != "" {
+		exportParams.Set("q", searchQ)
+	}
+	if hasNote {
+		exportParams.Set("has_note", "1")
+	}
+	exportURL := "/api/v1/highlights/export"
+	if enc := exportParams.Encode(); enc != "" {
+		exportURL += "?" + enc
+	}
+
+	buildColorURL := func(c string) string {
+		cp := r.URL.Query()
+		cp.Del("page")
+		if c == "" {
+			cp.Del("color")
+		} else {
+			cp.Set("color", c)
+		}
+		if enc := cp.Encode(); enc != "" {
+			return "/highlights?" + enc
+		}
+		return "/highlights"
+	}
+
+	buildPageURL := func(pg int) string {
+		np := r.URL.Query()
+		if pg > 1 {
+			np.Set("page", strconv.Itoa(pg))
+		} else {
+			np.Del("page")
+		}
+		if enc := np.Encode(); enc != "" {
+			return "/highlights?" + enc
+		}
+		return "/highlights"
+	}
+
+	h.exec(w, "highlights.html", map[string]any{
+		"Title":            "摘录与笔记 · 芸阁",
+		"Sidebar":          sidebar,
+		"Items":            page.Items,
+		"ReviewItems":      reviewItems,
+		"Total":            page.Total,
+		"Page":             page.Page,
+		"TotalPages":       page.TotalPages,
+		"Limit":            limit,
+		"HasPrev":          page.HasPrev,
+		"HasMore":          page.HasMore,
+		"PageItems":        buildPageNav(page.Page, page.TotalPages, buildPageURL),
+		"FirstPageURL":     buildPageURL(1),
+		"PrevPageURL":      buildPageURL(page.Page - 1),
+		"NextURL":          buildPageURL(page.Page + 1),
+		"LastPageURL":      buildPageURL(page.TotalPages),
+		"Color":            color,
+		"ColorAllURL":      buildColorURL(""),
+		"ColorYellowURL":   buildColorURL("yellow"),
+		"ColorTealURL":     buildColorURL("teal"),
+		"ColorRoseURL":     buildColorURL("rose"),
+		"SiteID":           siteID,
+		"CollectionID":     colID,
+		"Tag":              tag,
+		"SearchQ":          searchQ,
+		"HasNote":          hasNote,
+		"HasFilters":       hasFilters,
+		"Sites":            allSites,
+		"Collections":      cols,
+		"Tags":             tags,
+		"ExportURL":        exportURL,
+	})
+}
+
+// SitesPage manages blogger groups, tracked sites, collections, tags, and automation rules.
 func (h *Handler) SitesPage(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	activeTab := normalizeManageTab(r.URL.Query().Get("tab"))
 	sidebar, err := h.buildSidebar(ctx, "sites", "", "", "")
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
@@ -1700,6 +1965,18 @@ func (h *Handler) SitesPage(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		h.logger.Warn("list collections failed", "err", err)
 	}
+	colNameByID := make(map[string]string, len(cols))
+	for _, c := range cols {
+		colNameByID[c.ID] = c.Name
+	}
+	allTags, err := h.metaDB.ListAllTagsWithCounts(ctx)
+	if err != nil {
+		h.logger.Warn("list all tags failed", "err", err)
+	}
+	organizeRules, err := h.metaDB.ListOrganizeRules(ctx)
+	if err != nil {
+		h.logger.Warn("list organize rules failed", "err", err)
+	}
 	triageRules, err := h.metaDB.ListTriageRules(ctx)
 	if err != nil {
 		h.logger.Warn("list triage rules failed", "err", err)
@@ -1713,19 +1990,47 @@ func (h *Handler) SitesPage(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		h.logger.Warn("list ad_clean rules failed", "err", err)
 	}
+	stats, err := h.metaDB.GetLibraryStats(ctx)
+	if err != nil {
+		h.logger.Warn("aggregate library stats failed", "err", err)
+	}
+	maxYearCnt := 0
+	for _, yc := range stats.ByYear {
+		if yc.Count > maxYearCnt {
+			maxYearCnt = yc.Count
+		}
+	}
+	yearBars := make([]yearBarItem, 0, len(stats.ByYear))
+	for _, yc := range stats.ByYear {
+		pct := 0
+		if maxYearCnt > 0 {
+			pct = (yc.Count * 100) / maxYearCnt
+			if pct < 4 && yc.Count > 0 {
+				pct = 4
+			}
+		}
+		yearBars = append(yearBars, yearBarItem{Year: yc.Year, Count: yc.Count, Percent: pct})
+	}
 	h.exec(w, "sites.html", map[string]any{
-		"Title":                "博主与合集管理 · 芸阁",
-		"Sidebar":              sidebar,
-		"Groups":               groups,
-		"Sites":                sites,
-		"TrackedCount":         trackedCount,
-		"MonitoredCount":       monitoredCount,
-		"Collections":          cols,
-		"TriageRules":          triageRules,
-		"AdCleanDefault":       adCleanDefault,
-		"AdCleanRules":         adCleanRules,
-		"Flash":       strings.TrimSpace(r.URL.Query().Get("msg")),
-		"FlashError":  strings.TrimSpace(r.URL.Query().Get("err")),
+		"Title":              "管理台 · 芸阁",
+		"Sidebar":            sidebar,
+		"ActiveTab":          activeTab,
+		"Groups":             groups,
+		"Sites":              sites,
+		"TrackedCount":       trackedCount,
+		"MonitoredCount":     monitoredCount,
+		"Collections":        cols,
+		"CollectionNameByID": colNameByID,
+		"AllTags":            allTags,
+		"OrganizeRules":      organizeRules,
+		"TriageRules":        triageRules,
+		"RuleCount":          len(organizeRules) + len(triageRules),
+		"AdCleanDefault":     adCleanDefault,
+		"AdCleanRules":       adCleanRules,
+		"Stats":              stats,
+		"YearBars":           yearBars,
+		"Flash":              strings.TrimSpace(r.URL.Query().Get("msg")),
+		"FlashError":         strings.TrimSpace(r.URL.Query().Get("err")),
 	})
 }
 
@@ -1814,13 +2119,13 @@ func (h *Handler) UpdateCollectionSubmit(w http.ResponseWriter, r *http.Request)
 	name := strings.TrimSpace(r.FormValue("name"))
 	desc := strings.TrimSpace(r.FormValue("description"))
 	if _, err := h.metaDB.UpdateCollection(r.Context(), id, &name, &desc, nil); err != nil {
-		http.Redirect(w, r, "/manage?err="+urlQueryEscape("更新合集失败："+err.Error()), http.StatusSeeOther)
+		http.Redirect(w, r, "/manage?tab=collections&err="+urlQueryEscape("更新合集失败："+err.Error()), http.StatusSeeOther)
 		return
 	}
 	if ids, lErr := h.listCollectionArticleIDs(r.Context(), id); lErr == nil {
 		h.syncArticlesMetaByIDs(r.Context(), ids)
 	}
-	http.Redirect(w, r, "/manage?msg="+urlQueryEscape("已更新合集"), http.StatusSeeOther)
+	http.Redirect(w, r, "/manage?tab=collections&msg="+urlQueryEscape("已更新合集"), http.StatusSeeOther)
 }
 
 // DeleteCollectionSubmit handles POST /manage/collections/{id}/delete.
@@ -1828,11 +2133,11 @@ func (h *Handler) DeleteCollectionSubmit(w http.ResponseWriter, r *http.Request)
 	id := r.PathValue("id")
 	affectedIDs, _ := h.listCollectionArticleIDs(r.Context(), id)
 	if err := h.metaDB.DeleteCollection(r.Context(), id); err != nil {
-		http.Redirect(w, r, "/manage?err="+urlQueryEscape("删除合集失败："+err.Error()), http.StatusSeeOther)
+		http.Redirect(w, r, "/manage?tab=collections&err="+urlQueryEscape("删除合集失败："+err.Error()), http.StatusSeeOther)
 		return
 	}
 	h.syncArticlesMetaByIDs(r.Context(), affectedIDs)
-	http.Redirect(w, r, "/manage?msg="+urlQueryEscape("已删除合集"), http.StatusSeeOther)
+	http.Redirect(w, r, "/manage?tab=collections&msg="+urlQueryEscape("已删除合集"), http.StatusSeeOther)
 }
 
 // ExportOPMLSubmit handles GET /manage/opml/export returning the current user's tracked bloggers as OPML 2.0.
@@ -1990,10 +2295,10 @@ func (h *Handler) CreateCollectionSubmit(w http.ResponseWriter, r *http.Request)
 	name := strings.TrimSpace(r.FormValue("name"))
 	desc := strings.TrimSpace(r.FormValue("description"))
 	if _, err := h.metaDB.CreateCollection(r.Context(), name, desc, 0); err != nil {
-		http.Redirect(w, r, "/manage?msg="+urlQueryEscape("创建合集失败："+err.Error()), http.StatusSeeOther)
+		http.Redirect(w, r, "/manage?tab=collections&err="+urlQueryEscape("创建合集失败："+err.Error()), http.StatusSeeOther)
 		return
 	}
-	http.Redirect(w, r, "/manage?msg="+urlQueryEscape("已创建合集"), http.StatusSeeOther)
+	http.Redirect(w, r, "/manage?tab=collections&msg="+urlQueryEscape("已创建合集"), http.StatusSeeOther)
 }
 
 // UpdateSiteSubmit handles POST /manage/sites/{id}.
@@ -2134,7 +2439,7 @@ func (h *Handler) MigrateSiteSubmit(w http.ResponseWriter, r *http.Request) {
 // CreateTriageRuleSubmit handles POST /manage/triage/rules.
 func (h *Handler) CreateTriageRuleSubmit(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
-		http.Redirect(w, r, "/manage?err="+urlQueryEscape("表单解析失败"), http.StatusSeeOther)
+		http.Redirect(w, r, "/manage?tab=rules&err="+urlQueryEscape("表单解析失败"), http.StatusSeeOther)
 		return
 	}
 	name := strings.TrimSpace(r.FormValue("name"))
@@ -2173,19 +2478,19 @@ func (h *Handler) CreateTriageRuleSubmit(w http.ResponseWriter, r *http.Request)
 		Action:     "mark_low_value",
 	}
 	if err := triage.ValidateRule(rule); err != nil {
-		http.Redirect(w, r, "/manage?err="+urlQueryEscape("规则校验失败："+err.Error()), http.StatusSeeOther)
+		http.Redirect(w, r, "/manage?tab=rules&err="+urlQueryEscape("规则校验失败："+err.Error()), http.StatusSeeOther)
 		return
 	}
 	if _, err := h.metaDB.CreateTriageRule(r.Context(), rule); err != nil {
-		http.Redirect(w, r, "/manage?err="+urlQueryEscape("创建规则失败："+err.Error()), http.StatusSeeOther)
+		http.Redirect(w, r, "/manage?tab=rules&err="+urlQueryEscape("创建规则失败："+err.Error()), http.StatusSeeOther)
 		return
 	}
 	if err := h.syncTriageRulesVault(r.Context()); err != nil {
 		h.logger.Error("ui sync vault triage_rules.json failed after create", "err", err)
-		http.Redirect(w, r, "/manage?err="+urlQueryEscape("规则已入库，但同步 vault 失败："+err.Error()), http.StatusSeeOther)
+		http.Redirect(w, r, "/manage?tab=rules&err="+urlQueryEscape("规则已入库，但同步 vault 失败："+err.Error()), http.StatusSeeOther)
 		return
 	}
-	http.Redirect(w, r, "/manage?msg="+urlQueryEscape("已创建分拣规则："+rule.Name), http.StatusSeeOther)
+	http.Redirect(w, r, "/manage?tab=rules&msg="+urlQueryEscape("已创建分拣规则："+rule.Name), http.StatusSeeOther)
 }
 
 // ToggleTriageRuleSubmit handles POST /manage/triage/rules/{id}/toggle.
@@ -2193,55 +2498,260 @@ func (h *Handler) ToggleTriageRuleSubmit(w http.ResponseWriter, r *http.Request)
 	id := r.PathValue("id")
 	rule, err := h.metaDB.GetTriageRule(r.Context(), id)
 	if err != nil {
-		http.Redirect(w, r, "/manage?err="+urlQueryEscape("规则不存在"), http.StatusSeeOther)
+		http.Redirect(w, r, "/manage?tab=rules&err="+urlQueryEscape("规则不存在"), http.StatusSeeOther)
 		return
 	}
 	next := !rule.Enabled
 	if _, err := h.metaDB.UpdateTriageRule(r.Context(), id, meta.TriageRulePatch{Enabled: &next}); err != nil {
-		http.Redirect(w, r, "/manage?err="+urlQueryEscape("切换规则失败："+err.Error()), http.StatusSeeOther)
+		http.Redirect(w, r, "/manage?tab=rules&err="+urlQueryEscape("切换规则失败："+err.Error()), http.StatusSeeOther)
 		return
 	}
 	if err := h.syncTriageRulesVault(r.Context()); err != nil {
 		h.logger.Error("ui sync vault triage_rules.json failed after toggle", "err", err)
-		http.Redirect(w, r, "/manage?err="+urlQueryEscape("规则已切换，但同步 vault 失败："+err.Error()), http.StatusSeeOther)
+		http.Redirect(w, r, "/manage?tab=rules&err="+urlQueryEscape("规则已切换，但同步 vault 失败："+err.Error()), http.StatusSeeOther)
 		return
 	}
 	label := "已停用规则："
 	if next {
 		label = "已启用规则："
 	}
-	http.Redirect(w, r, "/manage?msg="+urlQueryEscape(label+rule.Name), http.StatusSeeOther)
+	http.Redirect(w, r, "/manage?tab=rules&msg="+urlQueryEscape(label+rule.Name), http.StatusSeeOther)
 }
 
 // DeleteTriageRuleSubmit handles POST /manage/triage/rules/{id}/delete.
 func (h *Handler) DeleteTriageRuleSubmit(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if err := h.metaDB.DeleteTriageRule(r.Context(), id); err != nil {
-		http.Redirect(w, r, "/manage?err="+urlQueryEscape("删除规则失败："+err.Error()), http.StatusSeeOther)
+		http.Redirect(w, r, "/manage?tab=rules&err="+urlQueryEscape("删除规则失败："+err.Error()), http.StatusSeeOther)
 		return
 	}
 	if err := h.syncTriageRulesVault(r.Context()); err != nil {
 		h.logger.Error("ui sync vault triage_rules.json failed after delete", "err", err)
-		http.Redirect(w, r, "/manage?err="+urlQueryEscape("规则已删除，但同步 vault 失败："+err.Error()), http.StatusSeeOther)
+		http.Redirect(w, r, "/manage?tab=rules&err="+urlQueryEscape("规则已删除，但同步 vault 失败："+err.Error()), http.StatusSeeOther)
 		return
 	}
-	http.Redirect(w, r, "/manage?msg="+urlQueryEscape("已删除自定义规则"), http.StatusSeeOther)
+	http.Redirect(w, r, "/manage?tab=rules&msg="+urlQueryEscape("已删除自定义规则"), http.StatusSeeOther)
 }
 
 // RescanTriageSubmit handles POST /manage/triage/rescan applying active rules to non-manual articles.
 func (h *Handler) RescanTriageSubmit(w http.ResponseWriter, r *http.Request) {
 	res, err := triage.RescanLibrary(r.Context(), h.metaDB, h.vaultDir, false, h.logger)
 	if err != nil {
-		http.Redirect(w, r, "/manage?err="+urlQueryEscape("存量重扫失败："+err.Error()), http.StatusSeeOther)
+		http.Redirect(w, r, "/manage?tab=rules&err="+urlQueryEscape("存量重扫失败："+err.Error()), http.StatusSeeOther)
 		return
 	}
 	msg := fmt.Sprintf("已完成存量重扫：扫描 %d 篇，命中 %d 篇，新增移入不重要 %d 篇，恢复正常 %d 篇",
 		res.Scanned, res.Matched, res.NewlyLowValue, res.RestoredNormal)
-	http.Redirect(w, r, "/manage?msg="+urlQueryEscape(msg), http.StatusSeeOther)
+	http.Redirect(w, r, "/manage?tab=rules&msg="+urlQueryEscape(msg), http.StatusSeeOther)
 }
 
 func (h *Handler) syncTriageRulesVault(ctx context.Context) error {
 	return triage.SyncTriageRulesFromDB(ctx, h.metaDB, h.vaultDir)
+}
+
+func (h *Handler) syncOrganizeRulesVault(ctx context.Context) error {
+	return triage.SyncOrganizeRulesFromDB(ctx, h.metaDB, h.vaultDir)
+}
+
+// RenameTagSubmit handles POST /manage/tags/rename (renames or merges a tag across all articles).
+func (h *Handler) RenameTagSubmit(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		http.Redirect(w, r, "/manage?tab=tags&err="+urlQueryEscape("表单解析失败"), http.StatusSeeOther)
+		return
+	}
+	from := strings.TrimSpace(r.FormValue("from"))
+	to := strings.TrimSpace(r.FormValue("to"))
+	if from == "" || to == "" {
+		http.Redirect(w, r, "/manage?tab=tags&err="+urlQueryEscape("原标签名与目标标签名均不能为空"), http.StatusSeeOther)
+		return
+	}
+	affected, merged, rulesChanged, err := h.metaDB.RenameOrMergeTag(r.Context(), from, to)
+	if errors.Is(err, meta.ErrNotFound) {
+		http.Redirect(w, r, "/manage?tab=tags&err="+urlQueryEscape("标签不存在："+from), http.StatusSeeOther)
+		return
+	}
+	if err != nil {
+		http.Redirect(w, r, "/manage?tab=tags&err="+urlQueryEscape("更新标签失败："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	h.syncArticlesMetaByIDs(r.Context(), affected)
+	if rulesChanged {
+		if err := h.syncOrganizeRulesVault(r.Context()); err != nil {
+			h.logger.Error("ui sync vault organize_rules.json failed after tag rename", "err", err)
+			http.Redirect(w, r, "/manage?tab=tags&err="+urlQueryEscape("标签已更新，但同步 organize_rules.json 失败："+err.Error()), http.StatusSeeOther)
+			return
+		}
+	}
+	if len(affected) > 0 {
+		h.notifyFTS()
+	}
+	msg := fmt.Sprintf("已将标签「%s」重命名为「%s」（同步 %d 篇）", from, to, len(affected))
+	if merged {
+		msg = fmt.Sprintf("已将标签「%s」合并进「%s」（同步 %d 篇）", from, to, len(affected))
+	}
+	if rulesChanged {
+		msg += "，并已同步更新自动归类规则"
+	}
+	http.Redirect(w, r, "/manage?tab=tags&msg="+urlQueryEscape(msg), http.StatusSeeOther)
+}
+
+// DeleteTagSubmit handles POST /manage/tags/delete.
+func (h *Handler) DeleteTagSubmit(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		http.Redirect(w, r, "/manage?tab=tags&err="+urlQueryEscape("表单解析失败"), http.StatusSeeOther)
+		return
+	}
+	name := strings.TrimSpace(r.FormValue("name"))
+	if name == "" {
+		http.Redirect(w, r, "/manage?tab=tags&err="+urlQueryEscape("标签名不能为空"), http.StatusSeeOther)
+		return
+	}
+	affected, rulesChanged, err := h.metaDB.DeleteTag(r.Context(), name)
+	if errors.Is(err, meta.ErrNotFound) {
+		http.Redirect(w, r, "/manage?tab=tags&err="+urlQueryEscape("标签不存在："+name), http.StatusSeeOther)
+		return
+	}
+	if err != nil {
+		http.Redirect(w, r, "/manage?tab=tags&err="+urlQueryEscape("删除标签失败："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	h.syncArticlesMetaByIDs(r.Context(), affected)
+	if rulesChanged {
+		if err := h.syncOrganizeRulesVault(r.Context()); err != nil {
+			h.logger.Error("ui sync vault organize_rules.json failed after tag delete", "err", err)
+			http.Redirect(w, r, "/manage?tab=tags&err="+urlQueryEscape("标签已删除，但同步 organize_rules.json 失败："+err.Error()), http.StatusSeeOther)
+			return
+		}
+	}
+	if len(affected) > 0 {
+		h.notifyFTS()
+	}
+	msg := fmt.Sprintf("已删除标签「%s」（同步 %d 篇）", name, len(affected))
+	if rulesChanged {
+		msg += "，并已同步更新自动归类规则"
+	}
+	http.Redirect(w, r, "/manage?tab=tags&msg="+urlQueryEscape(msg), http.StatusSeeOther)
+}
+
+// CreateOrganizeRuleSubmit handles POST /manage/organize/rules.
+func (h *Handler) CreateOrganizeRuleSubmit(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		http.Redirect(w, r, "/manage?tab=rules&err="+urlQueryEscape("表单解析失败"), http.StatusSeeOther)
+		return
+	}
+	var conds []meta.TriageCondition
+	if val1 := strings.TrimSpace(r.FormValue("cond1_value")); val1 != "" {
+		conds = append(conds, meta.TriageCondition{
+			Field:    strings.TrimSpace(r.FormValue("cond1_field")),
+			Operator: strings.TrimSpace(r.FormValue("cond1_op")),
+			Value:    val1,
+		})
+	}
+	if val2 := strings.TrimSpace(r.FormValue("cond2_value")); val2 != "" {
+		conds = append(conds, meta.TriageCondition{
+			Field:    strings.TrimSpace(r.FormValue("cond2_field")),
+			Operator: strings.TrimSpace(r.FormValue("cond2_op")),
+			Value:    val2,
+		})
+	}
+	var addTags []string
+	rawTags := strings.ReplaceAll(r.FormValue("add_tags"), "，", ",")
+	for _, part := range strings.Split(rawTags, ",") {
+		if clean := strings.TrimSpace(part); clean != "" {
+			addTags = append(addTags, clean)
+		}
+	}
+	colID := strings.TrimSpace(r.FormValue("collection_id"))
+	if colID != "" {
+		if _, err := h.metaDB.GetCollection(r.Context(), colID); err != nil {
+			http.Redirect(w, r, "/manage?tab=rules&err="+urlQueryEscape("指定的专题合集不存在"), http.StatusSeeOther)
+			return
+		}
+	}
+	matchMode := strings.TrimSpace(r.FormValue("match_mode"))
+	if matchMode == "" {
+		matchMode = "any"
+	}
+	rule := meta.OrganizeRule{
+		Name:         strings.TrimSpace(r.FormValue("name")),
+		Enabled:      true,
+		Priority:     50,
+		ScopeHost:    strings.TrimSpace(r.FormValue("scope_host")),
+		MatchMode:    matchMode,
+		Conditions:   conds,
+		AddTags:      addTags,
+		CollectionID: colID,
+		MarkStarred:  r.FormValue("mark_starred") == "1",
+	}
+	if err := triage.ValidateOrganizeRule(rule); err != nil {
+		http.Redirect(w, r, "/manage?tab=rules&err="+urlQueryEscape("规则校验失败："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	if _, err := h.metaDB.CreateOrganizeRule(r.Context(), rule); err != nil {
+		http.Redirect(w, r, "/manage?tab=rules&err="+urlQueryEscape("创建自动归类规则失败："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	if err := h.syncOrganizeRulesVault(r.Context()); err != nil {
+		h.logger.Error("ui sync vault organize_rules.json failed after create", "err", err)
+		http.Redirect(w, r, "/manage?tab=rules&err="+urlQueryEscape("规则已入库，但同步 vault 失败："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, "/manage?tab=rules&msg="+urlQueryEscape("已创建自动归类规则："+rule.Name), http.StatusSeeOther)
+}
+
+// ToggleOrganizeRuleSubmit handles POST /manage/organize/rules/{id}/toggle.
+func (h *Handler) ToggleOrganizeRuleSubmit(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	rule, err := h.metaDB.GetOrganizeRule(r.Context(), id)
+	if err != nil {
+		http.Redirect(w, r, "/manage?tab=rules&err="+urlQueryEscape("规则不存在"), http.StatusSeeOther)
+		return
+	}
+	next := !rule.Enabled
+	if _, err := h.metaDB.UpdateOrganizeRule(r.Context(), id, meta.OrganizeRulePatch{Enabled: &next}); err != nil {
+		http.Redirect(w, r, "/manage?tab=rules&err="+urlQueryEscape("切换规则失败："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	if err := h.syncOrganizeRulesVault(r.Context()); err != nil {
+		h.logger.Error("ui sync vault organize_rules.json failed after toggle", "err", err)
+		http.Redirect(w, r, "/manage?tab=rules&err="+urlQueryEscape("规则已切换，但同步 vault 失败："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	label := "已停用自动归类规则："
+	if next {
+		label = "已启用自动归类规则："
+	}
+	http.Redirect(w, r, "/manage?tab=rules&msg="+urlQueryEscape(label+rule.Name), http.StatusSeeOther)
+}
+
+// DeleteOrganizeRuleSubmit handles POST /manage/organize/rules/{id}/delete.
+func (h *Handler) DeleteOrganizeRuleSubmit(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := h.metaDB.DeleteOrganizeRule(r.Context(), id); err != nil {
+		http.Redirect(w, r, "/manage?tab=rules&err="+urlQueryEscape("删除规则失败："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	if err := h.syncOrganizeRulesVault(r.Context()); err != nil {
+		h.logger.Error("ui sync vault organize_rules.json failed after delete", "err", err)
+		http.Redirect(w, r, "/manage?tab=rules&err="+urlQueryEscape("规则已删除，但同步 vault 失败："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, "/manage?tab=rules&msg="+urlQueryEscape("已删除自动归类规则"), http.StatusSeeOther)
+}
+
+// RescanOrganizeSubmit handles POST /manage/organize/rescan.
+func (h *Handler) RescanOrganizeSubmit(w http.ResponseWriter, r *http.Request) {
+	res, err := triage.RescanOrganizeLibrary(r.Context(), h.metaDB, h.vaultDir, false, h.logger)
+	if err != nil {
+		http.Redirect(w, r, "/manage?tab=rules&err="+urlQueryEscape("存量自动归类失败："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	if res.Changed > 0 {
+		h.notifyFTS()
+	}
+	msg := fmt.Sprintf("已完成自动归类：扫描 %d 篇，命中 %d 篇，更新 %d 篇（+%d 标签 / +%d 合集 / +%d 星标）",
+		res.Scanned, res.Matched, res.Changed, res.TagsAdded, res.CollectionsAdded, res.StarredCount)
+	http.Redirect(w, r, "/manage?tab=rules&msg="+urlQueryEscape(msg), http.StatusSeeOther)
 }
 
 // ArticleHistoryPage renders the IntelliJ-style Git Diff workbench for an article.
@@ -2532,19 +3042,20 @@ func (h *Handler) buildSidebar(ctx context.Context, view, siteID, colID, tag str
 		displayName = p.EffectiveDisplayName()
 	}
 	return SidebarData{
-		Counts:         counts,
-		Groups:         navGroups,
-		UngroupedSites: ungrouped,
-		Collections:    cols,
-		Tags:           tags,
-		ActiveView:     view,
-		ActiveSiteID:   siteID,
-		ActiveColID:    colID,
-		ActiveTag:      tag,
-		AuthEnabled:    h.authEnabled,
-		MultiUser:      h.multiUser,
-		Username:       username,
-		DisplayName:    displayName,
+		Counts:           counts,
+		Groups:           navGroups,
+		UngroupedSites:   ungrouped,
+		TrackedSiteCount: len(trackedSites),
+		Collections:      cols,
+		Tags:             tags,
+		ActiveView:       view,
+		ActiveSiteID:     siteID,
+		ActiveColID:      colID,
+		ActiveTag:        tag,
+		AuthEnabled:      h.authEnabled,
+		MultiUser:        h.multiUser,
+		Username:         username,
+		DisplayName:      displayName,
 	}, nil
 }
 

@@ -100,6 +100,21 @@ func (s *Server) registerTools() {
 			Handler:     s.toolListTags,
 		},
 		{
+			Name:        "yunge_list_highlights",
+			Description: "List and filter saved article text highlights and inline notes across normal-triaged articles.",
+			InputSchema: objSchema(map[string]any{
+				"color":         enumProp("Highlight color filter", []string{"yellow", "teal", "rose"}),
+				"site_id":       strProp("Filter by site ID"),
+				"collection_id": strProp("Filter by collection ID"),
+				"tag":           strProp("Filter by tag name"),
+				"query":         strProp("Search keyword matching quote, note, article title, or site title"),
+				"has_note":      boolProp("When true, return only highlights with inline annotations"),
+				"limit":         intProp("Items per page (default 25, max 100)"),
+				"page":          intProp("1-based page number"),
+			}),
+			Handler: s.toolListHighlights,
+		},
+		{
 			Name:        "yunge_get_revisions",
 			Description: "List historical content revision snapshots recorded for an article.",
 			InputSchema: objSchema(map[string]any{
@@ -385,6 +400,34 @@ func (s *Server) toolListTags(ctx context.Context, _ json.RawMessage) (any, erro
 		tags = []meta.TagSummary{}
 	}
 	return map[string]any{"items": tags}, nil
+}
+
+func (s *Server) toolListHighlights(ctx context.Context, rawArgs json.RawMessage) (any, error) {
+	var args struct {
+		Color        string `json:"color"`
+		SiteID       string `json:"site_id"`
+		CollectionID string `json:"collection_id"`
+		Tag          string `json:"tag"`
+		Query        string `json:"query"`
+		HasNote      bool   `json:"has_note"`
+		Limit        int    `json:"limit"`
+		Page         int    `json:"page"`
+	}
+	if len(rawArgs) > 0 {
+		if err := decodeArgs(rawArgs, &args); err != nil {
+			return nil, err
+		}
+	}
+	return s.metaDB.ListAllHighlights(ctx, meta.HighlightFilter{
+		Color:        args.Color,
+		SiteID:       args.SiteID,
+		CollectionID: args.CollectionID,
+		Tag:          args.Tag,
+		Query:        args.Query,
+		OnlyWithNote: args.HasNote,
+		Page:         args.Page,
+		Limit:        args.Limit,
+	})
 }
 
 func (s *Server) toolGetRevisions(ctx context.Context, rawArgs json.RawMessage) (any, error) {

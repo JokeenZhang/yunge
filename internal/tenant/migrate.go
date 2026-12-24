@@ -30,6 +30,7 @@ var legacyVaultEntries = []string{
 	".staging",
 	"yunge.json",
 	"triage_rules.json",
+	"organize_rules.json",
 }
 
 var legacyDBFiles = []string{
@@ -252,6 +253,7 @@ func ensureTargetEmpty(ctx context.Context, dstMetaPath, dstVaultDir string) err
 			{`SELECT COUNT(*) FROM sites`, "站点/博主"},
 			{`SELECT COUNT(*) FROM site_groups`, "博主分组"},
 			{`SELECT COUNT(*) FROM collections`, "专题合集"},
+			{`SELECT COUNT(*) FROM organize_rules`, "自动归类规则"},
 			{`SELECT COUNT(*) FROM triage_rules WHERE builtin = 0`, "自定义分拣规则"},
 		}
 		for _, chk := range checks {

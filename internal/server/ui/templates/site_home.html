@@ -34,7 +34,7 @@
     {{if .ActiveYear}}<input type="hidden" name="year" value="{{.ActiveYear}}">{{end}}
     <button type="submit" class="btn btn-sm">筛选</button>
     {{if .SearchQ}}
-    <a class="btn btn-sm btn-icon" href="{{.ClearSearchURL}}" title="清除搜索" aria-label="清除搜索">×</a>
+    <a class="btn btn-sm btn-icon" href="{{.ClearSearchURL}}" title="清除搜索" aria-label="清除搜索">{{icon "x"}}</a>
     {{end}}
     <a class="btn btn-sm {{if eq .Filter ""}}active{{end}}" href="{{.FilterURLAll}}">全部</a>
     <a class="btn btn-sm {{if eq .Filter "starred"}}active{{end}}" href="{{.FilterURLStarred}}">仅看星标</a>
@@ -44,10 +44,15 @@
     {{if or (gt .LowValueCount 0) (eq .Filter "low_value")}}
     <a class="btn btn-sm {{if eq .Filter "low_value"}}active{{end}}" href="{{.FilterURLLowValue}}">不重要 ({{.LowValueCount}})</a>
     {{end}}
-    <div class="seg-group" role="group" aria-label="视图模式" style="margin-left:auto;">
-      <button type="button" class="btn btn-sm active" data-list-view-btn="list" title="标准列表">列表</button>
-      <button type="button" class="btn btn-sm" data-list-view-btn="compact" title="紧凑列表">紧凑</button>
-      <button type="button" class="btn btn-sm" data-list-view-btn="card" title="卡片网格">卡片</button>
+    <div style="display:flex; align-items:center; gap:8px; margin-left:auto;">
+      {{if .Years}}
+      <button type="button" class="btn btn-sm btn-icon" id="list-select-all-btn" title="全选当前页" aria-label="全选当前页">{{icon "check-square"}}</button>
+      {{end}}
+      <div class="seg-group" role="group" aria-label="视图模式">
+        <button type="button" class="btn btn-sm active" data-list-view-btn="list" title="标准列表">列表</button>
+        <button type="button" class="btn btn-sm" data-list-view-btn="compact" title="紧凑列表">紧凑</button>
+        <button type="button" class="btn btn-sm" data-list-view-btn="card" title="卡片网格">卡片</button>
+      </div>
     </div>
   </form>
   {{if .YearTabs}}
@@ -95,7 +100,10 @@
   <div class="article-collection">
     {{range .Articles}}
     {{$cover := index $.CoverMap .ID}}
-    <div class="article-row" data-article-row="{{.ID}}">
+    <div class="article-row" data-article-row="{{.ID}}" data-active-view="{{$.Filter}}" data-filter-text="{{.Title}} {{.Excerpt}} {{.SiteHost}} {{.Author}}">
+      <label class="row-select-wrap" title="勾选批量整理 (x)">
+        <input type="checkbox" class="article-select-cb" value="{{.ID}}" aria-label="选择 {{.Title}}">
+      </label>
       <a class="article-link" href="/articles/{{.PublicID}}">
         {{if $cover}}
         <div class="article-cover-wrap"><img class="article-cover" src="{{$cover}}" alt="" loading="lazy"></div>
@@ -111,8 +119,11 @@
           <div class="meta-row">
             {{if .PublishedAt}}<span>{{shortDate .PublishedAt}}</span>{{else}}<span>{{shortDate .CreatedAt}}</span>{{end}}
             <span>{{.WordCount}} 字</span>
+            {{if .UserNote}}
+            <span class="badge badge-note" title="含个人笔记">✎ 笔记</span>
+            {{end}}
             {{if or (eq .OriginStatus "dead_404") (eq .OriginStatus "dead_dns")}}
-            <span class="badge badge-danger">原站已失联</span>
+            <span class="badge badge-rescue" title="原站已不可访问，本地已完整留存">🛡 原站失联·本地留存</span>
             {{end}}
             {{if .IsNewOrigin}}
             <span class="badge badge-ok" title="迁移后来源域名：{{.SourceHost}}">新地址</span>
@@ -127,16 +138,18 @@
         </div>
       </a>
       <div class="quick-actions">
-        <button type="button" class="btn btn-sm btn-icon {{if .IsStarred}}active{{end}}" data-ajax-star="{{.ID}}" data-starred="{{if .IsStarred}}1{{else}}0{{end}}" title="星标 / 取消星标" aria-label="星标 / 取消星标">{{if .IsStarred}}★{{else}}☆{{end}}</button>
+        <button type="button" class="btn btn-sm btn-icon" data-open-organize="{{.ID}}" title="标签与合集 (t)" aria-label="标签与合集">{{icon "tag"}}</button>
+        <button type="button" class="btn btn-sm btn-icon {{if .IsStarred}}active{{end}}" data-ajax-star="{{.ID}}" data-starred="{{if .IsStarred}}1{{else}}0{{end}}" data-icon-toggle="1" title="{{if .IsStarred}}取消星标 (s){{else}}星标 (s){{end}}" aria-label="{{if .IsStarred}}取消星标{{else}}星标{{end}}"><span class="icon-off">{{icon "star"}}</span><span class="icon-on">{{icon "star-fill"}}</span></button>
         <button
           type="button"
           class="btn btn-sm btn-icon {{if eq .TriageStatus "low_value"}}active{{end}}"
           data-ajax-triage="{{.ID}}"
           data-triage-next="{{if eq .TriageStatus "low_value"}}normal{{else}}low_value{{end}}"
           data-triage-remove="1"
-          title="{{if eq .TriageStatus "low_value"}}恢复到正常清单{{else}}移入不重要清单{{end}}"
+          data-icon-toggle="1"
+          title="{{if eq .TriageStatus "low_value"}}恢复到正常清单 (e){{else}}移入不重要清单 (e){{end}}"
           aria-label="{{if eq .TriageStatus "low_value"}}恢复到正常清单{{else}}移入不重要清单{{end}}"
-        >{{if eq .TriageStatus "low_value"}}↩{{else}}⊘{{end}}</button>
+        ><span class="icon-off">{{icon "eye-off"}}</span><span class="icon-on">{{icon "undo"}}</span></button>
       </div>
     </div>
     {{end}}
@@ -151,7 +164,7 @@
   <div class="pager-links">
     {{if .HasPrev}}
     <a class="btn btn-sm" href="{{.FirstPageURL}}">首页</a>
-    <a class="btn btn-sm btn-icon" href="{{.PrevPageURL}}" title="上一页" aria-label="上一页">←</a>
+    <a class="btn btn-sm btn-icon" href="{{.PrevPageURL}}" title="上一页" aria-label="上一页">{{icon "chevron-left"}}</a>
     {{end}}
     {{range .PageItems}}
       {{if .Ellipsis}}
@@ -161,7 +174,7 @@
       {{end}}
     {{end}}
     {{if .HasMore}}
-    <a class="btn btn-sm btn-icon" href="{{.NextURL}}" title="下一页" aria-label="下一页">→</a>
+    <a class="btn btn-sm btn-icon" href="{{.NextURL}}" title="下一页" aria-label="下一页">{{icon "chevron-right"}}</a>
     <a class="btn btn-sm" href="{{.LastPageURL}}">末页</a>
     {{end}}
   </div>

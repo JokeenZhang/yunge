@@ -114,6 +114,54 @@ func FilterMonitoredSites(sites []Site) []Site {
 	return out
 }
 
+// ArticleHighlight represents a persistent text highlight and optional inline note on an article.
+type ArticleHighlight struct {
+	ID        string `json:"id"`
+	ArticleID string `json:"article_id,omitempty"`
+	Quote     string `json:"quote"`
+	Prefix    string `json:"prefix,omitempty"`
+	Suffix    string `json:"suffix,omitempty"`
+	Color     string `json:"color"`
+	Note      string `json:"note,omitempty"`
+	CreatedAt string `json:"created_at"`
+	UpdatedAt string `json:"updated_at"`
+}
+
+// HighlightEntry enriches a highlight with parent article and site metadata for global views and export.
+type HighlightEntry struct {
+	ArticleHighlight
+	ArticlePublicID string `json:"article_public_id"`
+	ArticleTitle    string `json:"article_title"`
+	ArticleURL      string `json:"article_url"`
+	ArticleUserNote string `json:"article_user_note,omitempty"`
+	SiteID          string `json:"site_id"`
+	SiteTitle       string `json:"site_title"`
+	SiteHost        string `json:"site_host"`
+	ArchivedAt      string `json:"archived_at,omitempty"`
+}
+
+// HighlightFilter controls filtering and pagination for global highlight queries and exports.
+type HighlightFilter struct {
+	Color        string
+	SiteID       string
+	CollectionID string
+	Tag          string
+	Query        string
+	OnlyWithNote bool
+	Page         int
+	Limit        int
+}
+
+// HighlightListPage holds a paginated batch of global highlight entries.
+type HighlightListPage struct {
+	Items      []HighlightEntry `json:"items"`
+	Total      int              `json:"total"`
+	Page       int              `json:"page"`
+	TotalPages int              `json:"total_pages"`
+	HasPrev    bool             `json:"has_prev"`
+	HasMore    bool             `json:"has_more"`
+}
+
 // Article represents an archived or queued article record in meta.sqlite.
 type Article struct {
 	ID                  string   `json:"id"`
@@ -159,9 +207,11 @@ type Article struct {
 	ArchivedAt          string   `json:"archived_at,omitempty"`
 	CreatedAt           string   `json:"created_at"`
 	UpdatedAt           string   `json:"updated_at"`
-	Tags                []string `json:"tags,omitempty"`
-	CollectionIDs       []string `json:"collection_ids,omitempty"`
-	CollectionNames     []string `json:"collection_names,omitempty"`
+	Tags                []string           `json:"tags,omitempty"`
+	CollectionIDs       []string           `json:"collection_ids,omitempty"`
+	CollectionNames     []string           `json:"collection_names,omitempty"`
+	Highlights          []ArticleHighlight `json:"highlights,omitempty"`
+	HighlightCount      int                `json:"highlight_count,omitempty"`
 }
 
 // PublicID returns the canonical short_id for external URLs, falling back to ID.
@@ -222,6 +272,8 @@ type ArticleFilter struct {
 	Limit         int
 	SortBy        string
 	Year          string
+	ActivityMode  string
+	SinceRFC3339  string
 }
 
 // SiteYearCount represents the article count for a single publication year on a site.
@@ -358,8 +410,10 @@ type ViewCounts struct {
 	OriginDead  int `json:"origin_dead"`
 	Adhoc       int `json:"adhoc"`
 	NeedsManual int `json:"needs_manual"`
-	LowValue    int `json:"low_value"`
-	QueuedJobs  int `json:"queued_jobs"`
+	LowValue       int `json:"low_value"`
+	RecentActivity int `json:"recent_activity"`
+	Highlights     int `json:"highlights"`
+	QueuedJobs     int `json:"queued_jobs"`
 }
 
 // TriageCondition defines a single field predicate inside a triage rule.
@@ -395,4 +449,34 @@ type TriageRulePatch struct {
 	MatchMode  *string
 	Conditions *[]TriageCondition
 	Action     *string
+}
+
+// OrganizeRule defines an additive auto-organization rule applying tags, collection membership, or star.
+type OrganizeRule struct {
+	ID           string            `json:"id"`
+	Name         string            `json:"name"`
+	Enabled      bool              `json:"enabled"`
+	Priority     int               `json:"priority"`
+	ScopeHost    string            `json:"scope_host,omitempty"`
+	MatchMode    string            `json:"match_mode"`
+	Conditions   []TriageCondition `json:"conditions"`
+	AddTags        []string          `json:"add_tags,omitempty"`
+	CollectionID   string            `json:"collection_id,omitempty"`
+	CollectionName string            `json:"collection_name,omitempty"`
+	MarkStarred    bool              `json:"mark_starred,omitempty"`
+	CreatedAt    string            `json:"created_at"`
+	UpdatedAt    string            `json:"updated_at"`
+}
+
+// OrganizeRulePatch holds optional partial updates to an existing auto-organization rule.
+type OrganizeRulePatch struct {
+	Name         *string
+	Enabled      *bool
+	Priority     *int
+	ScopeHost    *string
+	MatchMode    *string
+	Conditions   *[]TriageCondition
+	AddTags      *[]string
+	CollectionID *string
+	MarkStarred  *bool
 }

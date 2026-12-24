@@ -2,7 +2,7 @@
 <div class="diff-workbench" data-article-id="{{.Article.PublicID}}" data-changed-hunks="{{.Diff.ChangedHunks}}">
   <div class="topbar diff-toolbar">
     <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; min-width:0;">
-      <a class="btn btn-sm btn-icon" href="/articles/{{.Article.PublicID}}" title="返回" aria-label="返回">←</a>
+      <a class="btn btn-sm btn-icon" href="/articles/{{.Article.PublicID}}" title="返回" aria-label="返回">{{icon "arrow-left"}}</a>
       <h2 class="diff-page-title" title="{{.Article.Title}}">历史版本 · {{.Article.Title}}</h2>
       <span class="badge">{{len .Revisions}} 版快照</span>
     </div>
@@ -34,9 +34,9 @@
         <button type="button" class="btn btn-sm {{if eq .Mode "preview"}}active{{end}}" data-diff-mode-btn="preview">快照预览</button>
       </div>
       <div class="diff-hunk-nav" role="group" aria-label="差异块导航">
-        <button type="button" id="diff-prev-hunk" class="btn btn-sm btn-icon" title="上一处变更 (p)" aria-label="上一处变更">↑</button>
+        <button type="button" id="diff-prev-hunk" class="btn btn-sm btn-icon" title="上一处变更 (p)" aria-label="上一处变更">{{icon "chevron-up"}}</button>
         <span id="diff-hunk-counter" class="muted diff-hunk-counter">0 / {{.Diff.ChangedHunks}}</span>
-        <button type="button" id="diff-next-hunk" class="btn btn-sm btn-icon" title="下一处变更 (n)" aria-label="下一处变更">↓</button>
+        <button type="button" id="diff-next-hunk" class="btn btn-sm btn-icon" title="下一处变更 (n)" aria-label="下一处变更">{{icon "chevron-down"}}</button>
       </div>
       <label class="diff-toolbar-check">
         <input type="checkbox" id="diff-collapse-toggle" checked>

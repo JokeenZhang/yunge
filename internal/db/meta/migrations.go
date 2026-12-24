@@ -403,4 +403,57 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_articles_short_id ON articles(short_id) WH
 ALTER TABLE articles ADD COLUMN siyuan_block_id TEXT NOT NULL DEFAULT '';
 `,
 	},
+	{
+		version: 15,
+		sql: `
+-- Storage-First article text highlights and inline annotations.
+CREATE TABLE IF NOT EXISTS article_highlights (
+	id          TEXT PRIMARY KEY,
+	article_id  TEXT NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+	quote       TEXT NOT NULL,
+	prefix      TEXT NOT NULL DEFAULT '',
+	suffix      TEXT NOT NULL DEFAULT '',
+	color       TEXT NOT NULL DEFAULT 'yellow' CHECK (color IN ('yellow', 'teal', 'rose')),
+	note        TEXT NOT NULL DEFAULT '',
+	created_at  TEXT NOT NULL,
+	updated_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_article_highlights_art
+	ON article_highlights(article_id, created_at ASC, id ASC);
+`,
+	},
+	{
+		version: 16,
+		sql: `
+-- Additive auto-organization rules (tags, collection, star) persisted alongside vault/organize_rules.json.
+CREATE TABLE IF NOT EXISTS organize_rules (
+	id              TEXT PRIMARY KEY,
+	name            TEXT NOT NULL,
+	enabled         INTEGER NOT NULL DEFAULT 1,
+	priority        INTEGER NOT NULL DEFAULT 50,
+	scope_host      TEXT NOT NULL DEFAULT '',
+	match_mode      TEXT NOT NULL DEFAULT 'any' CHECK (match_mode IN ('any', 'all')),
+	conditions_json TEXT NOT NULL DEFAULT '[]',
+	add_tags_json   TEXT NOT NULL DEFAULT '[]',
+	collection_id   TEXT NOT NULL DEFAULT '',
+	mark_starred    INTEGER NOT NULL DEFAULT 0,
+	created_at      TEXT NOT NULL,
+	updated_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_organize_rules_priority
+	ON organize_rules(enabled, priority ASC, created_at ASC);
+`,
+	},
+	{
+		version: 17,
+		sql: `
+-- Per-host crawl pause state (user_id is empty string in single-user mode).
+CREATE TABLE IF NOT EXISTS paused_hosts (
+	user_id   TEXT NOT NULL DEFAULT '',
+	host      TEXT NOT NULL,
+	paused_at TEXT NOT NULL,
+	PRIMARY KEY (user_id, host)
+);
+`,
+	},
 }

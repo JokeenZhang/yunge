@@ -273,6 +273,49 @@ func TestUIPrefsSeparateWebAndDesktopNamespaces(t *testing.T) {
 	if ow.Desktop["window_width"] != float64(1440) || ow.Desktop["shortcut_capture"] != "Cmd+Shift+Y" {
 		t.Fatalf("overwrite with nil desktop wiped desktop settings: %+v", ow.Desktop)
 	}
+
+	// Sepia theme must round-trip cleanly; unknown themes must be dropped by sanitization.
+	sepia, err := ImportUIPrefs(ctx, db, vaultDir, UIPrefsBundle{
+		SchemaVersion: SchemaVersion,
+		Kind:          KindUIPrefs,
+		Web:           WebUIPrefs{Theme: "sepia"},
+	}, ModeMerge)
+	if err != nil {
+		t.Fatalf("merge sepia ui prefs: %v", err)
+	}
+	if sepia.Web.Theme != "sepia" {
+		t.Fatalf("expected sepia theme preserved, got %q", sepia.Web.Theme)
+	}
+	reloaded, err := ExportUIPrefs(ctx, db)
+	if err != nil || reloaded.Web.Theme != "sepia" {
+		t.Fatalf("expected exported theme sepia, got %q err=%v", reloaded.Web.Theme, err)
+	}
+	if sanitized := SanitizeWebUIPrefs(WebUIPrefs{Theme: "neon"}); sanitized.Theme != "" {
+		t.Fatalf("expected unknown theme stripped, got %q", sanitized.Theme)
+	}
+
+	// Reader 2.0 typography preferences (xl, serif, wide) round-trip cleanly.
+	typo, err := ImportUIPrefs(ctx, db, vaultDir, UIPrefsBundle{
+		SchemaVersion: SchemaVersion,
+		Kind:          KindUIPrefs,
+		Web: WebUIPrefs{
+			FontSize:    "xl",
+			FontFamily:  "serif",
+			ReaderWidth: "wide",
+		},
+	}, ModeMerge)
+	if err != nil {
+		t.Fatalf("merge reader typography prefs: %v", err)
+	}
+	if typo.Web.FontSize != "xl" || typo.Web.FontFamily != "serif" || typo.Web.ReaderWidth != "wide" {
+		t.Fatalf("unexpected reader typography prefs: %+v", typo.Web)
+	}
+	if bad := SanitizeWebUIPrefs(WebUIPrefs{FontFamily: "comic", ReaderWidth: "huge", FontSize: "xxl"}); bad.FontFamily != "" || bad.ReaderWidth != "" || bad.FontSize != "" {
+		t.Fatalf("expected invalid typography prefs stripped: %+v", bad)
+	}
+	if full := SanitizeWebUIPrefs(WebUIPrefs{ReaderWidth: "full"}); full.ReaderWidth != "full" {
+		t.Fatalf("expected full reader_width preserved, got %q", full.ReaderWidth)
+	}
 }
 
 func TestWebDAVSecurityAndConfigUpdateGuards(t *testing.T) {
@@ -360,5 +403,62 @@ func TestWebDAVSecurityAndConfigUpdateGuards(t *testing.T) {
 	defOn, _ := db.GetAdCleanDefaultEnabled(ctx)
 	if defOn {
 		t.Fatal("merge import with omitted default_enabled must not flip false -> true")
+	}
+
+	// OrganizeRules backup export/import round-trip, collection_name remapping, and legacy overwrite safety.
+	vaultDir := t.TempDir()
+	_, err = db.CreateOrganizeRule(ctx, meta.OrganizeRule{
+		ID:          "org-legacy-1",
+		Name:        "Legacy Guard Rule",
+		Enabled:     true,
+		Priority:    10,
+		MatchMode:   "any",
+		Conditions:  []meta.TriageCondition{{Field: "title", Operator: "contains", Value: "Backup"}},
+		AddTags:     []string{"Ops"},
+		MarkStarred: true,
+	})
+	if err != nil {
+		t.Fatalf("create organize rule: %v", err)
+	}
+	// Legacy bundle omitting organize_rules must NOT wipe existing rules in EITHER merge OR overwrite mode.
+	for _, m := range []string{ModeMerge, ModeOverwrite} {
+		if _, err := ImportUserData(ctx, db, vaultDir, UserDataBundle{
+			SchemaVersion: SchemaVersion,
+			Kind:          KindUserData,
+			OrganizeRules: nil,
+		}, m); err != nil {
+			t.Fatalf("import legacy bundle (%s): %v", m, err)
+		}
+		if got, _ := db.ListOrganizeRules(ctx); len(got) != 1 {
+			t.Fatalf("legacy %s wiped organize rules: %+v", m, got)
+		}
+	}
+
+	// Create collection after legacy overwrite tests, then verify cross-DB collection_name remapping.
+	srcCol, err := db.CreateCollection(ctx, "Ops 合集", "", 0)
+	if err != nil {
+		t.Fatalf("create source collection: %v", err)
+	}
+	if _, err := db.UpdateOrganizeRule(ctx, "org-legacy-1", meta.OrganizeRulePatch{CollectionID: &srcCol.ID}); err != nil {
+		t.Fatalf("attach collection to organize rule: %v", err)
+	}
+
+	exported, err := ExportUserData(ctx, db)
+	if err != nil || len(exported.OrganizeRules) != 1 || exported.OrganizeRules[0].CollectionName != "Ops 合集" {
+		t.Fatalf("export organize rules failed: %+v err=%v", exported.OrganizeRules, err)
+	}
+	db2, _ := openTestMetaDB(t)
+	vaultDir2 := t.TempDir()
+	rep, err := ImportUserData(ctx, db2, vaultDir2, exported, ModeOverwrite)
+	if err != nil || rep.OrganizeImported != 1 {
+		t.Fatalf("import organize rules failed: %+v err=%v", rep, err)
+	}
+	gotRules, err := db2.ListOrganizeRules(ctx)
+	if err != nil || len(gotRules) != 1 || gotRules[0].ID != "org-legacy-1" {
+		t.Fatalf("restored organize rules mismatch: %+v err=%v", gotRules, err)
+	}
+	dstCol, err := db2.GetCollection(ctx, gotRules[0].CollectionID)
+	if err != nil || dstCol.Name != "Ops 合集" || gotRules[0].CollectionID == srcCol.ID {
+		t.Fatalf("expected imported organize rule collection_id remapped to new ULID, rule=%+v col=%+v err=%v", gotRules[0], dstCol, err)
 	}
 }

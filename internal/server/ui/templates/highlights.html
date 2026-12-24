@@ -1,0 +1,145 @@
+{{define "content"}}
+<div class="topbar" style="margin-bottom:12px;">
+  <div class="list-topbar-left">
+    <h2 style="margin:0; font-size:18px;">摘录与笔记</h2>
+    <span class="muted" style="font-size:12px;" id="hl-hub-total">共 {{.Total}} 条</span>
+  </div>
+  <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+    <a class="btn btn-sm btn-icon" href="{{.ExportURL}}" download="yunge-highlights.md" title="导出当前筛选结果为 Markdown" aria-label="导出当前筛选结果为 Markdown">{{icon "download"}}</a>
+  </div>
+</div>
+
+<form method="get" action="/highlights" class="card hl-hub-filter">
+  <div class="hl-filter-row">
+    <input type="text" name="q" value="{{.SearchQ}}" placeholder="搜索摘录原文、批注、文章标题或站点…" aria-label="搜索摘录与批注" style="flex:1 1 220px; min-width:160px;">
+    <div class="hl-filter-colors" role="group" aria-label="按颜色筛选">
+      <a class="btn btn-sm {{if eq .Color ""}}active{{end}}" href="{{.ColorAllURL}}">全部</a>
+      <a class="hl-dot-filter {{if eq .Color "yellow"}}active{{end}}" href="{{.ColorYellowURL}}" title="黄色高亮" aria-label="黄色高亮"><span class="hl-dot hl-dot-yellow"></span></a>
+      <a class="hl-dot-filter {{if eq .Color "teal"}}active{{end}}" href="{{.ColorTealURL}}" title="青色高亮" aria-label="青色高亮"><span class="hl-dot hl-dot-teal"></span></a>
+      <a class="hl-dot-filter {{if eq .Color "rose"}}active{{end}}" href="{{.ColorRoseURL}}" title="红色高亮" aria-label="红色高亮"><span class="hl-dot hl-dot-rose"></span></a>
+    </div>
+    <label class="diff-toolbar-check" style="white-space:nowrap;">
+      <input type="checkbox" name="has_note" value="1" {{if .HasNote}}checked{{end}}>
+      <span>仅含批注</span>
+    </label>
+  </div>
+  <div class="hl-filter-row">
+    <select name="site_id" aria-label="按站点筛选" style="flex:1 1 160px;">
+      <option value="">全部站点</option>
+      {{range .Sites}}
+      <option value="{{.ID}}" {{if eq $.SiteID .ID}}selected{{end}}>{{.Title}}</option>
+      {{end}}
+    </select>
+    <select name="collection_id" aria-label="按合集筛选" style="flex:1 1 150px;">
+      <option value="">全部合集</option>
+      {{range .Collections}}
+      <option value="{{.ID}}" {{if eq $.CollectionID .ID}}selected{{end}}>{{.Name}}</option>
+      {{end}}
+    </select>
+    <select name="tag" aria-label="按标签筛选" style="flex:1 1 130px;">
+      <option value="">全部标签</option>
+      {{range .Tags}}
+      <option value="{{.Name}}" {{if eq $.Tag .Name}}selected{{end}}>#{{.Name}}</option>
+      {{end}}
+    </select>
+    {{if .Color}}<input type="hidden" name="color" value="{{.Color}}">{{end}}
+    {{if ne .Limit 25}}<input type="hidden" name="limit" value="{{.Limit}}">{{end}}
+    <button type="submit" class="btn btn-sm btn-primary">筛选</button>
+    {{if .HasFilters}}
+    <a class="btn btn-sm btn-icon" href="/highlights" title="清除筛选" aria-label="清除筛选">{{icon "x"}}</a>
+    {{end}}
+  </div>
+</form>
+
+{{if .ReviewItems}}
+<section class="card hl-review-card" id="hl-review-card" aria-label="今日重温">
+  <div class="hl-review-head">
+    <span class="nav-label" style="padding:0;">今日重温</span>
+    <button type="button" class="btn btn-sm btn-icon" id="hl-review-refresh" title="换一批重温" aria-label="换一批重温">{{icon "refresh"}}</button>
+  </div>
+  <div class="hl-review-grid" id="hl-review-grid">
+    {{range .ReviewItems}}
+    <a class="hl-review-item hl-card-{{.Color}}" href="/articles/{{.ArticlePublicID}}#hl-{{.ID}}">
+      <p class="hl-review-quote">{{.Quote}}</p>
+      {{if .Note}}<div class="hl-review-note">{{.Note}}</div>{{end}}
+      <div class="hl-review-meta">{{.ArticleTitle}} · {{.SiteHost}}</div>
+    </a>
+    {{end}}
+  </div>
+</section>
+{{end}}
+
+{{if .Items}}
+<div class="hl-feed-list" id="global-highlights-list">
+  {{range .Items}}
+  <article class="card hl-feed-card hl-card-{{.Color}}" data-hl-feed-card="{{.ID}}" data-article-id="{{.ArticleID}}">
+    <div class="hl-feed-head">
+      <div style="min-width:0; display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+        <a class="hl-feed-article" href="/articles/{{.ArticlePublicID}}#hl-{{.ID}}" title="打开原文并定位此摘录">{{.ArticleTitle}}</a>
+        <span class="muted" style="font-size:12px;">{{.SiteHost}} · {{shortDateTime .UpdatedAt}}</span>
+      </div>
+      <div style="display:flex; align-items:center; gap:6px; flex-shrink:0;">
+        <div class="hl-color-dots" role="group" aria-label="更改高亮颜色">
+          <button type="button" class="hl-dot-btn hl-dot-yellow {{if eq .Color "yellow"}}active{{end}}" data-hl-feed-color="yellow" title="切换为黄色" aria-label="切换为黄色" aria-pressed="{{if eq .Color "yellow"}}true{{else}}false{{end}}"></button>
+          <button type="button" class="hl-dot-btn hl-dot-teal {{if eq .Color "teal"}}active{{end}}" data-hl-feed-color="teal" title="切换为青色" aria-label="切换为青色" aria-pressed="{{if eq .Color "teal"}}true{{else}}false{{end}}"></button>
+          <button type="button" class="hl-dot-btn hl-dot-rose {{if eq .Color "rose"}}active{{end}}" data-hl-feed-color="rose" title="切换为红色" aria-label="切换为红色" aria-pressed="{{if eq .Color "rose"}}true{{else}}false{{end}}"></button>
+        </div>
+        <a class="btn btn-sm btn-icon" href="/articles/{{.ArticlePublicID}}#hl-{{.ID}}" title="跳转原文定位" aria-label="跳转原文定位">{{icon "external"}}</a>
+        <button type="button" class="btn btn-sm btn-icon btn-danger" data-hl-feed-delete="1" title="删除此摘录" aria-label="删除此摘录">{{icon "trash"}}</button>
+      </div>
+    </div>
+    <a class="hl-feed-quote-link" href="/articles/{{.ArticlePublicID}}#hl-{{.ID}}">
+      <blockquote class="hl-feed-quote">{{.Quote}}</blockquote>
+    </a>
+    <div class="hl-feed-note-wrap">
+      <textarea class="hl-feed-note" rows="2" placeholder="添加行内批注（失焦或 ⌘S / Ctrl+S 自动保存）…" aria-label="行内批注">{{.Note}}</textarea>
+      <div class="hl-feed-note-foot">
+        <span class="note-save-status" data-hl-save-status="1"></span>
+      </div>
+    </div>
+  </article>
+  {{end}}
+</div>
+{{else}}
+<div class="card empty-state">
+  {{if .HasFilters}}当前筛选条件下暂无匹配摘录，可调整关键词或清除筛选。{{else}}还没有任何划词摘录。打开任意文章并选中文字即可快速高亮、写批注。{{end}}
+</div>
+{{end}}
+
+{{if or (gt .TotalPages 1) .HasMore}}
+<div class="pager">
+  <span class="muted">共 {{.Total}} 条{{if gt .TotalPages 0}} · 第 {{.Page}} / {{.TotalPages}} 页{{end}}</span>
+  <div class="pager-links">
+    {{if and .HasPrev (gt .TotalPages 1)}}
+    <a class="btn btn-sm" href="{{.FirstPageURL}}">首页</a>
+    <a class="btn btn-sm btn-icon" href="{{.PrevPageURL}}" title="上一页" aria-label="上一页">{{icon "chevron-left"}}</a>
+    {{end}}
+    {{range .PageItems}}
+      {{if .Ellipsis}}
+      <span class="muted" style="padding:0 4px;">…</span>
+      {{else}}
+      <a class="btn btn-sm {{if .Active}}btn-primary{{end}}" href="{{.URL}}">{{.Label}}</a>
+      {{end}}
+    {{end}}
+    {{if .HasMore}}
+    <a class="btn btn-sm btn-icon" href="{{.NextURL}}" title="下一页" aria-label="下一页">{{icon "chevron-right"}}</a>
+    {{if gt .TotalPages 1}}<a class="btn btn-sm" href="{{.LastPageURL}}">末页</a>{{end}}
+    {{end}}
+  </div>
+  {{if gt .TotalPages 1}}
+  <form method="get" action="/highlights" class="page-jump">
+    {{if .Color}}<input type="hidden" name="color" value="{{.Color}}">{{end}}
+    {{if .SiteID}}<input type="hidden" name="site_id" value="{{.SiteID}}">{{end}}
+    {{if .CollectionID}}<input type="hidden" name="collection_id" value="{{.CollectionID}}">{{end}}
+    {{if .Tag}}<input type="hidden" name="tag" value="{{.Tag}}">{{end}}
+    {{if .SearchQ}}<input type="hidden" name="q" value="{{.SearchQ}}">{{end}}
+    {{if .HasNote}}<input type="hidden" name="has_note" value="1">{{end}}
+    <input type="hidden" name="limit" value="{{.Limit}}">
+    <span class="muted">跳到</span>
+    <input type="number" name="page" min="1" max="{{.TotalPages}}" value="{{.Page}}">
+    <button type="submit" class="btn btn-sm">跳转</button>
+  </form>
+  {{end}}
+</div>
+{{end}}
+{{end}}

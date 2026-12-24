@@ -28,7 +28,29 @@ func LoadSharedAssets(logger *slog.Logger) (*SharedAssets, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	sub, err := fs.Sub(embeddedFS, "static")
+	if err != nil {
+		return nil, err
+	}
+	hasher := sha256.New()
+	if err := fs.WalkDir(sub, ".", func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil || d.IsDir() {
+			return walkErr
+		}
+		if raw, rErr := fs.ReadFile(sub, path); rErr == nil {
+			hasher.Write([]byte(path))
+			hasher.Write(raw)
+		}
+		return nil
+	}); err != nil {
+		logger.Warn("compute static etag failed", "err", err)
+	}
+	assetVer := hex.EncodeToString(hasher.Sum(nil)[:8])
+	staticETag := `W/"` + assetVer + `"`
+
 	funcMap := template.FuncMap{
+		"assetVersion": func() string { return assetVer },
+		"icon":         renderSVGIcon,
 		"shortDate": func(raw string) string {
 			if len(raw) >= 10 {
 				return raw[:10]
@@ -132,7 +154,7 @@ func LoadSharedAssets(logger *slog.Logger) (*SharedAssets, error) {
 	}
 
 	userPages := []string{
-		"list.html", "search.html", "article.html", "history.html",
+		"list.html", "search.html", "article.html", "history.html", "highlights.html",
 		"jobs.html", "sites.html", "site_home.html", "discover.html",
 		"import.html", "backup.html", "account.html", "go_missing.html",
 	}
@@ -164,25 +186,6 @@ func LoadSharedAssets(logger *slog.Logger) (*SharedAssets, error) {
 		}
 		tmpls[p] = t
 	}
-
-	sub, err := fs.Sub(embeddedFS, "static")
-	if err != nil {
-		return nil, err
-	}
-	hasher := sha256.New()
-	if err := fs.WalkDir(sub, ".", func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil || d.IsDir() {
-			return walkErr
-		}
-		if raw, rErr := fs.ReadFile(sub, path); rErr == nil {
-			hasher.Write([]byte(path))
-			hasher.Write(raw)
-		}
-		return nil
-	}); err != nil {
-		logger.Warn("compute static etag failed", "err", err)
-	}
-	staticETag := `W/"` + hex.EncodeToString(hasher.Sum(nil)[:8]) + `"`
 
 	return &SharedAssets{
 		Templates:  tmpls,
@@ -269,4 +272,56 @@ func (a *SharedAssets) ServeStatic(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	http.StripPrefix("/static/", a.StaticFS).ServeHTTP(w, r)
+}
+
+var svgIconPaths = map[string]string{
+	"arrow-left":      `<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>`,
+	"arrow-up":        `<path d="m5 12 7-7 7 7"/><path d="M12 19V5"/>`,
+	"sidebar":         `<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/>`,
+	"fullscreen":      `<path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/>`,
+	"exit-fullscreen": `<path d="M8 3v3a2 2 0 0 1-2 2H3"/><path d="M21 8h-3a2 2 0 0 1-2-2V3"/><path d="M3 16h3a2 2 0 0 1 2 2v3"/><path d="M16 21v-3a2 2 0 0 1 2-2h3"/>`,
+	"star":            `<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>`,
+	"star-fill":       `<polygon fill="currentColor" points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>`,
+	"more":            `<circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="5" cy="12" r="1.2" fill="currentColor" stroke="none"/>`,
+	"tag":             `<path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z"/><circle cx="7.5" cy="7.5" r="1" fill="currentColor" stroke="none"/>`,
+	"folder":          `<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>`,
+	"eye-off":         `<path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/>`,
+	"undo":            `<path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/>`,
+	"trash":           `<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>`,
+	"settings":        `<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>`,
+	"search":          `<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>`,
+	"plus":            `<path d="M5 12h14"/><path d="M12 5v14"/>`,
+	"menu":            `<path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h16"/>`,
+	"x":               `<path d="M18 6 6 18"/><path d="m6 6 12 12"/>`,
+	"history":         `<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/>`,
+	"save":            `<path d="M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7"/><path d="M7 3v4a1 1 0 0 0 1 1h7"/>`,
+	"download":        `<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/>`,
+	"check-square":    `<rect width="18" height="18" x="3" y="3" rx="2"/><path d="m9 12 2 2 4-4"/>`,
+	"chevron-left":    `<path d="m15 18-6-6 6-6"/>`,
+	"chevron-right":   `<path d="m9 18 6-6-6-6"/>`,
+	"chevron-up":      `<path d="m18 15-6-6-6 6"/>`,
+	"chevron-down":    `<path d="m6 9 6 6 6-6"/>`,
+	"theme":           `<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>`,
+	"note":            `<path d="M12 20h9"/><path d="M16.376 3.622a1 1 0 0 1 3.002 3.002L7.368 18.635a2 2 0 0 1-.855.506l-2.872.838a.5.5 0 0 1-.62-.62l.838-2.872a2 2 0 0 1 .506-.854z"/>`,
+	"refresh":         `<path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>`,
+	"external":        `<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>`,
+	"quote":           `<path d="M16 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/><path d="M5 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/>`,
+	"compass":         `<circle cx="12" cy="12" r="10"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/>`,
+	"layers":          `<path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/>`,
+	"sliders":         `<line x1="4" x2="4" y1="21" y2="14"/><line x1="4" x2="4" y1="10" y2="3"/><line x1="12" x2="12" y1="21" y2="12"/><line x1="12" x2="12" y1="8" y2="3"/><line x1="20" x2="20" y1="21" y2="16"/><line x1="20" x2="20" y1="12" y2="3"/><line x1="2" x2="6" y1="14" y2="14"/><line x1="10" x2="14" y1="8" y2="8"/><line x1="18" x2="22" y1="16" y2="16"/>`,
+	"log-out":         `<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/>`,
+}
+
+func renderSVGIcon(name string) template.HTML {
+	body, ok := svgIconPaths[name]
+	if !ok {
+		return ""
+	}
+	cls := "ui-icon"
+	if name == "star" || name == "star-fill" {
+		cls = "ui-icon ui-icon-star"
+	}
+	return template.HTML(
+		`<svg class="` + cls + `" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">` + body + `</svg>`,
+	)
 }

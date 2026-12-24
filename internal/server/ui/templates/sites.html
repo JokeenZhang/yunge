@@ -1,6 +1,6 @@
 {{define "content"}}
-<div class="topbar">
-  <h2 style="margin:0; font-size:18px;">追踪博主与专题合集管理</h2>
+<div class="topbar" style="margin-bottom:10px;">
+  <h2 style="margin:0; font-size:18px;">管理台</h2>
   <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
     <a class="btn btn-sm" href="/manage/opml/export?monitored=1">导出监控中 OPML ({{.MonitoredCount}})</a>
     <a class="btn btn-sm" href="/manage/opml/export">导出全部追踪博主 OPML ({{.TrackedCount}})</a>
@@ -14,17 +14,43 @@
 <div class="flash flash-err">{{.FlashError}}</div>
 {{end}}
 
-<div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(320px, 1fr)); gap:16px; margin-bottom:16px;">
-  <div class="card">
+<nav class="manage-tabs" role="tablist" aria-label="管理分类">
+  <button type="button" class="manage-tab {{if eq .ActiveTab "sites"}}active{{end}}" data-manage-tab="sites" role="tab" aria-selected="{{if eq .ActiveTab "sites"}}true{{else}}false{{end}}">
+    <span>博主与分组</span>
+    <span class="nav-count">{{len .Sites}}</span>
+  </button>
+  <button type="button" class="manage-tab {{if eq .ActiveTab "collections"}}active{{end}}" data-manage-tab="collections" role="tab" aria-selected="{{if eq .ActiveTab "collections"}}true{{else}}false{{end}}">
+    <span>专题合集</span>
+    <span class="nav-count">{{len .Collections}}</span>
+  </button>
+  <button type="button" class="manage-tab {{if eq .ActiveTab "tags"}}active{{end}}" data-manage-tab="tags" role="tab" aria-selected="{{if eq .ActiveTab "tags"}}true{{else}}false{{end}}">
+    <span>标签治理</span>
+    <span class="nav-count">{{len .AllTags}}</span>
+  </button>
+  <button type="button" class="manage-tab {{if eq .ActiveTab "rules"}}active{{end}}" data-manage-tab="rules" role="tab" aria-selected="{{if eq .ActiveTab "rules"}}true{{else}}false{{end}}">
+    <span>自动规则</span>
+    <span class="nav-count">{{.RuleCount}}</span>
+  </button>
+  <button type="button" class="manage-tab {{if eq .ActiveTab "adclean"}}active{{end}}" data-manage-tab="adclean" role="tab" aria-selected="{{if eq .ActiveTab "adclean"}}true{{else}}false{{end}}">
+    <span>阅读净化</span>
+    <span class="nav-count">{{len .AdCleanRules}}</span>
+  </button>
+  <button type="button" class="manage-tab {{if eq .ActiveTab "stats"}}active{{end}}" data-manage-tab="stats" role="tab" aria-selected="{{if eq .ActiveTab "stats"}}true{{else}}false{{end}}">
+    <span>资产概览</span>
+  </button>
+</nav>
+
+<section class="manage-tab-panel {{if eq .ActiveTab "sites"}}active{{end}}" data-manage-panel="sites" role="tabpanel">
+  <div class="card" style="margin-bottom:16px;">
     <div class="nav-label" style="padding:0 0 8px;">博主分组</div>
-    <form method="post" action="/manage/groups" style="display:flex; gap:8px; margin-bottom:12px;">
+    <form method="post" action="/manage/groups" style="display:flex; gap:8px; margin-bottom:12px; max-width:540px;">
       <input type="text" name="icon" placeholder="图标" style="max-width:64px;">
       <input type="text" name="name" placeholder="分组名称（如：Go / Rust）" required>
       <button type="submit" class="btn btn-primary btn-sm">创建</button>
     </form>
     <div style="display:flex; flex-direction:column; gap:6px;">
       {{range .Groups}}
-      <div style="display:flex; gap:6px; align-items:center;">
+      <div style="display:flex; gap:6px; align-items:center; max-width:640px;">
         <form method="post" action="/manage/groups/{{.ID}}/update" style="display:flex; gap:6px; flex:1; align-items:center;">
           <input type="text" name="icon" value="{{.Icon}}" placeholder="图标" style="max-width:56px;">
           <input type="text" name="name" value="{{.Name}}" required>
@@ -41,19 +67,129 @@
   </div>
 
   <div class="card">
+    <div class="nav-label" style="padding:0 0 10px;">站点与抓取规则（共 {{len .Sites}} 个）</div>
+    <div style="display:flex; flex-direction:column; gap:10px;">
+      {{range .Sites}}
+      {{$siteGroupID := .GroupID}}
+      <div style="border:1px solid var(--border); border-radius:8px; padding:12px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px; flex-wrap:wrap;">
+          <div>
+            <a href="/sites/{{.PublicID}}" style="font-weight:600; color:var(--accent);">{{.Title}}</a>
+            <span class="muted" style="font-size:12px; margin-left:6px;">{{.Host}}{{if .PreviousHosts}}（曾用：{{joinCSV .PreviousHosts}}）{{end}} · {{.TotalArticleCount}} 篇</span>
+            {{if .IsMonitored}}<span class="badge badge-ok" style="margin-left:6px;">监控中</span>{{end}}
+            {{if .SyncEnabled}}<span class="badge" style="margin-left:4px;">增量同步</span>{{end}}
+            {{if .WatchEnabled}}<span class="badge" style="margin-left:4px;">正文监听</span>{{end}}
+            {{if .Config.RSSURL}}<div class="muted" style="font-size:11.5px; margin-top:2px;">RSS: {{.Config.RSSURL}}</div>{{end}}
+          </div>
+          <div style="display:flex; gap:6px; align-items:center;">
+            <a class="btn btn-sm" href="/sites/{{.PublicID}}">查看文章</a>
+            {{if eq .TotalArticleCount 0}}
+            <form method="post" action="/manage/sites/{{.ID}}/delete" onsubmit="return confirm('确认删除这个 0 篇内容的空站点？');">
+              <button type="submit" class="btn btn-sm btn-danger">删除空站</button>
+            </form>
+            {{end}}
+          </div>
+        </div>
+        <form method="post" action="/manage/sites/{{.ID}}" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(170px, 1fr)); gap:8px; align-items:end;">
+          <div>
+            <div class="nav-label" style="padding:0 0 3px;">展示名称</div>
+            <input type="text" name="title" value="{{.Title}}">
+          </div>
+          <div>
+            <div class="nav-label" style="padding:0 0 3px;">归类方式</div>
+            <select name="mode">
+              <option value="adhoc" {{if eq .Mode "adhoc"}}selected{{end}}>零散单篇</option>
+              <option value="tracked" {{if eq .Mode "tracked"}}selected{{end}}>追踪博主</option>
+            </select>
+          </div>
+          <div>
+            <div class="nav-label" style="padding:0 0 3px;">所属分组</div>
+            <select name="group_id">
+              <option value="">不分组</option>
+              {{range $.Groups}}
+              <option value="{{.ID}}" {{if eq .ID $siteGroupID}}selected{{end}}>{{.Name}}</option>
+              {{end}}
+            </select>
+          </div>
+          <div>
+            <div class="nav-label" style="padding:0 0 3px;">正文 CSS 选择器</div>
+            <input type="text" name="content_selector" value="{{.Config.ContentSelector}}" placeholder="如 article.post">
+          </div>
+          <div>
+            <div class="nav-label" style="padding:0 0 3px;">正文变更监听</div>
+            <label class="toggle-row" style="height:34px;">
+              <input type="checkbox" name="watch_enabled" value="1" {{if .WatchEnabled}}checked{{end}}>
+              <span>监听正文更新</span>
+            </label>
+          </div>
+          <div>
+            <div class="nav-label" style="padding:0 0 3px;">巡检周期(小时)</div>
+            <input type="number" name="watch_interval_hours" min="1" max="720" value="{{if gt .WatchIntervalHours 0}}{{.WatchIntervalHours}}{{else}}24{{end}}">
+          </div>
+          <div>
+            <button type="submit" class="btn btn-primary btn-sm">保存设置</button>
+          </div>
+        </form>
+        <details style="margin-top:8px; border-top:1px solid var(--border); padding-top:8px;">
+          <summary class="muted" style="cursor:pointer; font-size:12px;">更换域名 / 迁移结构</summary>
+          <form method="post" action="/manage/sites/{{.ID}}/migrate" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(170px, 1fr)); gap:8px; margin-top:8px; align-items:end;">
+            <input type="hidden" name="return_to" value="/manage">
+            <div>
+              <div class="nav-label" style="padding:0 0 3px;">新站点根地址</div>
+              <input type="url" name="new_base_url" value="{{.BaseURL}}" placeholder="https://new-blog.example.com" required>
+            </div>
+            <div>
+              <div class="nav-label" style="padding:0 0 3px;">新正文选择器（可选）</div>
+              <input type="text" name="content_selector" placeholder="留空保持不变">
+            </div>
+            <div>
+              <div class="nav-label" style="padding:0 0 3px;">新 Sitemap（可选）</div>
+              <input type="url" name="sitemap_url" placeholder="留空保持不变">
+            </div>
+            <div>
+              <div class="nav-label" style="padding:0 0 3px;">新 RSS（可选）</div>
+              <input type="url" name="rss_url" placeholder="留空保持不变">
+            </div>
+            <label class="toggle-row" style="height:34px; font-size:12px;">
+              <input type="checkbox" name="trigger_sync" value="1">
+              <span>立即检查新文章</span>
+            </label>
+            <div>
+              <button type="submit" class="btn btn-sm btn-primary">确认迁移</button>
+            </div>
+          </form>
+        </details>
+      </div>
+      {{else}}
+      <div class="empty-state">暂无站点记录</div>
+      {{end}}
+    </div>
+  </div>
+</section>
+
+<section class="manage-tab-panel {{if eq .ActiveTab "collections"}}active{{end}}" data-manage-panel="collections" role="tabpanel">
+  <div class="card">
     <div class="nav-label" style="padding:0 0 8px;">专题合集</div>
-    <form method="post" action="/manage/collections" style="display:flex; flex-direction:column; gap:8px; margin-bottom:12px;">
-      <input type="text" name="name" placeholder="合集名称（如：NAS 架构参考）" required>
-      <input type="text" name="description" placeholder="简介（可选）">
-      <button type="submit" class="btn btn-primary btn-sm" style="align-self:flex-start;">创建合集</button>
+    <form method="post" action="/manage/collections" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:8px; margin-bottom:14px; align-items:end; max-width:720px;">
+      <div>
+        <div class="nav-label" style="padding:0 0 3px;">合集名称</div>
+        <input type="text" name="name" placeholder="合集名称（如：NAS 架构参考）" required>
+      </div>
+      <div>
+        <div class="nav-label" style="padding:0 0 3px;">简介（可选）</div>
+        <input type="text" name="description" placeholder="简介（可选）">
+      </div>
+      <div>
+        <button type="submit" class="btn btn-primary btn-sm">创建合集</button>
+      </div>
     </form>
     <div style="display:flex; flex-direction:column; gap:8px;">
       {{range .Collections}}
-      <div style="display:flex; gap:6px; align-items:center;">
-        <form method="post" action="/manage/collections/{{.ID}}/update" style="display:flex; gap:6px; flex:1; align-items:center; flex-wrap:wrap;">
-          <input type="text" name="name" value="{{.Name}}" required style="flex:1; min-width:120px;">
-          <input type="text" name="description" value="{{.Description}}" placeholder="简介" style="flex:1; min-width:120px;">
-          <span class="muted" style="font-size:12px;">{{.ArticleCount}} 篇</span>
+      <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap; padding:8px 10px; border:1px solid var(--border); border-radius:8px;">
+        <form method="post" action="/manage/collections/{{.ID}}/update" style="display:flex; gap:6px; flex:1; align-items:center; flex-wrap:wrap; min-width:240px;">
+          <input type="text" name="name" value="{{.Name}}" required style="flex:1; min-width:140px;">
+          <input type="text" name="description" value="{{.Description}}" placeholder="简介" style="flex:1.4; min-width:160px;">
+          <a class="badge" href="/?collection_id={{.ID}}" title="查看该合集文章">{{.ArticleCount}} 篇</a>
           <button type="submit" class="btn btn-sm">保存</button>
         </form>
         <form method="post" action="/manage/collections/{{.ID}}/delete" onsubmit="return confirm('删除合集不会删除文章，确认删除？');">
@@ -65,295 +201,470 @@
       {{end}}
     </div>
   </div>
-</div>
+</section>
 
-<div class="card" style="margin-bottom:16px;">
-  <div class="topbar" style="margin-bottom:10px;">
-    <div>
-      <div class="nav-label" style="padding:0;">内容分拣规则（不重要清单）</div>
-      <div class="muted" style="font-size:12px; margin-top:2px;">匹配规则的文章自动归入「不重要」清单；手动恢复或加星标的文章会被锁定，不再被规则或重抓覆盖。</div>
+<section class="manage-tab-panel {{if eq .ActiveTab "tags"}}active{{end}}" data-manage-panel="tags" role="tabpanel">
+  <div class="card">
+    <div class="topbar" style="margin-bottom:10px;">
+      <div>
+        <div class="nav-label" style="padding:0;">标签治理（重命名 / 合并 / 清理）</div>
+        <div class="muted" style="font-size:12px; margin-top:2px;">将目标名改为已存在的标签名即可自动合并去重，并同步更新所有受影响文章的磁盘 meta.json 与搜索索引。</div>
+      </div>
+      <input type="text" id="manage-tag-filter" placeholder="筛选标签…" autocomplete="off" spellcheck="false" style="max-width:240px;" aria-label="筛选标签">
     </div>
-    <div style="display:flex; gap:8px; flex-wrap:wrap;">
-      <button type="button" id="triage-dryrun-btn" class="btn btn-sm">预览存量命中 (Dry-Run)</button>
-      <form method="post" action="/manage/triage/rescan" onsubmit="return confirm('确认按当前启用规则重扫全部未手动锁定的存量文章？');">
-        <button type="submit" class="btn btn-sm btn-primary">应用规则到存量文章</button>
-      </form>
+    <div id="manage-tag-list" style="display:flex; flex-direction:column; gap:8px;">
+      {{range .AllTags}}
+      <div class="tag-manage-row" data-tag-name="{{.Name}}">
+        <div style="display:flex; align-items:center; gap:8px; min-width:140px;">
+          <a class="sidebar-tag-chip" href="/?tag={{.Name | urlquery}}" title="查看 #{{.Name}}">#{{.Name}}</a>
+          <span class="muted" style="font-size:12px; font-variant-numeric:tabular-nums;">{{.ArticleCount}} 篇</span>
+        </div>
+        <form method="post" action="/manage/tags/rename" class="tag-rename-form">
+          <input type="hidden" name="from" value="{{.Name}}">
+          <input type="text" name="to" value="{{.Name}}" placeholder="新标签名（同名合并）" required aria-label="重命名或合并标签 {{.Name}}">
+          <button type="submit" class="btn btn-sm">重命名 / 合并</button>
+        </form>
+        <form method="post" action="/manage/tags/delete" onsubmit="return confirm('确认从全部文章移除并删除标签「{{.Name}}」？');">
+          <input type="hidden" name="name" value="{{.Name}}">
+          <button type="submit" class="btn btn-sm btn-icon btn-danger" title="删除标签 {{.Name}}" aria-label="删除标签 {{.Name}}">{{icon "trash"}}</button>
+        </form>
+      </div>
+      {{else}}
+      <div class="muted" style="font-size:13px;">暂无标签。可在文章页或列表批量栏为文章添加标签，或配置自动归类规则。</div>
+      {{end}}
     </div>
   </div>
-  <div id="triage-preview-box" class="triage-preview-box" style="display:none;"></div>
+</section>
 
-  <div style="display:flex; flex-direction:column; gap:8px; margin-bottom:14px;">
-    {{range .TriageRules}}
-    <div class="rule-row {{if not .Enabled}}disabled{{end}}">
-      <div style="min-width:0; flex:1;">
-        <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
-          <strong style="font-size:13px;">{{.Name}}</strong>
-          {{if .Builtin}}<span class="badge">内置</span>{{else}}<span class="badge badge-ok">自定义</span>{{end}}
-          {{if .ScopeHost}}<span class="badge">域名：{{.ScopeHost}}</span>{{else}}<span class="badge">全站</span>{{end}}
-          <span class="badge">{{if eq .MatchMode "all"}}全部条件满足{{else}}任一条件满足{{end}}</span>
-          {{if not .Enabled}}<span class="badge badge-muted">已停用</span>{{end}}
+<section class="manage-tab-panel {{if eq .ActiveTab "rules"}}active{{end}}" data-manage-panel="rules" role="tabpanel">
+  <div class="card" style="margin-bottom:16px;">
+    <div class="topbar" style="margin-bottom:10px;">
+      <div>
+        <div class="nav-label" style="padding:0;">自动归类规则（标签 / 合集 / 星标）</div>
+        <div class="muted" style="font-size:12px; margin-top:2px;">新抓取与存量重扫时按优先级累加匹配全部启用规则；只做增量追加，不会删除你已手动添加的标签、合集或星标。</div>
+      </div>
+      <div style="display:flex; gap:8px; flex-wrap:wrap;">
+        <button type="button" id="organize-dryrun-btn" class="btn btn-sm">预览存量命中 (Dry-Run)</button>
+        <form method="post" action="/manage/organize/rescan" onsubmit="return confirm('确认按当前启用的自动归类规则增量处理全部正常文章？');">
+          <button type="submit" class="btn btn-sm btn-primary">应用规则到存量文章</button>
+        </form>
+      </div>
+    </div>
+    <div id="organize-preview-box" class="triage-preview-box" style="display:none;"></div>
+
+    <div style="display:flex; flex-direction:column; gap:8px; margin-bottom:14px;">
+      {{range .OrganizeRules}}
+      <div class="rule-row {{if not .Enabled}}disabled{{end}}">
+        <div style="min-width:0; flex:1;">
+          <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+            <strong style="font-size:13px;">{{.Name}}</strong>
+            {{if .ScopeHost}}<span class="badge">域名：{{.ScopeHost}}</span>{{else}}<span class="badge">全站</span>{{end}}
+            <span class="badge">{{if eq .MatchMode "all"}}全部条件满足{{else}}任一条件满足{{end}}</span>
+            {{if not .Enabled}}<span class="badge badge-muted">已停用</span>{{end}}
+          </div>
+          <div style="display:flex; flex-wrap:wrap; gap:6px; margin-top:6px;">
+            {{range .Conditions}}
+            <span class="rule-cond-pill">{{.Field}} {{.Operator}} {{.Value}}</span>
+            {{end}}
+          </div>
+          <div style="display:flex; flex-wrap:wrap; gap:6px; margin-top:6px;">
+            {{range .AddTags}}
+            <span class="badge badge-note">+ #{{.}}</span>
+            {{end}}
+            {{if .CollectionID}}
+            <span class="badge badge-ok">+ 合集：{{with index $.CollectionNameByID .CollectionID}}{{.}}{{else}}已删除合集{{end}}</span>
+            {{end}}
+            {{if .MarkStarred}}
+            <span class="badge badge-star">+ 自动星标</span>
+            {{end}}
+          </div>
         </div>
-        <div style="display:flex; flex-wrap:wrap; gap:6px; margin-top:6px;">
-          {{range .Conditions}}
-          <span class="rule-cond-pill">{{.Field}} {{.Operator}} {{.Value}}</span>
+        <div style="display:flex; gap:6px; flex-shrink:0;">
+          <form method="post" action="/manage/organize/rules/{{.ID}}/toggle">
+            <button type="submit" class="btn btn-sm">{{if .Enabled}}停用{{else}}启用{{end}}</button>
+          </form>
+          <form method="post" action="/manage/organize/rules/{{.ID}}/delete" onsubmit="return confirm('确认删除这条自动归类规则？');">
+            <button type="submit" class="btn btn-sm btn-danger">删除</button>
+          </form>
+        </div>
+      </div>
+      {{else}}
+      <span class="muted" style="font-size:13px;">暂无自动归类规则。例如：标题或正文包含「Rust」时自动加上 `#Rust` 标签。</span>
+      {{end}}
+    </div>
+
+    <details style="border:1px solid var(--border); border-radius:8px; padding:10px 12px;">
+      <summary class="muted" style="cursor:pointer; font-size:13px; font-weight:600;">新增自动归类规则</summary>
+      <form method="post" action="/manage/organize/rules" style="display:flex; flex-direction:column; gap:10px; margin-top:10px;">
+        <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:8px;">
+          <div>
+            <div class="nav-label" style="padding:0 0 3px;">规则名称</div>
+            <input type="text" name="name" placeholder="如：Rust 专栏自动归类" required>
+          </div>
+          <div>
+            <div class="nav-label" style="padding:0 0 3px;">限定域名（空=全站）</div>
+            <input type="text" name="scope_host" placeholder="如 tonybai.com">
+          </div>
+          <div>
+            <div class="nav-label" style="padding:0 0 3px;">条件组合方式</div>
+            <select name="match_mode">
+              <option value="any">满足任一条件</option>
+              <option value="all">满足全部条件</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="rule-cond-grid">
+          <select name="cond1_field">
+            <option value="title">标题 (title)</option>
+            <option value="url">链接 (url)</option>
+            <option value="body">正文 (body)</option>
+            <option value="excerpt">摘要 (excerpt)</option>
+            <option value="author">作者 (author)</option>
+            <option value="word_count">字数 (word_count)</option>
+          </select>
+          <select name="cond1_op">
+            <option value="contains">包含 (contains)</option>
+            <option value="regex">正则 (regex)</option>
+            <option value="prefix">前缀 (prefix)</option>
+            <option value="lt">小于 (lt)</option>
+            <option value="gt">大于 (gt)</option>
+          </select>
+          <input type="text" name="cond1_value" placeholder="条件 1 匹配值（必填）" required>
+        </div>
+
+        <div class="rule-cond-grid">
+          <select name="cond2_field">
+            <option value="body">正文 (body)</option>
+            <option value="title">标题 (title)</option>
+            <option value="url">链接 (url)</option>
+            <option value="excerpt">摘要 (excerpt)</option>
+            <option value="author">作者 (author)</option>
+            <option value="word_count">字数 (word_count)</option>
+          </select>
+          <select name="cond2_op">
+            <option value="contains">包含 (contains)</option>
+            <option value="regex">正则 (regex)</option>
+            <option value="prefix">前缀 (prefix)</option>
+            <option value="lt">小于 (lt)</option>
+            <option value="gt">大于 (gt)</option>
+          </select>
+          <input type="text" name="cond2_value" placeholder="条件 2 匹配值（可选）">
+        </div>
+
+        <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(200px, 1fr)); gap:8px; align-items:end;">
+          <div>
+            <div class="nav-label" style="padding:0 0 3px;">自动添加标签（逗号分隔）</div>
+            <input type="text" name="add_tags" placeholder="Go, 后端, 并发">
+          </div>
+          <div>
+            <div class="nav-label" style="padding:0 0 3px;">自动归入合集（可选）</div>
+            <select name="collection_id">
+              <option value="">不指定合集</option>
+              {{range .Collections}}
+              <option value="{{.ID}}">{{.Name}}</option>
+              {{end}}
+            </select>
+          </div>
+          <label class="toggle-row" style="height:34px; font-size:13px;">
+            <input type="checkbox" name="mark_starred" value="1">
+            <span>自动加星标</span>
+          </label>
+        </div>
+
+        <div>
+          <button type="submit" class="btn btn-primary btn-sm">创建自动归类规则</button>
+        </div>
+      </form>
+    </details>
+  </div>
+
+  <div class="card">
+    <div class="topbar" style="margin-bottom:10px;">
+      <div>
+        <div class="nav-label" style="padding:0;">内容分拣规则（不重要清单）</div>
+        <div class="muted" style="font-size:12px; margin-top:2px;">匹配规则的文章自动归入「不重要」清单；手动恢复或加星标的文章会被锁定，不再被规则或重抓覆盖。</div>
+      </div>
+      <div style="display:flex; gap:8px; flex-wrap:wrap;">
+        <button type="button" id="triage-dryrun-btn" class="btn btn-sm">预览存量命中 (Dry-Run)</button>
+        <form method="post" action="/manage/triage/rescan" onsubmit="return confirm('确认按当前启用规则重扫全部未手动锁定的存量文章？');">
+          <button type="submit" class="btn btn-sm btn-primary">应用规则到存量文章</button>
+        </form>
+      </div>
+    </div>
+    <div id="triage-preview-box" class="triage-preview-box" style="display:none;"></div>
+
+    <div style="display:flex; flex-direction:column; gap:8px; margin-bottom:14px;">
+      {{range .TriageRules}}
+      <div class="rule-row {{if not .Enabled}}disabled{{end}}">
+        <div style="min-width:0; flex:1;">
+          <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+            <strong style="font-size:13px;">{{.Name}}</strong>
+            {{if .Builtin}}<span class="badge">内置</span>{{else}}<span class="badge badge-ok">自定义</span>{{end}}
+            {{if .ScopeHost}}<span class="badge">域名：{{.ScopeHost}}</span>{{else}}<span class="badge">全站</span>{{end}}
+            <span class="badge">{{if eq .MatchMode "all"}}全部条件满足{{else}}任一条件满足{{end}}</span>
+            {{if not .Enabled}}<span class="badge badge-muted">已停用</span>{{end}}
+          </div>
+          <div style="display:flex; flex-wrap:wrap; gap:6px; margin-top:6px;">
+            {{range .Conditions}}
+            <span class="rule-cond-pill">{{.Field}} {{.Operator}} {{.Value}}</span>
+            {{end}}
+          </div>
+        </div>
+        <div style="display:flex; gap:6px; flex-shrink:0;">
+          <form method="post" action="/manage/triage/rules/{{.ID}}/toggle">
+            <button type="submit" class="btn btn-sm">{{if .Enabled}}停用{{else}}启用{{end}}</button>
+          </form>
+          {{if not .Builtin}}
+          <form method="post" action="/manage/triage/rules/{{.ID}}/delete" onsubmit="return confirm('确认删除这条自定义规则？');">
+            <button type="submit" class="btn btn-sm btn-danger">删除</button>
+          </form>
           {{end}}
         </div>
       </div>
-      <div style="display:flex; gap:6px; flex-shrink:0;">
-        <form method="post" action="/manage/triage/rules/{{.ID}}/toggle">
-          <button type="submit" class="btn btn-sm">{{if .Enabled}}停用{{else}}启用{{end}}</button>
-        </form>
-        {{if not .Builtin}}
-        <form method="post" action="/manage/triage/rules/{{.ID}}/delete" onsubmit="return confirm('确认删除这条自定义规则？');">
-          <button type="submit" class="btn btn-sm btn-danger">删除</button>
-        </form>
-        {{end}}
-      </div>
+      {{else}}
+      <span class="muted" style="font-size:13px;">暂无分拣规则。</span>
+      {{end}}
     </div>
-    {{else}}
-    <span class="muted" style="font-size:13px;">暂无分拣规则。</span>
-    {{end}}
-  </div>
 
-  <details style="border:1px solid var(--border); border-radius:8px; padding:10px 12px;">
-    <summary class="muted" style="cursor:pointer; font-size:13px; font-weight:600;">新增自定义分拣规则</summary>
-    <form method="post" action="/manage/triage/rules" style="display:flex; flex-direction:column; gap:10px; margin-top:10px;">
-      <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:8px;">
+    <details style="border:1px solid var(--border); border-radius:8px; padding:10px 12px;">
+      <summary class="muted" style="cursor:pointer; font-size:13px; font-weight:600;">新增自定义分拣规则</summary>
+      <form method="post" action="/manage/triage/rules" style="display:flex; flex-direction:column; gap:10px; margin-top:10px;">
+        <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:8px;">
+          <div>
+            <div class="nav-label" style="padding:0 0 3px;">规则名称</div>
+            <input type="text" name="name" placeholder="如：水文周报" required>
+          </div>
+          <div>
+            <div class="nav-label" style="padding:0 0 3px;">原因分类（可选）</div>
+            <select name="category">
+              <option value="custom">使用规则名</option>
+              <option value="sponsored">商单推广</option>
+              <option value="about_page">关于/自我介绍</option>
+            </select>
+          </div>
+          <div>
+            <div class="nav-label" style="padding:0 0 3px;">限定域名（空=全站）</div>
+            <input type="text" name="scope_host" placeholder="如 example.com">
+          </div>
+          <div>
+            <div class="nav-label" style="padding:0 0 3px;">条件组合方式</div>
+            <select name="match_mode">
+              <option value="any">满足任一条件</option>
+              <option value="all">满足全部条件</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="rule-cond-grid">
+          <select name="cond1_field">
+            <option value="title">标题 (title)</option>
+            <option value="url">链接 (url)</option>
+            <option value="body">正文 (body)</option>
+            <option value="excerpt">摘要 (excerpt)</option>
+            <option value="author">作者 (author)</option>
+            <option value="word_count">字数 (word_count)</option>
+          </select>
+          <select name="cond1_op">
+            <option value="contains">包含 (contains)</option>
+            <option value="regex">正则 (regex)</option>
+            <option value="prefix">前缀 (prefix)</option>
+            <option value="lt">小于 (lt)</option>
+            <option value="gt">大于 (gt)</option>
+          </select>
+          <input type="text" name="cond1_value" placeholder="条件 1 匹配值（必填）" required>
+        </div>
+
+        <div class="rule-cond-grid">
+          <select name="cond2_field">
+            <option value="body">正文 (body)</option>
+            <option value="title">标题 (title)</option>
+            <option value="url">链接 (url)</option>
+            <option value="excerpt">摘要 (excerpt)</option>
+            <option value="author">作者 (author)</option>
+            <option value="word_count">字数 (word_count)</option>
+          </select>
+          <select name="cond2_op">
+            <option value="contains">包含 (contains)</option>
+            <option value="regex">正则 (regex)</option>
+            <option value="prefix">前缀 (prefix)</option>
+            <option value="lt">小于 (lt)</option>
+            <option value="gt">大于 (gt)</option>
+          </select>
+          <input type="text" name="cond2_value" placeholder="条件 2 匹配值（可选）">
+        </div>
+
+        <div>
+          <button type="submit" class="btn btn-primary btn-sm">创建规则</button>
+        </div>
+      </form>
+    </details>
+  </div>
+</section>
+
+<section class="manage-tab-panel {{if eq .ActiveTab "adclean"}}active{{end}}" data-manage-panel="adclean" role="tabpanel">
+  <div class="card">
+    <div class="topbar" style="margin-bottom:10px;">
+      <div>
+        <div class="nav-label" style="padding:0;">正文广告净化规则（无损过滤）</div>
+        <div class="muted" style="font-size:12px; margin-top:2px;">仅在阅读渲染时过滤命中的广告容器或推广短块，永不删改磁盘归档原文；可在单篇文章页随时关闭并持久化记住。</div>
+      </div>
+      <form method="post" action="/manage/adclean/default">
+        <input type="hidden" name="enabled" value="{{if .AdCleanDefault}}0{{else}}1{{end}}">
+        <button type="submit" class="btn btn-sm {{if .AdCleanDefault}}btn-primary{{end}}">{{if .AdCleanDefault}}全局已开启（点击关闭）{{else}}全局已关闭（点击开启）{{end}}</button>
+      </form>
+    </div>
+
+    <div style="display:flex; flex-direction:column; gap:8px; margin-bottom:12px;">
+      {{range .AdCleanRules}}
+      <div class="rule-row {{if not .Enabled}}disabled{{end}}">
+        <div style="min-width:0; flex:1;">
+          <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+            <strong style="font-size:13px;">{{.Name}}</strong>
+            {{if .Builtin}}<span class="badge">内置</span>{{else}}<span class="badge badge-ok">自定义</span>{{end}}
+            <span class="badge">{{if eq .MatchType "css"}}CSS 选择器{{else}}短块正则{{end}}</span>
+            {{if .ScopeHost}}<span class="badge">域名：{{.ScopeHost}}</span>{{else}}<span class="badge">全站</span>{{end}}
+            {{if not .Enabled}}<span class="badge badge-muted">已停用</span>{{end}}
+          </div>
+          <div class="muted" style="font-size:11.5px; margin-top:4px; word-break:break-all;"><code>{{.Pattern}}</code></div>
+        </div>
+        <div style="display:flex; gap:6px; flex-shrink:0;">
+          <form method="post" action="/manage/adclean/rules/{{.ID}}/toggle">
+            <button type="submit" class="btn btn-sm">{{if .Enabled}}停用{{else}}启用{{end}}</button>
+          </form>
+          {{if not .Builtin}}
+          <form method="post" action="/manage/adclean/rules/{{.ID}}/delete" onsubmit="return confirm('确认删除这条自定义广告净化规则？');">
+            <button type="submit" class="btn btn-sm btn-danger">删除</button>
+          </form>
+          {{end}}
+        </div>
+      </div>
+      {{end}}
+    </div>
+
+    <details style="border:1px solid var(--border); border-radius:8px; padding:10px 12px;">
+      <summary class="muted" style="cursor:pointer; font-size:13px; font-weight:600;">新增自定义广告净化规则</summary>
+      <form method="post" action="/manage/adclean/rules" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:8px; margin-top:10px; align-items:end;">
         <div>
           <div class="nav-label" style="padding:0 0 3px;">规则名称</div>
-          <input type="text" name="name" placeholder="如：水文周报" required>
+          <input type="text" name="name" placeholder="如：文末广告条" required>
         </div>
         <div>
-          <div class="nav-label" style="padding:0 0 3px;">原因分类（可选）</div>
-          <select name="category">
-            <option value="custom">使用规则名</option>
-            <option value="sponsored">商单推广</option>
-            <option value="about_page">关于/自我介绍</option>
+          <div class="nav-label" style="padding:0 0 3px;">匹配类型</div>
+          <select name="match_type">
+            <option value="block_regex">短块正则 (block_regex)</option>
+            <option value="css">CSS 选择器 (css)</option>
           </select>
         </div>
         <div>
           <div class="nav-label" style="padding:0 0 3px;">限定域名（空=全站）</div>
           <input type="text" name="scope_host" placeholder="如 example.com">
         </div>
-        <div>
-          <div class="nav-label" style="padding:0 0 3px;">条件组合方式</div>
-          <select name="match_mode">
-            <option value="any">满足任一条件</option>
-            <option value="all">满足全部条件</option>
-          </select>
-        </div>
-      </div>
-
-      <div style="display:grid; grid-template-columns:120px 120px 1fr; gap:8px;">
-        <select name="cond1_field">
-          <option value="title">标题 (title)</option>
-          <option value="url">链接 (url)</option>
-          <option value="body">正文 (body)</option>
-          <option value="excerpt">摘要 (excerpt)</option>
-          <option value="author">作者 (author)</option>
-          <option value="word_count">字数 (word_count)</option>
-        </select>
-        <select name="cond1_op">
-          <option value="contains">包含 (contains)</option>
-          <option value="regex">正则 (regex)</option>
-          <option value="prefix">前缀 (prefix)</option>
-          <option value="lt">小于 (lt)</option>
-          <option value="gt">大于 (gt)</option>
-        </select>
-        <input type="text" name="cond1_value" placeholder="条件 1 匹配值（必填）" required>
-      </div>
-
-      <div style="display:grid; grid-template-columns:120px 120px 1fr; gap:8px;">
-        <select name="cond2_field">
-          <option value="body">正文 (body)</option>
-          <option value="title">标题 (title)</option>
-          <option value="url">链接 (url)</option>
-          <option value="excerpt">摘要 (excerpt)</option>
-          <option value="author">作者 (author)</option>
-          <option value="word_count">字数 (word_count)</option>
-        </select>
-        <select name="cond2_op">
-          <option value="contains">包含 (contains)</option>
-          <option value="regex">正则 (regex)</option>
-          <option value="prefix">前缀 (prefix)</option>
-          <option value="lt">小于 (lt)</option>
-          <option value="gt">大于 (gt)</option>
-        </select>
-        <input type="text" name="cond2_value" placeholder="条件 2 匹配值（可选）">
-      </div>
-
-      <div>
-        <button type="submit" class="btn btn-primary btn-sm">创建规则</button>
-      </div>
-    </form>
-  </details>
-</div>
-
-<div class="card" style="margin-bottom:16px;">
-  <div class="topbar" style="margin-bottom:10px;">
-    <div>
-      <div class="nav-label" style="padding:0;">正文广告净化规则（无损过滤）</div>
-      <div class="muted" style="font-size:12px; margin-top:2px;">仅在阅读渲染时过滤命中的广告容器或推广短块，永不删改磁盘归档原文；可在单篇文章页随时关闭并持久化记住。</div>
-    </div>
-    <form method="post" action="/manage/adclean/default">
-      <input type="hidden" name="enabled" value="{{if .AdCleanDefault}}0{{else}}1{{end}}">
-      <button type="submit" class="btn btn-sm {{if .AdCleanDefault}}btn-primary{{end}}">{{if .AdCleanDefault}}全局已开启（点击关闭）{{else}}全局已关闭（点击开启）{{end}}</button>
-    </form>
-  </div>
-
-  <div style="display:flex; flex-direction:column; gap:8px; margin-bottom:12px;">
-    {{range .AdCleanRules}}
-    <div class="rule-row {{if not .Enabled}}disabled{{end}}">
-      <div style="min-width:0; flex:1;">
-        <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
-          <strong style="font-size:13px;">{{.Name}}</strong>
-          {{if .Builtin}}<span class="badge">内置</span>{{else}}<span class="badge badge-ok">自定义</span>{{end}}
-          <span class="badge">{{if eq .MatchType "css"}}CSS 选择器{{else}}短块正则{{end}}</span>
-          {{if .ScopeHost}}<span class="badge">域名：{{.ScopeHost}}</span>{{else}}<span class="badge">全站</span>{{end}}
-          {{if not .Enabled}}<span class="badge badge-muted">已停用</span>{{end}}
-        </div>
-        <div class="muted" style="font-size:11.5px; margin-top:4px; word-break:break-all;"><code>{{.Pattern}}</code></div>
-      </div>
-      <div style="display:flex; gap:6px; flex-shrink:0;">
-        <form method="post" action="/manage/adclean/rules/{{.ID}}/toggle">
-          <button type="submit" class="btn btn-sm">{{if .Enabled}}停用{{else}}启用{{end}}</button>
-        </form>
-        {{if not .Builtin}}
-        <form method="post" action="/manage/adclean/rules/{{.ID}}/delete" onsubmit="return confirm('确认删除这条自定义广告净化规则？');">
-          <button type="submit" class="btn btn-sm btn-danger">删除</button>
-        </form>
-        {{end}}
-      </div>
-    </div>
-    {{end}}
-  </div>
-
-  <details style="border:1px solid var(--border); border-radius:8px; padding:10px 12px;">
-    <summary class="muted" style="cursor:pointer; font-size:13px; font-weight:600;">新增自定义广告净化规则</summary>
-    <form method="post" action="/manage/adclean/rules" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:8px; margin-top:10px; align-items:end;">
-      <div>
-        <div class="nav-label" style="padding:0 0 3px;">规则名称</div>
-        <input type="text" name="name" placeholder="如：文末广告条" required>
-      </div>
-      <div>
-        <div class="nav-label" style="padding:0 0 3px;">匹配类型</div>
-        <select name="match_type">
-          <option value="block_regex">短块正则 (block_regex)</option>
-          <option value="css">CSS 选择器 (css)</option>
-        </select>
-      </div>
-      <div>
-        <div class="nav-label" style="padding:0 0 3px;">限定域名（空=全站）</div>
-        <input type="text" name="scope_host" placeholder="如 example.com">
-      </div>
-      <div style="grid-column:1 / -1;">
-        <div class="nav-label" style="padding:0 0 3px;">匹配表达式</div>
-        <input type="text" name="pattern" placeholder="CSS 选择器如 .promo-box 或正则如 扫码关注公众号" required>
-      </div>
-      <div>
-        <button type="submit" class="btn btn-primary btn-sm">新增规则</button>
-      </div>
-    </form>
-  </details>
-</div>
-
-<div class="card">
-  <div class="nav-label" style="padding:0 0 10px;">站点与抓取规则（共 {{len .Sites}} 个）</div>
-  <div style="display:flex; flex-direction:column; gap:10px;">
-    {{range .Sites}}
-    {{$siteGroupID := .GroupID}}
-    <div style="border:1px solid var(--border); border-radius:8px; padding:12px;">
-      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px; flex-wrap:wrap;">
-        <div>
-          <a href="/sites/{{.PublicID}}" style="font-weight:600; color:var(--accent);">{{.Title}}</a>
-          <span class="muted" style="font-size:12px; margin-left:6px;">{{.Host}}{{if .PreviousHosts}}（曾用：{{joinCSV .PreviousHosts}}）{{end}} · {{.TotalArticleCount}} 篇</span>
-          {{if .IsMonitored}}<span class="badge badge-ok" style="margin-left:6px;">监控中</span>{{end}}
-          {{if .SyncEnabled}}<span class="badge" style="margin-left:4px;">增量同步</span>{{end}}
-          {{if .WatchEnabled}}<span class="badge" style="margin-left:4px;">正文监听</span>{{end}}
-          {{if .Config.RSSURL}}<div class="muted" style="font-size:11.5px; margin-top:2px;">RSS: {{.Config.RSSURL}}</div>{{end}}
-        </div>
-        <div style="display:flex; gap:6px; align-items:center;">
-          <a class="btn btn-sm" href="/sites/{{.PublicID}}">查看文章</a>
-          {{if eq .TotalArticleCount 0}}
-          <form method="post" action="/manage/sites/{{.ID}}/delete" onsubmit="return confirm('确认删除这个 0 篇内容的空站点？');">
-            <button type="submit" class="btn btn-sm btn-danger">删除空站</button>
-          </form>
-          {{end}}
-        </div>
-      </div>
-      <form method="post" action="/manage/sites/{{.ID}}" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(170px, 1fr)); gap:8px; align-items:end;">
-        <div>
-          <div class="nav-label" style="padding:0 0 3px;">展示名称</div>
-          <input type="text" name="title" value="{{.Title}}">
+        <div style="grid-column:1 / -1;">
+          <div class="nav-label" style="padding:0 0 3px;">匹配表达式</div>
+          <input type="text" name="pattern" placeholder="CSS 选择器如 .promo-box 或正则如 扫码关注公众号" required>
         </div>
         <div>
-          <div class="nav-label" style="padding:0 0 3px;">归类方式</div>
-          <select name="mode">
-            <option value="adhoc" {{if eq .Mode "adhoc"}}selected{{end}}>零散单篇</option>
-            <option value="tracked" {{if eq .Mode "tracked"}}selected{{end}}>追踪博主</option>
-          </select>
-        </div>
-        <div>
-          <div class="nav-label" style="padding:0 0 3px;">所属分组</div>
-          <select name="group_id">
-            <option value="">不分组</option>
-            {{range $.Groups}}
-            <option value="{{.ID}}" {{if eq .ID $siteGroupID}}selected{{end}}>{{.Name}}</option>
-            {{end}}
-          </select>
-        </div>
-        <div>
-          <div class="nav-label" style="padding:0 0 3px;">正文 CSS 选择器</div>
-          <input type="text" name="content_selector" value="{{.Config.ContentSelector}}" placeholder="如 article.post">
-        </div>
-        <div>
-          <div class="nav-label" style="padding:0 0 3px;">正文变更监听</div>
-          <label class="toggle-row" style="height:34px;">
-            <input type="checkbox" name="watch_enabled" value="1" {{if .WatchEnabled}}checked{{end}}>
-            <span>监听正文更新</span>
-          </label>
-        </div>
-        <div>
-          <div class="nav-label" style="padding:0 0 3px;">巡检周期(小时)</div>
-          <input type="number" name="watch_interval_hours" min="1" max="720" value="{{if gt .WatchIntervalHours 0}}{{.WatchIntervalHours}}{{else}}24{{end}}">
-        </div>
-        <div>
-          <button type="submit" class="btn btn-primary btn-sm">保存设置</button>
+          <button type="submit" class="btn btn-primary btn-sm">新增规则</button>
         </div>
       </form>
-      <details style="margin-top:8px; border-top:1px solid var(--border); padding-top:8px;">
-        <summary class="muted" style="cursor:pointer; font-size:12px;">更换域名 / 迁移结构</summary>
-        <form method="post" action="/manage/sites/{{.ID}}/migrate" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(170px, 1fr)); gap:8px; margin-top:8px; align-items:end;">
-          <input type="hidden" name="return_to" value="/manage">
-          <div>
-            <div class="nav-label" style="padding:0 0 3px;">新站点根地址</div>
-            <input type="url" name="new_base_url" value="{{.BaseURL}}" placeholder="https://new-blog.example.com" required>
-          </div>
-          <div>
-            <div class="nav-label" style="padding:0 0 3px;">新正文选择器（可选）</div>
-            <input type="text" name="content_selector" placeholder="留空保持不变">
-          </div>
-          <div>
-            <div class="nav-label" style="padding:0 0 3px;">新 Sitemap（可选）</div>
-            <input type="url" name="sitemap_url" placeholder="留空保持不变">
-          </div>
-          <div>
-            <div class="nav-label" style="padding:0 0 3px;">新 RSS（可选）</div>
-            <input type="url" name="rss_url" placeholder="留空保持不变">
-          </div>
-          <label class="toggle-row" style="height:34px; font-size:12px;">
-            <input type="checkbox" name="trigger_sync" value="1">
-            <span>立即检查新文章</span>
-          </label>
-          <div>
-            <button type="submit" class="btn btn-sm btn-primary">确认迁移</button>
-          </div>
-        </form>
-      </details>
-    </div>
-    {{else}}
-    <div class="empty-state">暂无站点记录</div>
-    {{end}}
+    </details>
   </div>
-</div>
+</section>
+
+<section class="manage-tab-panel {{if eq .ActiveTab "stats"}}active{{end}}" data-manage-panel="stats" role="tabpanel">
+  <div class="stats-kpi-grid">
+    <div class="card stats-kpi-card">
+      <div class="nav-label" style="padding:0;">归档总量</div>
+      <div class="stats-kpi-val">{{.Stats.NormalArticles}}</div>
+      <div class="muted" style="font-size:12px;">总计 {{.Stats.TotalWords}} 字 · 另收 {{.Stats.LowValueArticles}} 篇不重要</div>
+    </div>
+    <div class="card stats-kpi-card">
+      <div class="nav-label" style="padding:0;">去重媒体存储</div>
+      <div class="stats-kpi-val">{{formatBytes .Stats.BlobBytes}}</div>
+      <div class="muted" style="font-size:12px;">{{.Stats.BlobCount}} 个去重对象{{if gt .Stats.BlobSavedBytes 0}} · 压缩节省 {{formatBytes .Stats.BlobSavedBytes}}{{end}}</div>
+    </div>
+    <div class="card stats-kpi-card">
+      <div class="nav-label" style="padding:0;">知识沉淀</div>
+      <div class="stats-kpi-val">{{.Stats.TotalHighlights}}</div>
+      <div class="muted" style="font-size:12px;">划词摘录 · {{.Stats.AnnotatedArticles}} 篇含批注 · {{.Stats.StarredArticles}} 篇星标</div>
+    </div>
+    <div class="card stats-kpi-card">
+      <div class="nav-label" style="padding:0;">原站失联留存</div>
+      <div class="stats-kpi-val" style="color:var(--rescue);">{{.Stats.OriginDeadCount}}</div>
+      <div class="muted" style="font-size:12px;">{{.Stats.TotalRevisions}} 版历史快照 · {{.Stats.TrackedSites}} 位追踪博主</div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-bottom:16px;">
+    <div class="nav-label" style="padding:0 0 10px;">归档健康度与存储分层</div>
+    <div class="stats-health-grid">
+      <div class="stats-health-item">
+        <span class="badge badge-ok">完整归档</span>
+        <strong>{{.Stats.ArchivedCount}}</strong>
+      </div>
+      <div class="stats-health-item">
+        <span class="badge badge-warn">部分缺图</span>
+        <strong>{{.Stats.PartialCount}}</strong>
+      </div>
+      <a class="stats-health-item stats-health-link" href="/?view=needs_manual">
+        <span class="badge badge-danger">异常待处理</span>
+        <strong>{{.Stats.NeedsManualCount}}</strong>
+      </a>
+      <a class="stats-health-item stats-health-link" href="/?view=origin_dead">
+        <span class="badge badge-rescue">原站已失联</span>
+        <strong>{{.Stats.OriginDeadCount}}</strong>
+      </a>
+      <div class="stats-health-item">
+        <span class="badge">热归档</span>
+        <strong>{{.Stats.HotCount}}</strong>
+      </div>
+      <div class="stats-health-item">
+        <span class="badge">冷归档</span>
+        <strong>{{.Stats.ColdCount}}</strong>
+      </div>
+    </div>
+  </div>
+
+  <div class="stats-two-col">
+    <div class="card">
+      <div class="nav-label" style="padding:0 0 10px;">按年份归档分布</div>
+      {{if .YearBars}}
+      <div class="stats-bars">
+        {{range .YearBars}}
+        <div class="stats-bar-row">
+          <span class="stats-bar-label">{{.Year}}</span>
+          <div class="stats-bar-track"><div class="stats-bar-fill" style="width:{{.Percent}}%;"></div></div>
+          <span class="stats-bar-count">{{.Count}}</span>
+        </div>
+        {{end}}
+      </div>
+      {{else}}
+      <div class="muted" style="font-size:13px;">暂无年份分布数据。</div>
+      {{end}}
+    </div>
+
+    <div class="card">
+      <div class="nav-label" style="padding:0 0 10px;">主要追踪博主排行</div>
+      {{if .Stats.TopSites}}
+      <div class="stats-site-list">
+        {{range .Stats.TopSites}}
+        <a class="stats-site-row" href="/sites/{{.PublicID}}">
+          <div style="min-width:0;">
+            <div class="stats-site-title">{{.Title}}</div>
+            <div class="muted" style="font-size:11.5px;">{{.Host}} · {{formatBytes .TotalBytes}}</div>
+          </div>
+          <div class="stats-site-metrics">
+            <strong>{{.ArticleCount}} 篇</strong>
+            <span class="muted" style="font-size:11.5px;">{{.WordCount}} 字</span>
+          </div>
+        </a>
+        {{end}}
+      </div>
+      {{else}}
+      <div class="muted" style="font-size:13px;">暂无追踪博主统计。</div>
+      {{end}}
+    </div>
+  </div>
+</section>
 {{end}}

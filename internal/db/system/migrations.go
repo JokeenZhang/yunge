@@ -93,4 +93,16 @@ CREATE TABLE IF NOT EXISTS host_rate_limits (
 );
 `,
 	},
+	{
+		version: 2,
+		sql: `
+-- Per-host crawl pause state scoped by user_id for tenant isolation.
+CREATE TABLE IF NOT EXISTS paused_hosts (
+	user_id   TEXT NOT NULL DEFAULT '',
+	host      TEXT NOT NULL,
+	paused_at TEXT NOT NULL,
+	PRIMARY KEY (user_id, host)
+);
+`,
+	},
 }

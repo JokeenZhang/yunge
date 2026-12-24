@@ -1,23 +1,4 @@
 {{define "content"}}
-<div class="topbar">
-  <form class="toolbar-form" method="post" action="/capture" style="max-width:680px;">
-    <input type="url" name="url" placeholder="粘贴文章、博客主页、专栏页或 GitHub 仓库链接…" required>
-    <select name="mode" style="width:auto; flex:0 0 auto;">
-      <option value="auto" selected>自动识别</option>
-      <option value="single">仅当前页</option>
-      <option value="discover">批量发现</option>
-    </select>
-    <button type="submit" class="btn btn-primary">剪藏</button>
-  </form>
-  <form class="toolbar-form" method="get" action="/" style="max-width:340px;">
-    <input type="text" name="q" value="{{.SearchQ}}" placeholder="搜索标题、标签或正文…">
-    <button type="submit" class="btn">搜索</button>
-    {{if .SearchQ}}
-    <a class="btn btn-sm btn-icon" href="{{.ClearSearchURL}}" title="清除搜索" aria-label="清除搜索">×</a>
-    {{end}}
-  </form>
-</div>
-
 {{if .Flash}}
 <div class="flash">{{.Flash}}</div>
 {{end}}
@@ -25,15 +6,34 @@
 <div class="flash flash-err">{{.FlashError}}</div>
 {{end}}
 
+{{if .SearchQ}}
+<div class="flash legacy-search-banner">
+  <span>当前筛选词：<strong>{{.SearchQ}}</strong>（共找到 {{.Total}} 篇）</span>
+  <div style="display:flex; gap:6px; align-items:center;">
+    <a class="btn btn-sm" href="/search?q={{.SearchQ | urlquery}}">前往完整全局搜索 →</a>
+    <a class="btn btn-sm" href="{{.ClearSearchURL}}">清除</a>
+  </div>
+</div>
+{{end}}
+
 <div class="topbar" style="margin-bottom:10px;">
-  <div style="display:flex; align-items:baseline; gap:10px; flex-wrap:wrap;">
+  <div class="list-topbar-left">
     <h2 style="margin:0; font-size:18px;">{{.Heading}}</h2>
-    <span class="muted" style="font-size:12px;">
+    <span class="muted" style="font-size:12px;" id="list-total-label">
       {{if .SearchQ}}共找到 {{.Total}} 篇相关文章{{else}}共 {{.Total}} 篇{{end}}
     </span>
+    {{if .Items}}
+    <div class="list-local-filter-wrap">
+      <input type="text" id="list-local-filter" class="list-local-filter" placeholder="过滤当前页… (/)" autocomplete="off" spellcheck="false" aria-label="过滤当前页文章">
+      <span class="muted" id="list-filter-count" style="font-size:11.5px; display:none;"></span>
+    </div>
+    {{end}}
   </div>
   <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-    {{if not .SearchQ}}
+    {{if .Items}}
+    <button type="button" class="btn btn-sm btn-icon" id="list-select-all-btn" title="全选当前页" aria-label="全选当前页">{{icon "check-square"}}</button>
+    {{end}}
+    {{if and (not .SearchQ) (ne .ActiveView "recent_activity")}}
     <a class="btn btn-sm {{if ne .SortBy "published"}}btn-primary{{end}}" href="{{.SortArchivedURL}}">最近归档</a>
     <a class="btn btn-sm {{if eq .SortBy "published"}}btn-primary{{end}}" href="{{.SortPublishedURL}}">发布时间</a>
     {{end}}
@@ -53,6 +53,13 @@
 <p class="muted" style="margin:0 0 12px; font-size:13px;">
   这里收纳被规则或手动标记为「不重要」的商单推广、关于我们/自我介绍等低阅读价值文章，默认不出现在常规视图中；点击「↩」或星标即可恢复并锁定为正常文章。
 </p>
+{{else if eq .ActiveView "recent_activity"}}
+<div class="activity-subtabs" role="navigation" aria-label="近期动态筛选">
+  <a class="btn btn-sm {{if eq .ActivityMode "7d"}}active{{end}}" href="{{.Activity7dURL}}">近 7 天动态</a>
+  <a class="btn btn-sm {{if eq .ActivityMode "changed"}}active{{end}}" href="{{.ActivityChangedURL}}">正文有变更</a>
+  <a class="btn btn-sm {{if eq .ActivityMode "annotated"}}active{{end}}" href="{{.ActivityAnnotatedURL}}">笔记与摘录</a>
+  <a class="btn btn-sm {{if eq .ActivityMode "30d"}}active{{end}}" href="{{.Activity30dURL}}">近 30 天归档</a>
+</div>
 {{end}}
 {{if and .SearchQ (gt .HiddenLowValueCount 0) (not .IncludeLowValue)}}
 <div class="flash" style="margin-bottom:12px;">
@@ -62,9 +69,12 @@
 {{end}}
 
 {{if .Items}}
-<div class="card article-collection" style="padding:0;">
+<div class="card article-collection" id="article-list-root" data-active-view="{{.ActiveView}}" style="padding:0;">
     {{range .Items}}
-    <div class="article-row" data-article-row="{{.Article.ID}}">
+    <div class="article-row" data-article-row="{{.Article.ID}}" data-filter-text="{{.Article.Title}} {{.Article.Excerpt}} {{.Article.SiteHost}} {{.Article.Author}}">
+      <label class="row-select-wrap" title="勾选批量整理 (x)">
+        <input type="checkbox" class="article-select-cb" value="{{.Article.ID}}" aria-label="选择 {{.Article.Title}}">
+      </label>
       <a class="article-link" href="/articles/{{.Article.PublicID}}">
         {{if .CoverURL}}
         <div class="article-cover-wrap"><img class="article-cover" src="{{.CoverURL}}" alt="" loading="lazy"></div>
@@ -81,24 +91,29 @@
           {{end}}
           <div class="meta-row">
             <span>{{.Article.SiteHost}}</span>
-            {{if .Article.ArchivedAt}}
-            <span>归档 {{shortDate .Article.ArchivedAt}}</span>
+            {{if eq $.SortBy "published"}}
+              {{if .Article.PublishedAt}}
+              <span title="发布 {{shortDate .Article.PublishedAt}} · 归档 {{if .Article.ArchivedAt}}{{shortDate .Article.ArchivedAt}}{{else}}{{shortDate .Article.CreatedAt}}{{end}}">发布 {{shortDate .Article.PublishedAt}}</span>
+              {{else}}
+              <span title="归档 {{if .Article.ArchivedAt}}{{shortDate .Article.ArchivedAt}}{{else}}{{shortDate .Article.CreatedAt}}{{end}}">归档 {{if .Article.ArchivedAt}}{{shortDate .Article.ArchivedAt}}{{else}}{{shortDate .Article.CreatedAt}}{{end}}</span>
+              {{end}}
             {{else}}
-            <span>归档 {{shortDate .Article.CreatedAt}}</span>
-            {{end}}
-            {{if .Article.PublishedAt}}
-            <span>发布 {{shortDate .Article.PublishedAt}}</span>
+              <span title="归档 {{if .Article.ArchivedAt}}{{shortDate .Article.ArchivedAt}}{{else}}{{shortDate .Article.CreatedAt}}{{end}}{{if .Article.PublishedAt}} · 发布 {{shortDate .Article.PublishedAt}}{{end}}">归档 {{if .Article.ArchivedAt}}{{shortDate .Article.ArchivedAt}}{{else}}{{shortDate .Article.CreatedAt}}{{end}}</span>
             {{end}}
             <span>{{.Article.WordCount}} 字</span>
-            {{if eq .Article.ArchiveStatus "archived"}}
-            <span class="badge badge-ok" title="{{archiveDesc .Article.ArchiveStatus}}">{{archiveLabel .Article.ArchiveStatus}}</span>
-            {{else if eq .Article.ArchiveStatus "partial"}}
+            {{if .Article.UserNote}}
+            <span class="badge badge-note" title="含个人笔记">✎ 笔记</span>
+            {{end}}
+            {{if gt .Article.HighlightCount 0}}
+            <span class="badge badge-note" title="含划词摘录">✦ {{.Article.HighlightCount}} 摘录</span>
+            {{end}}
+            {{if eq .Article.ArchiveStatus "partial"}}
             <span class="badge badge-warn" title="{{archiveDesc .Article.ArchiveStatus}}">{{archiveLabel .Article.ArchiveStatus}}</span>
             {{else if or (eq .Article.ArchiveStatus "needs_manual") (eq .Article.ArchiveStatus "failed")}}
             <span class="badge badge-danger" title="{{archiveDesc .Article.ArchiveStatus}}">{{archiveLabel .Article.ArchiveStatus}}</span>
             {{end}}
             {{if or (eq .Article.OriginStatus "dead_404") (eq .Article.OriginStatus "dead_dns")}}
-            <span class="badge badge-danger">原站已失联</span>
+            <span class="badge badge-rescue" title="原站已不可访问，本地已完整留存">🛡 原站失联·本地留存</span>
             {{end}}
             {{if .Article.IsNewOrigin}}
             <span class="badge badge-ok" title="迁移后来源域名：{{.Article.SourceHost}}">新地址</span>
@@ -115,28 +130,40 @@
       <div class="quick-actions">
         <button
           type="button"
+          class="btn btn-sm btn-icon"
+          data-open-organize="{{.Article.ID}}"
+          title="标签与合集 (t)"
+          aria-label="标签与合集"
+        >{{icon "tag"}}</button>
+        <button
+          type="button"
           class="btn btn-sm btn-icon {{if .Article.IsStarred}}active{{end}}"
           data-ajax-star="{{.Article.ID}}"
           data-starred="{{if .Article.IsStarred}}1{{else}}0{{end}}"
-          title="星标 / 取消星标"
-          aria-label="星标 / 取消星标"
-        >{{if .Article.IsStarred}}★{{else}}☆{{end}}</button>
+          data-icon-toggle="1"
+          title="{{if .Article.IsStarred}}取消星标 (s){{else}}星标 (s){{end}}"
+          aria-label="{{if .Article.IsStarred}}取消星标{{else}}星标{{end}}"
+        ><span class="icon-off">{{icon "star"}}</span><span class="icon-on">{{icon "star-fill"}}</span></button>
         <button
           type="button"
           class="btn btn-sm btn-icon {{if eq .Article.TriageStatus "low_value"}}active{{end}}"
           data-ajax-triage="{{.Article.ID}}"
           data-triage-next="{{if eq .Article.TriageStatus "low_value"}}normal{{else}}low_value{{end}}"
           data-triage-remove="{{if and (not $.IncludeLowValue) (or (eq $.ActiveView "low_value") (ne .Article.TriageStatus "low_value"))}}1{{else}}0{{end}}"
-          title="{{if eq .Article.TriageStatus "low_value"}}恢复到正常清单{{else}}移入不重要清单{{end}}"
+          data-icon-toggle="1"
+          title="{{if eq .Article.TriageStatus "low_value"}}恢复到正常清单 (e){{else}}移入不重要清单 (e){{end}}"
           aria-label="{{if eq .Article.TriageStatus "low_value"}}恢复到正常清单{{else}}移入不重要清单{{end}}"
-        >{{if eq .Article.TriageStatus "low_value"}}↩{{else}}⊘{{end}}</button>
+        ><span class="icon-off">{{icon "eye-off"}}</span><span class="icon-on">{{icon "undo"}}</span></button>
       </div>
     </div>
     {{end}}
 </div>
+<div class="card empty-state" id="list-local-empty" style="display:none;">
+  当前页没有匹配筛选词的文章。<a id="list-local-global-link" href="/search" style="color:var(--accent); text-decoration:underline;">前往全局搜索 →</a>
+</div>
 {{else}}
 <div class="card empty-state">
-  {{if .SearchQ}}未找到与「{{.SearchQ}}」匹配的文章。{{else}}暂无匹配文章，试试在上方粘贴一个博客文章链接开始剪藏。{{end}}
+  {{if .SearchQ}}未找到与「{{.SearchQ}}」匹配的文章。{{else if eq .ActiveView "recent_activity"}}当前时间窗口或筛选下暂无动态记录，可切换上方子标签查看。{{else}}暂无匹配文章，点击左侧「+ 剪藏」或按 <kbd>n</kbd> 粘贴链接开始归档。{{end}}
 </div>
 {{end}}
 
@@ -146,7 +173,7 @@
   <div class="pager-links">
     {{if and .HasPrev (gt .TotalPages 1)}}
     <a class="btn btn-sm" href="{{.FirstPageURL}}">首页</a>
-    <a class="btn btn-sm btn-icon" href="{{.PrevPageURL}}" title="上一页" aria-label="上一页">←</a>
+    <a class="btn btn-sm btn-icon" href="{{.PrevPageURL}}" title="上一页" aria-label="上一页">{{icon "chevron-left"}}</a>
     {{end}}
     {{range .PageItems}}
       {{if .Ellipsis}}
@@ -156,13 +183,14 @@
       {{end}}
     {{end}}
     {{if .HasMore}}
-    <a class="btn btn-sm btn-icon" href="{{.NextURL}}" title="下一页" aria-label="下一页">→</a>
+    <a class="btn btn-sm btn-icon" href="{{.NextURL}}" title="下一页" aria-label="下一页">{{icon "chevron-right"}}</a>
     {{if gt .TotalPages 1}}<a class="btn btn-sm" href="{{.LastPageURL}}">末页</a>{{end}}
     {{end}}
   </div>
   {{if gt .TotalPages 1}}
   <form method="get" action="/" class="page-jump">
     {{if .ActiveView}}<input type="hidden" name="view" value="{{.ActiveView}}">{{end}}
+    {{if and (eq .ActiveView "recent_activity") .ActivityMode}}<input type="hidden" name="activity" value="{{.ActivityMode}}">{{end}}
     {{if .SiteID}}<input type="hidden" name="site_id" value="{{.SiteID}}">{{end}}
     {{if .CollectionID}}<input type="hidden" name="collection_id" value="{{.CollectionID}}">{{end}}
     {{if .Tag}}<input type="hidden" name="tag" value="{{.Tag}}">{{end}}

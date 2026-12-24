@@ -669,3 +669,152 @@ func TestEnqueueBatchPausePersistenceAndStartupRecovery(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestSchedulerHostPauseResume(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "meta.sqlite")
+	metaDB, err := meta.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	sched := NewScheduler(metaDB)
+
+	if err := sched.SetHostPaused(ctx, "https://a.example.com/bad", true); !errors.Is(err, ErrInvalidHost) {
+		t.Fatalf("expected ErrInvalidHost for url with slash, got %v", err)
+	}
+	if err := sched.SetHostPaused(ctx, "   ", true); !errors.Is(err, ErrInvalidHost) {
+		t.Fatalf("expected ErrInvalidHost for blank host, got %v", err)
+	}
+
+	jobA, err := sched.Enqueue(ctx, "capture_static", "https://alpha.example.com/1", "", "", PriorityManual)
+	if err != nil {
+		t.Fatalf("enqueue alpha: %v", err)
+	}
+	jobB, err := sched.Enqueue(ctx, "capture_static", "https://beta.example.com/1", "", "", PriorityManual)
+	if err != nil {
+		t.Fatalf("enqueue beta: %v", err)
+	}
+
+	// Pause alpha (uppercase input verifies normalization).
+	if err := sched.SetHostPaused(ctx, " ALPHA.EXAMPLE.COM ", true); err != nil {
+		t.Fatalf("pause alpha: %v", err)
+	}
+	paused, err := sched.IsHostPaused(ctx, "alpha.example.com")
+	if err != nil || !paused {
+		t.Fatalf("expected alpha paused, got %v err=%v", paused, err)
+	}
+
+	// Claim skips paused alpha and returns beta.
+	claimed, err := sched.Claim(ctx, "w-1")
+	if err != nil || claimed == nil || claimed.ID != jobB.ID {
+		t.Fatalf("expected beta job #%d claimed, got %+v err=%v", jobB.ID, claimed, err)
+	}
+	if err := sched.Complete(ctx, *claimed, 200); err != nil {
+		t.Fatalf("complete beta: %v", err)
+	}
+
+	// Next claim returns nil while only paused alpha remains.
+	none, err := sched.Claim(ctx, "w-1")
+	if err != nil || none != nil {
+		t.Fatalf("expected nil claim while alpha paused, got %+v err=%v", none, err)
+	}
+
+	// Host summaries reflect Paused=true and suppress ETA.
+	summaries, err := sched.GetHostJobSummaries(ctx)
+	if err != nil {
+		t.Fatalf("get summaries: %v", err)
+	}
+	var alphaSum *HostJobSummary
+	for i := range summaries {
+		if summaries[i].Host == "alpha.example.com" {
+			alphaSum = &summaries[i]
+		}
+	}
+	if alphaSum == nil || !alphaSum.Paused || alphaSum.ETAMinutes != 0 {
+		t.Fatalf("unexpected alpha summary: %+v", alphaSum)
+	}
+
+	// Reopening meta.sqlite preserves paused_hosts.
+	_ = metaDB.Close()
+	reopenedDB, err := meta.Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen meta db: %v", err)
+	}
+	defer func() { _ = reopenedDB.Close() }()
+	sched2 := NewScheduler(reopenedDB)
+	if p, err := sched2.IsHostPaused(ctx, "alpha.example.com"); err != nil || !p {
+		t.Fatalf("expected alpha pause persisted across reopen, got %v err=%v", p, err)
+	}
+	if stillNone, err := sched2.Claim(ctx, "w-2"); err != nil || stillNone != nil {
+		t.Fatalf("expected nil claim after reopen while alpha paused, got %+v err=%v", stillNone, err)
+	}
+
+	// Resuming allows claiming alpha immediately.
+	if err := sched2.SetHostPaused(ctx, "alpha.example.com", false); err != nil {
+		t.Fatalf("resume alpha: %v", err)
+	}
+	gotA, err := sched2.Claim(ctx, "w-2")
+	if err != nil || gotA == nil || gotA.ID != jobA.ID {
+		t.Fatalf("expected alpha job #%d claimed after resume, got %+v err=%v", jobA.ID, gotA, err)
+	}
+
+	// Canceling queued jobs for a paused host clears its pause state in the same transaction.
+	if _, err := sched2.Enqueue(ctx, "capture_static", "https://gamma.example.com/1", "", "", PriorityManual); err != nil {
+		t.Fatalf("enqueue gamma: %v", err)
+	}
+	if err := sched2.SetHostPaused(ctx, "gamma.example.com", true); err != nil {
+		t.Fatalf("pause gamma: %v", err)
+	}
+	// Mixed-case CancelQueuedJobs matches lowercase target_host cleanly.
+	if n, err := sched2.CancelQueuedJobs(ctx, " GAMMA.EXAMPLE.COM "); err != nil || n != 1 {
+		t.Fatalf("cancel gamma queued: n=%d err=%v", n, err)
+	}
+	if p, err := sched2.IsHostPaused(ctx, "gamma.example.com"); err != nil || p {
+		t.Fatalf("expected gamma pause cleared after cancel-queued, got %v err=%v", p, err)
+	}
+
+	// Host with a running job must stay paused after canceling remaining queued jobs.
+	runJob, err := sched2.Enqueue(ctx, "capture_static", "https://delta.example.com/run", "", "", PriorityManual)
+	if err != nil {
+		t.Fatalf("enqueue delta run: %v", err)
+	}
+	if _, err := sched2.Enqueue(ctx, "capture_static", "https://delta.example.com/queued", "", "", PriorityManual); err != nil {
+		t.Fatalf("enqueue delta queued: %v", err)
+	}
+	claimedDelta, err := sched2.Claim(ctx, "w-delta")
+	if err != nil || claimedDelta == nil || claimedDelta.ID != runJob.ID {
+		t.Fatalf("claim delta run: got %+v err=%v", claimedDelta, err)
+	}
+	if err := sched2.SetHostPaused(ctx, "delta.example.com", true); err != nil {
+		t.Fatalf("pause delta: %v", err)
+	}
+	if n, err := sched2.CancelQueuedJobs(ctx, "delta.example.com"); err != nil || n != 1 {
+		t.Fatalf("cancel delta queued: n=%d err=%v", n, err)
+	}
+	if p, err := sched2.IsHostPaused(ctx, "delta.example.com"); err != nil || !p {
+		t.Fatalf("expected delta pause preserved while running job active, got %v err=%v", p, err)
+	}
+
+	// Pre-paused host with zero jobs still appears in summaries so UI can resume it.
+	if err := sched2.SetHostPaused(ctx, "prepaused.example.com", true); err != nil {
+		t.Fatalf("pause prepaused: %v", err)
+	}
+	allSums, err := sched2.GetHostJobSummaries(ctx)
+	if err != nil {
+		t.Fatalf("get summaries with prepaused: %v", err)
+	}
+	foundPre := false
+	for _, hs := range allSums {
+		if hs.Host == "prepaused.example.com" && hs.Paused && hs.Total == 0 {
+			foundPre = true
+		}
+	}
+	if !foundPre {
+		t.Fatalf("expected pre-paused zero-job host in summaries, got %+v", allSums)
+	}
+
+	// Ported or bracketed hosts are rejected explicitly.
+	if err := sched2.SetHostPaused(ctx, "example.com:8080", true); !errors.Is(err, ErrInvalidHost) {
+		t.Fatalf("expected ErrInvalidHost for host:port, got %v", err)
+	}
+}

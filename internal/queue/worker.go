@@ -562,7 +562,12 @@ func indexPendingFTSFor(ctx context.Context, metaDB *meta.DB, searchDB *search.D
 			logger.Warn("fts index: read article.md failed, deferring", "article_id", a.ID, "path", a.VaultRelPath, "err", err)
 			continue
 		}
-		body := vault.BuildSearchBody(string(mdBytes), a.UserNote)
+		highlights, hErr := metaDB.ListArticleHighlights(ctx, a.ID)
+		if hErr != nil {
+			logger.Warn("fts index: list highlights failed, indexing without highlight notes", "article_id", a.ID, "err", hErr)
+			highlights = nil
+		}
+		body := vault.BuildSearchBodyWithHighlights(string(mdBytes), a.UserNote, highlights)
 		err = searchDB.Upsert(ctx, search.Document{
 			ArticleID: a.ID,
 			SiteHost:  a.SiteHost,

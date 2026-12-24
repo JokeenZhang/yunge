@@ -248,14 +248,14 @@ func TestMCPProtocolReadToolsAndResources(t *testing.T) {
 		t.Fatalf("expected invalid params -32602 for unknown tool, got %+v", resp)
 	}
 
-	// All 13 tools visible when readOnly=false.
+	// All 14 tools visible when readOnly=false.
 	listResp, ok := env.srv.HandleMessage(ctx, []byte(`{"jsonrpc":"2.0","id":4,"method":"tools/list"}`))
 	if !ok || listResp.Error != nil {
 		t.Fatalf("tools/list failed: %+v", listResp)
 	}
 	listMap := listResp.Result.(map[string]any)
 	tools := listMap["tools"].([]map[string]any)
-	if len(tools) != 13 {
+	if len(tools) != 14 {
 		t.Fatalf("expected 13 tools when readWrite, got %d", len(tools))
 	}
 
@@ -398,8 +398,8 @@ func TestMCPWriteToolsVaultSyncAndReadOnlyGate(t *testing.T) {
 	env.srv.SetReadOnly(true)
 	listResp, _ := env.srv.HandleMessage(ctx, []byte(`{"jsonrpc":"2.0","id":10,"method":"tools/list"}`))
 	tools := listResp.Result.(map[string]any)["tools"].([]map[string]any)
-	if len(tools) != 9 {
-		t.Fatalf("expected 9 read-only tools when readOnly=true, got %d", len(tools))
+	if len(tools) != 10 {
+		t.Fatalf("expected 10 read-only tools when readOnly=true, got %d", len(tools))
 	}
 	tr, _ = callToolJSON(t, env.srv, "yunge_update_article", map[string]any{
 		"id":        env.art.ID,
@@ -491,6 +491,32 @@ func TestMCPStdioAndHTTPTransports(t *testing.T) {
 	h.ServeHTTP(bigRec, httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(oversized)))
 	if bigRec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("expected 413 on oversized POST, got %d", bigRec.Code)
+	}
+}
+
+func TestMCPListHighlightsReadOnly(t *testing.T) {
+	env := setupTestEnv(t, true)
+	ctx := context.Background()
+	_, err := env.metaDB.CreateArticleHighlight(ctx, env.art.ID, meta.ArticleHighlight{
+		Quote: "MCP highlight snippet",
+		Color: "teal",
+		Note:  "useful quote",
+	})
+	if err != nil {
+		t.Fatalf("create highlight: %v", err)
+	}
+	res, err := env.srv.toolListHighlights(ctx, json.RawMessage(`{"color":"teal","has_note":true}`))
+	if err != nil {
+		t.Fatalf("yunge_list_highlights failed: %v", err)
+	}
+	page, ok := res.(meta.HighlightListPage)
+	if !ok || page.Total != 1 || page.Items[0].Quote != "MCP highlight snippet" {
+		t.Fatalf("unexpected yunge_list_highlights result: %#v", res)
+	}
+	// Verify tool is exposed in readonly tools/list.
+	resp, ok := env.srv.HandleMessage(ctx, []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+	if !ok || !strings.Contains(mustJSON(resp), "yunge_list_highlights") {
+		t.Fatalf("expected yunge_list_highlights visible in readonly tools/list")
 	}
 }
 

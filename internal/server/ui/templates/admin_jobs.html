@@ -5,12 +5,12 @@
     {{if .Paused}}
     <form method="post" action="/admin/jobs/resume">
       <input type="hidden" name="return_to" value="{{.CurrentURL}}">
-      <button type="submit" class="btn btn-sm btn-primary">▶ 恢复全局队列</button>
+      <button type="submit" class="btn btn-sm btn-primary">恢复全局队列</button>
     </form>
     {{else}}
     <form method="post" action="/admin/jobs/pause">
       <input type="hidden" name="return_to" value="{{.CurrentURL}}">
-      <button type="submit" class="btn btn-sm">⏸ 暂停全局队列</button>
+      <button type="submit" class="btn btn-sm">暂停全局队列</button>
     </form>
     {{end}}
     {{if gt .Counts.DeadLetter 0}}
@@ -124,8 +124,8 @@
   <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-top:12px; flex-wrap:wrap;">
     <span class="muted" style="font-size:12.5px;">第 {{.Page}} / {{.TotalPages}} 页（共 {{.TotalFiltered}} 条）</span>
     <div style="display:flex; gap:6px;">
-      {{if .HasPrev}}<a class="btn btn-sm" href="{{.PrevPageURL}}">← 上一页</a>{{end}}
-      {{if .HasMore}}<a class="btn btn-sm" href="{{.NextPageURL}}">下一页 →</a>{{end}}
+      {{if .HasPrev}}<a class="btn btn-sm btn-icon" href="{{.PrevPageURL}}" title="上一页" aria-label="上一页">{{icon "chevron-left"}}</a>{{end}}
+      {{if .HasMore}}<a class="btn btn-sm btn-icon" href="{{.NextPageURL}}" title="下一页" aria-label="下一页">{{icon "chevron-right"}}</a>{{end}}
     </div>
   </div>
   {{end}}

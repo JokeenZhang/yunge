@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"time"
 )
 
 // CreateSiteGroup inserts a new blogger group.
@@ -907,7 +908,69 @@ func (d *DB) hydrateArticleRelations(ctx context.Context, a *Article) error {
 		a.CollectionIDs = append(a.CollectionIDs, cid)
 		a.CollectionNames = append(a.CollectionNames, cname)
 	}
-	return rows.Err()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	highlights, err := d.ListArticleHighlights(ctx, a.ID)
+	if err != nil {
+		return err
+	}
+	if len(highlights) > 0 {
+		a.Highlights = highlights
+		a.HighlightCount = len(highlights)
+	}
+	return nil
+}
+
+func (d *DB) hydrateHighlightCounts(ctx context.Context, items []Article) error {
+	if len(items) == 0 {
+		return nil
+	}
+	idxByID := make(map[string]int, len(items))
+	ids := make([]string, 0, len(items))
+	for i := range items {
+		idxByID[items[i].ID] = i
+		ids = append(ids, items[i].ID)
+	}
+	const chunkSize = 400
+	for start := 0; start < len(ids); start += chunkSize {
+		end := start + chunkSize
+		if end > len(ids) {
+			end = len(ids)
+		}
+		chunk := ids[start:end]
+		placeholders := strings.Repeat("?,", len(chunk))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		rows, err := d.read.QueryContext(
+			ctx,
+			`SELECT article_id, COUNT(*) FROM article_highlights WHERE article_id IN (`+placeholders+`) GROUP BY article_id`,
+			args...,
+		)
+		if err != nil {
+			return fmt.Errorf("batch load highlight counts: %w", err)
+		}
+		for rows.Next() {
+			var aid string
+			var cnt int
+			if err := rows.Scan(&aid, &cnt); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			if idx, ok := idxByID[aid]; ok {
+				items[idx].HighlightCount = cnt
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		_ = rows.Close()
+	}
+	return nil
 }
 
 // ArticlePatch holds optional user-editable fields on an article.
@@ -939,7 +1002,7 @@ func (d *DB) UpdateArticle(ctx context.Context, id string, patch ArticlePatch) (
 		case "unread", "reading", "read":
 			art.ReadStatus = *patch.ReadStatus
 		default:
-			return art, fmt.Errorf("invalid read_status %q", *patch.ReadStatus)
+			return art, fmt.Errorf("%w: invalid read_status %q", ErrInvalidInput, *patch.ReadStatus)
 		}
 	}
 	if patch.TriageSource != nil {
@@ -947,7 +1010,7 @@ func (d *DB) UpdateArticle(ctx context.Context, id string, patch ArticlePatch) (
 		case "", "auto", "manual":
 			art.TriageSource = *patch.TriageSource
 		default:
-			return art, fmt.Errorf("invalid triage_source %q", *patch.TriageSource)
+			return art, fmt.Errorf("%w: invalid triage_source %q", ErrInvalidInput, *patch.TriageSource)
 		}
 	}
 	if patch.TriageStatus != nil {
@@ -955,7 +1018,7 @@ func (d *DB) UpdateArticle(ctx context.Context, id string, patch ArticlePatch) (
 		case "normal", "low_value":
 			art.TriageStatus = *patch.TriageStatus
 		default:
-			return art, fmt.Errorf("invalid triage_status %q", *patch.TriageStatus)
+			return art, fmt.Errorf("%w: invalid triage_status %q", ErrInvalidInput, *patch.TriageStatus)
 		}
 		if patch.TriageSource == nil {
 			art.TriageSource = "manual"
@@ -971,7 +1034,7 @@ func (d *DB) UpdateArticle(ctx context.Context, id string, patch ArticlePatch) (
 	if patch.TriageReason != nil {
 		trimmed := strings.TrimSpace(*patch.TriageReason)
 		if len([]rune(trimmed)) > 128 {
-			return art, fmt.Errorf("triage_reason exceeds 128 characters")
+			return art, fmt.Errorf("%w: triage_reason exceeds 128 characters", ErrInvalidInput)
 		}
 		art.TriageReason = trimmed
 	}
@@ -987,7 +1050,7 @@ func (d *DB) UpdateArticle(ctx context.Context, id string, patch ArticlePatch) (
 	if patch.SiYuanBlockID != nil {
 		bid := strings.TrimSpace(*patch.SiYuanBlockID)
 		if !IsValidSiYuanBlockID(bid) {
-			return art, fmt.Errorf("invalid siyuan_block_id %q", bid)
+			return art, fmt.Errorf("%w: invalid siyuan_block_id %q", ErrInvalidInput, bid)
 		}
 		art.SiYuanBlockID = bid
 	}
@@ -1049,6 +1112,152 @@ func (d *DB) UpdateArticle(ctx context.Context, id string, patch ArticlePatch) (
 	return d.GetArticle(ctx, id)
 }
 
+// ArticleRelationDelta describes an atomic single-transaction tag or collection mutation.
+type ArticleRelationDelta struct {
+	AddTags            []string
+	RemoveTags         []string
+	AddCollectionID    string
+	AddCollectionIDs   []string
+	RemoveCollectionID string
+}
+
+// MutateArticleRelations atomically adds/removes tags or collection memberships inside one write transaction.
+func (d *DB) MutateArticleRelations(ctx context.Context, id string, delta ArticleRelationDelta) (Article, error) {
+	tx, err := d.write.BeginTx(ctx, nil)
+	if err != nil {
+		return Article{}, fmt.Errorf("begin relation mutate tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var canonicalID string
+	err = tx.QueryRowContext(
+		ctx,
+		`SELECT id FROM articles WHERE id = ? OR short_id = ? LIMIT 1`,
+		id, strings.ToLower(strings.TrimSpace(id)),
+	).Scan(&canonicalID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Article{}, ErrNotFound
+	}
+	if err != nil {
+		return Article{}, fmt.Errorf("lookup article for relation mutate: %w", err)
+	}
+
+	now := NowRFC3339()
+	tagsChanged := len(delta.AddTags) > 0 || len(delta.RemoveTags) > 0
+	if tagsChanged {
+		curRows, err := tx.QueryContext(
+			ctx,
+			`SELECT t.name FROM tags t JOIN article_tags at ON at.tag_id = t.id WHERE at.article_id = ? ORDER BY t.name ASC`,
+			canonicalID,
+		)
+		if err != nil {
+			return Article{}, fmt.Errorf("read current article tags: %w", err)
+		}
+		var current []string
+		for curRows.Next() {
+			var name string
+			if err := curRows.Scan(&name); err != nil {
+				_ = curRows.Close()
+				return Article{}, err
+			}
+			current = append(current, name)
+		}
+		if err := curRows.Close(); err != nil {
+			return Article{}, err
+		}
+
+		removeSet := make(map[string]struct{}, len(delta.RemoveTags))
+		for _, t := range delta.RemoveTags {
+			if clean := strings.TrimSpace(t); clean != "" {
+				removeSet[strings.ToLower(clean)] = struct{}{}
+			}
+		}
+		seen := make(map[string]struct{}, len(current)+len(delta.AddTags))
+		next := make([]string, 0, len(current)+len(delta.AddTags))
+		for _, t := range current {
+			k := strings.ToLower(t)
+			if _, drop := removeSet[k]; drop {
+				continue
+			}
+			if _, dup := seen[k]; !dup {
+				seen[k] = struct{}{}
+				next = append(next, t)
+			}
+		}
+		for _, t := range delta.AddTags {
+			clean := strings.TrimSpace(t)
+			if clean == "" {
+				continue
+			}
+			k := strings.ToLower(clean)
+			if _, dup := seen[k]; !dup {
+				seen[k] = struct{}{}
+				next = append(next, clean)
+			}
+		}
+		if err := replaceArticleTagsTx(ctx, tx, canonicalID, next); err != nil {
+			return Article{}, err
+		}
+	}
+
+	colAdds := make([]string, 0, len(delta.AddCollectionIDs)+1)
+	if cid := strings.TrimSpace(delta.AddCollectionID); cid != "" {
+		colAdds = append(colAdds, cid)
+	}
+	for _, cid := range delta.AddCollectionIDs {
+		if clean := strings.TrimSpace(cid); clean != "" {
+			colAdds = append(colAdds, clean)
+		}
+	}
+	colAdds = dedupeNonEmpty(colAdds)
+	if len(colAdds) > 0 {
+		var nextSort int
+		if err := tx.QueryRowContext(
+			ctx,
+			`SELECT COALESCE(MAX(sort_order) + 1, 0) FROM collection_articles WHERE article_id = ?`,
+			canonicalID,
+		).Scan(&nextSort); err != nil {
+			return Article{}, fmt.Errorf("compute next collection sort order: %w", err)
+		}
+		for _, cid := range colAdds {
+			if _, err := tx.ExecContext(
+				ctx,
+				`INSERT OR IGNORE INTO collection_articles (collection_id, article_id, sort_order, added_at)
+				 VALUES (?, ?, ?, ?)`,
+				cid, canonicalID, nextSort, now,
+			); err != nil {
+				return Article{}, fmt.Errorf("add article to collection: %w", err)
+			}
+			nextSort++
+		}
+	}
+
+	if cid := strings.TrimSpace(delta.RemoveCollectionID); cid != "" {
+		if _, err := tx.ExecContext(
+			ctx,
+			`DELETE FROM collection_articles WHERE collection_id = ? AND article_id = ?`,
+			cid, canonicalID,
+		); err != nil {
+			return Article{}, fmt.Errorf("remove article from collection: %w", err)
+		}
+	}
+
+	if tagsChanged {
+		if _, err := tx.ExecContext(ctx, `UPDATE articles SET fts_indexed = 0, updated_at = ? WHERE id = ?`, now, canonicalID); err != nil {
+			return Article{}, fmt.Errorf("mark article fts dirty: %w", err)
+		}
+	} else {
+		if _, err := tx.ExecContext(ctx, `UPDATE articles SET updated_at = ? WHERE id = ?`, now, canonicalID); err != nil {
+			return Article{}, fmt.Errorf("touch article updated_at: %w", err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return Article{}, fmt.Errorf("commit relation mutate tx: %w", err)
+	}
+	return d.GetArticle(ctx, canonicalID)
+}
+
 // DeleteArticle removes an article record and returns the removed row metadata for vault/FTS cleanup.
 func (d *DB) DeleteArticle(ctx context.Context, id string) (Article, error) {
 	art, err := d.GetArticle(ctx, id)
@@ -1077,6 +1286,21 @@ func (d *DB) ListArticles(ctx context.Context, f ArticleFilter) (ArticleListPage
 
 	var where []string
 	var args []any
+
+	switch f.ActivityMode {
+	case "changed":
+		sortExpr = "COALESCE(NULLIF(a.last_changed_at, ''), a.updated_at, a.archived_at, a.created_at)"
+		where = append(where, "a.revision_count > 0")
+	case "annotated":
+		sortExpr = "COALESCE(a.updated_at, a.archived_at, a.created_at)"
+		where = append(where, "(TRIM(a.user_note) != '' OR EXISTS (SELECT 1 FROM article_highlights ah WHERE ah.article_id = a.id))")
+	case "7d", "30d":
+		sortExpr = "COALESCE(NULLIF(a.last_changed_at, ''), a.archived_at, a.created_at)"
+		if strings.TrimSpace(f.SinceRFC3339) != "" {
+			where = append(where, sortExpr+" >= ?")
+			args = append(args, strings.TrimSpace(f.SinceRFC3339))
+		}
+	}
 
 	if f.SiteID != "" {
 		where = append(where, "a.site_id = ?")
@@ -1231,6 +1455,9 @@ func (d *DB) ListArticles(ctx context.Context, f ArticleFilter) (ArticleListPage
 		if err := rows.Err(); err != nil {
 			return ArticleListPage{}, err
 		}
+		if err := d.hydrateHighlightCounts(ctx, items); err != nil {
+			return ArticleListPage{}, err
+		}
 		page.Items = items
 		page.Page = pageNum
 		page.TotalPages = totalPages
@@ -1300,8 +1527,17 @@ func (d *DB) ListArticles(ctx context.Context, f ArticleFilter) (ArticleListPage
 		// Recompute sort time of the actual last returned item.
 		last := items[len(items)-1]
 		lastST := last.PublishedAt
-		if f.SortBy == "archived" {
-			lastST = last.ArchivedAt
+		switch f.ActivityMode {
+		case "changed":
+			lastST = firstNonEmptyStr(last.LastChangedAt, last.UpdatedAt, last.ArchivedAt, last.CreatedAt)
+		case "annotated":
+			lastST = firstNonEmptyStr(last.UpdatedAt, last.ArchivedAt, last.CreatedAt)
+		case "7d", "30d":
+			lastST = firstNonEmptyStr(last.LastChangedAt, last.ArchivedAt, last.CreatedAt)
+		default:
+			if f.SortBy == "archived" {
+				lastST = last.ArchivedAt
+			}
 		}
 		if lastST == "" {
 			lastST = last.CreatedAt
@@ -1310,8 +1546,20 @@ func (d *DB) ListArticles(ctx context.Context, f ArticleFilter) (ArticleListPage
 	} else {
 		_ = lastSortTime
 	}
+	if err := d.hydrateHighlightCounts(ctx, items); err != nil {
+		return ArticleListPage{}, err
+	}
 	page.Items = items
 	return page, nil
+}
+
+func firstNonEmptyStr(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // GetAdjacentArticles returns the newer (prev) and older (next) neighbor articles in DESC order.
@@ -1715,6 +1963,284 @@ func (d *DB) ListTags(ctx context.Context) ([]TagSummary, error) {
 		out = append(out, ts)
 	}
 	return out, rows.Err()
+}
+
+// ListAllTagsWithCounts returns every tag with total linked article counts (including low_value).
+func (d *DB) ListAllTagsWithCounts(ctx context.Context) ([]TagSummary, error) {
+	rows, err := d.read.QueryContext(
+		ctx,
+		`SELECT t.id, t.name, COUNT(atg.article_id) AS cnt
+		 FROM tags t
+		 LEFT JOIN article_tags atg ON atg.tag_id = t.id
+		 GROUP BY t.id
+		 ORDER BY cnt DESC, t.name ASC`,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list all tags with counts: %w", err)
+	}
+	defer rows.Close()
+	var out []TagSummary
+	for rows.Next() {
+		var ts TagSummary
+		if err := rows.Scan(&ts.ID, &ts.Name, &ts.ArticleCount); err != nil {
+			return nil, err
+		}
+		out = append(out, ts)
+	}
+	return out, rows.Err()
+}
+
+// RenameOrMergeTag renames a tag or merges it into an existing destination tag in one transaction,
+// updating matching organize_rules.add_tags_json inside the same transaction.
+func (d *DB) RenameOrMergeTag(ctx context.Context, fromName, toName string) ([]string, bool, bool, error) {
+	from := strings.TrimSpace(fromName)
+	to := strings.TrimSpace(toName)
+	if from == "" || to == "" {
+		return nil, false, false, fmt.Errorf("%w: source and target tag names are required", ErrInvalidInput)
+	}
+	tx, err := d.write.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, false, false, fmt.Errorf("begin rename/merge tag tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var srcID int64
+	var srcActual string
+	if err := tx.QueryRowContext(ctx, `SELECT id, name FROM tags WHERE name = ? COLLATE NOCASE LIMIT 1`, from).Scan(&srcID, &srcActual); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, false, false, ErrNotFound
+		}
+		return nil, false, false, fmt.Errorf("lookup source tag: %w", err)
+	}
+
+	var dstID int64
+	err = tx.QueryRowContext(ctx, `SELECT id FROM tags WHERE name = ? COLLATE NOCASE LIMIT 1`, to).Scan(&dstID)
+	dstExists := err == nil
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, false, false, fmt.Errorf("lookup target tag: %w", err)
+	}
+
+	aRows, err := tx.QueryContext(ctx, `SELECT article_id FROM article_tags WHERE tag_id = ?`, srcID)
+	if err != nil {
+		return nil, false, false, fmt.Errorf("list affected articles for tag %q: %w", from, err)
+	}
+	var affected []string
+	for aRows.Next() {
+		var aid string
+		if err := aRows.Scan(&aid); err != nil {
+			_ = aRows.Close()
+			return nil, false, false, err
+		}
+		affected = append(affected, aid)
+	}
+	if err := aRows.Err(); err != nil {
+		_ = aRows.Close()
+		return nil, false, false, err
+	}
+	_ = aRows.Close()
+
+	merged := false
+	if !dstExists || dstID == srcID {
+		if _, err := tx.ExecContext(ctx, `UPDATE tags SET name = ? WHERE id = ?`, to, srcID); err != nil {
+			return nil, false, false, fmt.Errorf("rename tag %q to %q: %w", from, to, err)
+		}
+	} else {
+		merged = true
+		if _, err := tx.ExecContext(
+			ctx,
+			`INSERT OR IGNORE INTO article_tags (article_id, tag_id)
+			 SELECT article_id, ? FROM article_tags WHERE tag_id = ?`,
+			dstID, srcID,
+		); err != nil {
+			return nil, false, false, fmt.Errorf("merge article_tags from %q to %q: %w", from, to, err)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM article_tags WHERE tag_id = ?`, srcID); err != nil {
+			return nil, false, false, fmt.Errorf("delete source article_tags: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM tags WHERE id = ?`, srcID); err != nil {
+			return nil, false, false, fmt.Errorf("delete source tag: %w", err)
+		}
+	}
+
+	now := NowRFC3339()
+	if err := markArticlesFTSDirtyTx(ctx, tx, affected, now); err != nil {
+		return nil, false, false, err
+	}
+	rulesChanged, err := rewriteOrganizeRuleTagsTx(ctx, tx, from, to, false, now)
+	if err != nil {
+		return nil, false, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, false, false, fmt.Errorf("commit rename/merge tag tx: %w", err)
+	}
+	return affected, merged, rulesChanged, nil
+}
+
+// DeleteTag removes a tag globally, marks linked articles dirty for FTS re-indexing,
+// and strips it from organize_rules.add_tags_json inside the same transaction.
+func (d *DB) DeleteTag(ctx context.Context, name string) ([]string, bool, error) {
+	clean := strings.TrimSpace(name)
+	if clean == "" {
+		return nil, false, fmt.Errorf("%w: tag name is required", ErrInvalidInput)
+	}
+	tx, err := d.write.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, false, fmt.Errorf("begin delete tag tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var tagID int64
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM tags WHERE name = ? COLLATE NOCASE LIMIT 1`, clean).Scan(&tagID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, false, ErrNotFound
+		}
+		return nil, false, fmt.Errorf("lookup tag for delete: %w", err)
+	}
+	aRows, err := tx.QueryContext(ctx, `SELECT article_id FROM article_tags WHERE tag_id = ?`, tagID)
+	if err != nil {
+		return nil, false, fmt.Errorf("list articles for tag delete: %w", err)
+	}
+	var affected []string
+	for aRows.Next() {
+		var aid string
+		if err := aRows.Scan(&aid); err != nil {
+			_ = aRows.Close()
+			return nil, false, err
+		}
+		affected = append(affected, aid)
+	}
+	if err := aRows.Err(); err != nil {
+		_ = aRows.Close()
+		return nil, false, err
+	}
+	_ = aRows.Close()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM tags WHERE id = ?`, tagID); err != nil {
+		return nil, false, fmt.Errorf("delete tag %q: %w", clean, err)
+	}
+	now := NowRFC3339()
+	if err := markArticlesFTSDirtyTx(ctx, tx, affected, now); err != nil {
+		return nil, false, err
+	}
+	rulesChanged, err := rewriteOrganizeRuleTagsTx(ctx, tx, clean, "", true, now)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, false, fmt.Errorf("commit delete tag tx: %w", err)
+	}
+	return affected, rulesChanged, nil
+}
+
+func rewriteOrganizeRuleTagsTx(ctx context.Context, tx *sql.Tx, fromTag, toTag string, deleteMode bool, now string) (bool, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id, enabled, add_tags_json, collection_id, mark_starred FROM organize_rules`)
+	if err != nil {
+		return false, fmt.Errorf("scan organize_rules for tag sync: %w", err)
+	}
+	type orgRow struct {
+		id          string
+		enabled     int
+		tagsJSON    string
+		colID       string
+		markStarred int
+	}
+	var all []orgRow
+	for rows.Next() {
+		var r orgRow
+		if err := rows.Scan(&r.id, &r.enabled, &r.tagsJSON, &r.colID, &r.markStarred); err != nil {
+			_ = rows.Close()
+			return false, err
+		}
+		all = append(all, r)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return false, err
+	}
+	_ = rows.Close()
+
+	fromLow := strings.ToLower(strings.TrimSpace(fromTag))
+	anyChanged := false
+	for _, r := range all {
+		var tags []string
+		if err := json.Unmarshal([]byte(r.tagsJSON), &tags); err != nil {
+			continue
+		}
+		changed := false
+		seen := make(map[string]struct{}, len(tags))
+		next := make([]string, 0, len(tags))
+		for _, t := range tags {
+			clean := strings.TrimSpace(t)
+			if clean == "" {
+				changed = true
+				continue
+			}
+			if strings.ToLower(clean) == fromLow {
+				changed = true
+				if deleteMode {
+					continue
+				}
+				clean = strings.TrimSpace(toTag)
+				if clean == "" {
+					continue
+				}
+			}
+			key := strings.ToLower(clean)
+			if _, dup := seen[key]; dup {
+				changed = true
+				continue
+			}
+			seen[key] = struct{}{}
+			next = append(next, clean)
+		}
+		if !changed {
+			continue
+		}
+		newJSON, err := json.Marshal(next)
+		if err != nil {
+			return false, fmt.Errorf("marshal updated organize rule tags: %w", err)
+		}
+		nextEnabled := r.enabled
+		if deleteMode && len(next) == 0 && strings.TrimSpace(r.colID) == "" && r.markStarred == 0 {
+			nextEnabled = 0
+		}
+		if _, err := tx.ExecContext(
+			ctx,
+			`UPDATE organize_rules SET add_tags_json = ?, enabled = ?, updated_at = ? WHERE id = ?`,
+			string(newJSON), nextEnabled, now, r.id,
+		); err != nil {
+			return false, fmt.Errorf("update organize rule %s tags: %w", r.id, err)
+		}
+		anyChanged = true
+	}
+	return anyChanged, nil
+}
+
+func markArticlesFTSDirtyTx(ctx context.Context, tx *sql.Tx, ids []string, now string) error {
+	unique := dedupeNonEmpty(ids)
+	const chunkSize = 400
+	for start := 0; start < len(unique); start += chunkSize {
+		end := start + chunkSize
+		if end > len(unique) {
+			end = len(unique)
+		}
+		chunk := unique[start:end]
+		placeholders := strings.Repeat("?,", len(chunk))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, now)
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		if _, err := tx.ExecContext(
+			ctx,
+			`UPDATE articles SET fts_indexed = 0, updated_at = ? WHERE id IN (`+placeholders+`)`,
+			args...,
+		); err != nil {
+			return fmt.Errorf("mark articles fts dirty: %w", err)
+		}
+	}
+	return nil
 }
 
 // ListAuthors returns distinct authors aggregated across visible (normal) articles, optionally filtered by keyword tokens.
@@ -2344,6 +2870,7 @@ func (d *DB) CountSiteLowValueArticles(ctx context.Context, siteID string) (int,
 // GetViewCounts returns counts for sidebar smart views.
 func (d *DB) GetViewCounts(ctx context.Context) (ViewCounts, error) {
 	var vc ViewCounts
+	since7d := time.Now().UTC().AddDate(0, 0, -7).Format(time.RFC3339Nano)
 	err := d.read.QueryRowContext(
 		ctx,
 		`SELECT
@@ -2354,8 +2881,11 @@ func (d *DB) GetViewCounts(ctx context.Context) (ViewCounts, error) {
 			(SELECT COUNT(*) FROM articles a JOIN sites s ON s.id = a.site_id WHERE a.triage_status = 'normal' AND s.mode = 'adhoc'),
 			(SELECT COUNT(*) FROM articles WHERE triage_status = 'normal' AND archive_status IN ('needs_manual', 'failed')),
 			(SELECT COUNT(*) FROM articles WHERE triage_status = 'low_value'),
+			(SELECT COUNT(*) FROM articles WHERE triage_status = 'normal' AND COALESCE(NULLIF(last_changed_at, ''), archived_at, created_at) >= ?),
+			(SELECT COUNT(*) FROM article_highlights h JOIN articles a ON a.id = h.article_id WHERE a.triage_status = 'normal'),
 			(SELECT COUNT(*) FROM crawl_jobs WHERE status IN ('queued', 'running', 'retrying'))`,
-	).Scan(&vc.All, &vc.Starred, &vc.Unread, &vc.OriginDead, &vc.Adhoc, &vc.NeedsManual, &vc.LowValue, &vc.QueuedJobs)
+		since7d,
+	).Scan(&vc.All, &vc.Starred, &vc.Unread, &vc.OriginDead, &vc.Adhoc, &vc.NeedsManual, &vc.LowValue, &vc.RecentActivity, &vc.Highlights, &vc.QueuedJobs)
 	return vc, err
 }
 
