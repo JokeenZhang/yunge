@@ -910,7 +910,7 @@ func applyCrawlPrefs(ctx context.Context, metaDB *meta.DB, vaultDir string, pref
 func SanitizeWebUIPrefs(p WebUIPrefs) WebUIPrefs {
 	out := WebUIPrefs{}
 	switch strings.ToLower(strings.TrimSpace(p.Theme)) {
-	case "light", "sepia", "dark":
+	case "light", "sepia", "dark", "auto":
 		out.Theme = strings.ToLower(strings.TrimSpace(p.Theme))
 	}
 	if p.SidebarWidth > 0 {

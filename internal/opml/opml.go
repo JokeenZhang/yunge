@@ -50,10 +50,10 @@ func MarshalUser(sub UserSubscriptions) ([]byte, error) {
 	if strings.TrimSpace(label) == "" {
 		label = sub.Username
 	}
-	title := "芸阁追踪博主"
+	title := "芸阁追踪站点"
 	sites := sub.Sites
 	if sub.OnlyMonitored {
-		title = "芸阁监控中追踪博主"
+		title = "芸阁监控中追踪站点"
 		sites = meta.FilterMonitoredSites(sites)
 	}
 	if label != "" {
@@ -100,9 +100,9 @@ func MarshalAllUsers(subs []UserSubscriptions) ([]byte, error) {
 			Outlines: children,
 		})
 	}
-	headTitle := "芸阁全员追踪博主汇总"
+	headTitle := "芸阁全员追踪站点汇总"
 	if allMonitored {
-		headTitle = "芸阁全员监控中追踪博主汇总"
+		headTitle = "芸阁全员监控中追踪站点汇总"
 	}
 	doc := document{
 		Version: "2.0",

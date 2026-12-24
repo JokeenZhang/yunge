@@ -2,27 +2,250 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
+  <title>芸阁剪藏</title>
   <style>
-    body { font-family: system-ui, sans-serif; width: 320px; padding: 12px; margin: 0; font-size: 13px; }
-    label { display: block; margin: 8px 0 4px; font-weight: 600; }
-    input, textarea, button { width: 100%; box-sizing: border-box; padding: 6px 8px; border-radius: 6px; border: 1px solid #d0d7de; }
-    button { margin-top: 8px; background: #2563eb; color: #fff; border: none; cursor: pointer; font-weight: 600; }
-    button.secondary { background: #f1f3f6; color: #1f2328; border: 1px solid #d0d7de; }
-    #status { margin-top: 8px; font-size: 12px; color: #59636e; white-space: pre-wrap; }
+    :root {
+      --bg: #f7f6f2;
+      --surface: #ffffff;
+      --surface-alt: #f0eee8;
+      --border: #e5e2da;
+      --text: #1d2126;
+      --muted: #646b73;
+      --accent: #1f6373;
+      --accent-hover: #174d5a;
+      --accent-soft: #e9f3f5;
+      --accent-fg: #ffffff;
+      --ok: #1f7a43;
+      --danger: #c23b3b;
+      --danger-soft: #ffebe9;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #111316;
+        --surface: #181b20;
+        --surface-alt: #21262e;
+        --border: #2b313b;
+        --text: #e3e6eb;
+        --muted: #8e97a4;
+        --accent: #58abc0;
+        --accent-hover: #73bdd0;
+        --accent-soft: #1a2d34;
+        --accent-fg: #0e1418;
+        --ok: #46b86f;
+        --danger: #e56b6b;
+        --danger-soft: #3d1818;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+      width: 340px;
+      padding: 16px;
+      margin: 0;
+      font-size: 13px;
+      line-height: 1.5;
+      background: var(--bg);
+      color: var(--text);
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+    }
+    .brand {
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 700;
+      color: var(--accent);
+    }
+    .brand span {
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      margin-bottom: 10px;
+    }
+    label {
+      display: block;
+      margin: 8px 0 4px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+    }
+    label:first-child { margin-top: 0; }
+    input, textarea {
+      width: 100%;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font: inherit;
+      font-size: 12px;
+    }
+    input:focus, textarea:focus {
+      outline: 2px solid color-mix(in srgb, var(--accent) 30%, transparent);
+      border-color: var(--accent);
+    }
+    button {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      width: 100%;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--accent);
+      background: var(--accent);
+      color: var(--accent-fg);
+      font: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background-color 100ms ease, border-color 100ms ease, opacity 100ms ease;
+    }
+    button:hover:not(:disabled) {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+    button:disabled {
+      opacity: 0.6;
+      cursor: progress;
+    }
+    button.secondary {
+      background: var(--surface-alt);
+      color: var(--text);
+      border-color: var(--border);
+      font-weight: 500;
+    }
+    button.secondary:hover:not(:disabled) {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+    button.ghost {
+      width: auto;
+      padding: 4px 8px;
+      font-size: 12px;
+      background: transparent;
+      color: var(--muted);
+      border-color: var(--border);
+      font-weight: 500;
+    }
+    button.ghost:hover:not(:disabled) {
+      color: var(--accent);
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+    button.danger {
+      background: var(--danger-soft);
+      color: var(--danger);
+      border-color: var(--danger);
+    }
+    .row {
+      display: flex;
+      gap: 8px;
+      margin-top: 8px;
+    }
+    .row > button { flex: 1; }
+    .hidden { display: none !important; }
+    details summary {
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      user-select: none;
+    }
+    .status {
+      margin-top: 8px;
+      font-size: 12px;
+      color: var(--muted);
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .status.ok { color: var(--ok); }
+    .status.err { color: var(--danger); }
+    .result-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      margin-top: 6px;
+      color: var(--accent);
+      font-size: 12px;
+      font-weight: 600;
+      text-decoration: none;
+    }
+    .result-link svg {
+      flex-shrink: 0;
+    }
+    .result-link:hover { text-decoration: underline; }
+    .progress-wrap {
+      height: 4px;
+      background: var(--surface-alt);
+      border-radius: 999px;
+      overflow: hidden;
+      margin-top: 8px;
+    }
+    .progress-bar {
+      height: 100%;
+      width: 0%;
+      background: var(--accent);
+      transition: width 220ms ease;
+    }
   </style>
 </head>
 <body>
-  <h3 style="margin:0 0 8px;">芸阁 Yunge 剪藏</h3>
-  <label for="serverUrl">服务地址</label>
-  <input id="serverUrl" type="url" placeholder="http://192.168.1.10:8080">
-  <label for="apiToken">个人 API 密钥</label>
-  <input id="apiToken" type="password" placeholder="在「账号与 API 密钥」生成 yg_... 密钥">
-  <button id="saveBtn" class="secondary">保存配置</button>
-  <button id="clipBtn">剪藏当前页面</button>
-  <label for="batchUrls">单标签顺序批抓（每行一个 URL）</label>
-  <textarea id="batchUrls" rows="4" placeholder="https://example.com/post-1"></textarea>
-  <button id="batchBtn" class="secondary">开始顺序批抓</button>
-  <div id="status"></div>
+  <div class="header">
+    <div class="brand">
+      <h1>芸阁</h1>
+      <span>网页剪藏</span>
+    </div>
+    <button type="button" id="toggleSettingsBtn" class="ghost">设置</button>
+  </div>
+
+  <div id="settingsPanel" class="card hidden">
+    <label for="serverUrl">服务地址</label>
+    <input id="serverUrl" type="url" placeholder="http://192.168.1.10:8080">
+    <label for="apiToken">个人 API 密钥</label>
+    <input id="apiToken" type="password" placeholder="在「账号与 API 密钥」生成 yg_… 密钥">
+    <div class="row">
+      <button type="button" id="saveBtn" class="secondary">保存</button>
+      <button type="button" id="testBtn" class="secondary">测试连接</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <button type="button" id="clipBtn">剪藏当前页面</button>
+    <div id="status" class="status" role="status" aria-live="polite"></div>
+    <a id="openArticleLink" class="result-link hidden" target="_blank" rel="noopener noreferrer">
+      <span id="openArticleLinkText">在芸阁中打开</span>
+      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+    </a>
+  </div>
+
+  <details class="card">
+    <summary>批量剪藏链接</summary>
+    <label for="batchUrls">每行粘贴 1 条链接</label>
+    <textarea id="batchUrls" rows="4" placeholder="https://example.com/post-1"></textarea>
+    <div class="row">
+      <button type="button" id="batchBtn" class="secondary">开始批量剪藏</button>
+      <button type="button" id="stopBatchBtn" class="danger hidden">停止</button>
+    </div>
+    <div id="batchProgressWrap" class="progress-wrap hidden">
+      <div id="batchProgressBar" class="progress-bar"></div>
+    </div>
+  </details>
+
   <script src="popup.js"></script>
 </body>
 </html>

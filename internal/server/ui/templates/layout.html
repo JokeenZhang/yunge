@@ -12,10 +12,10 @@
   <meta name="theme-color" content="#111316" media="(prefers-color-scheme: dark)">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="芸阁">
-  <script>(function(){try{var th=localStorage.getItem("yunge_theme");if(th==="dark"||th==="sepia"){document.documentElement.setAttribute("data-theme",th);}var lv=localStorage.getItem("yunge_list_view");if(lv==="compact"||lv==="card"){document.documentElement.setAttribute("data-list-view",lv);}var fsz=localStorage.getItem("yunge_font_size");if(fsz==="sm"||fsz==="lg"||fsz==="xl"){document.documentElement.setAttribute("data-font-size",fsz);}var ff=localStorage.getItem("yunge_font_family");if(ff==="serif"){document.documentElement.setAttribute("data-font-family","serif");}var rw=localStorage.getItem("yunge_reader_width");if(rw==="narrow"||rw==="wide"||rw==="full"){document.documentElement.setAttribute("data-reader-width",rw);}if(localStorage.getItem("yunge_reader_sidebar_collapsed")==="1"){document.documentElement.setAttribute("data-reader-sidebar","collapsed");}var sw=parseInt(localStorage.getItem("yunge_sidebar_width")||"",10);if(sw>=200&&sw<=480){document.documentElement.style.setProperty("--sidebar-width",sw+"px");}}catch(e){}})();</script>
+  <script>(function(){try{var th=localStorage.getItem("yunge_theme");if(th==="dark"||th==="sepia"){document.documentElement.setAttribute("data-theme",th);}else if(th==="auto"&&window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches){document.documentElement.setAttribute("data-theme","dark");}var lv=localStorage.getItem("yunge_list_view");if(lv==="compact"||lv==="card"){document.documentElement.setAttribute("data-list-view",lv);}var fsz=localStorage.getItem("yunge_font_size");if(fsz==="sm"||fsz==="lg"||fsz==="xl"){document.documentElement.setAttribute("data-font-size",fsz);}var ff=localStorage.getItem("yunge_font_family");if(ff==="serif"){document.documentElement.setAttribute("data-font-family","serif");}var rw=localStorage.getItem("yunge_reader_width");if(rw==="narrow"||rw==="wide"||rw==="full"){document.documentElement.setAttribute("data-reader-width",rw);}if(localStorage.getItem("yunge_reader_sidebar_collapsed")==="1"){document.documentElement.setAttribute("data-reader-sidebar","collapsed");}var sw=parseInt(localStorage.getItem("yunge_sidebar_width")||"",10);if(sw>=200&&sw<=480){document.documentElement.style.setProperty("--sidebar-width",sw+"px");}}catch(e){}})();</script>
   <link rel="stylesheet" href="/static/app.css?v={{assetVersion}}">
 </head>
-<body>
+<body data-page="{{.PageKind}}">
   <header class="mobile-header">
     <button type="button" id="drawer-open-btn" class="btn btn-sm btn-icon" aria-label="打开菜单" title="打开菜单">{{icon "menu"}}</button>
     <a href="/" class="brand-title" style="font-size:16px;">芸阁</a>
@@ -34,7 +34,7 @@
             <div class="brand-title">芸阁</div>
             <div class="brand-sub">Yunge Archive</div>
           </a>
-          <button type="button" class="btn btn-sm btn-primary sidebar-capture-btn" data-open-capture title="快捷剪藏 (n)" aria-label="快捷剪藏">+ 剪藏</button>
+          <button type="button" class="btn btn-sm btn-primary sidebar-capture-btn" data-open-capture title="快捷剪藏 (n)" aria-label="快捷剪藏">{{icon "plus"}}<span>剪藏</span></button>
         </div>
         <div class="sidebar-search-wrap">
           <button type="button" class="sidebar-search-btn {{if eq .Sidebar.ActiveView "search"}}active{{end}}" data-open-search aria-label="打开全局搜索">
@@ -72,7 +72,7 @@
             <span class="nav-count">{{.Sidebar.Counts.Adhoc}}</span>
           </a>
           <a class="nav-item {{if eq .Sidebar.ActiveView "needs_manual"}}active{{end}}" href="/?view=needs_manual">
-            <span>异常待处理</span>
+            <span>待处理异常</span>
             <span class="nav-count">{{.Sidebar.Counts.NeedsManual}}</span>
           </a>
           <a class="nav-item {{if eq .Sidebar.ActiveView "low_value"}}active{{end}}" href="/?view=low_value">
@@ -84,10 +84,10 @@
         {{if or .Sidebar.Groups .Sidebar.UngroupedSites}}
         <div class="nav-section">
           <div class="nav-section-head">
-            <div class="nav-label">{{if .Sidebar.Groups}}博主分组{{else}}追踪博主{{end}}</div>
+            <div class="nav-label">{{if .Sidebar.Groups}}站点分组{{else}}追踪站点{{end}}</div>
           </div>
           {{if ge .Sidebar.TrackedSiteCount 5}}
-          <input type="text" id="sidebar-site-filter" class="sidebar-site-filter" placeholder="筛选博主…" autocomplete="off" spellcheck="false" aria-label="筛选博主">
+          <input type="text" id="sidebar-site-filter" class="sidebar-site-filter" placeholder="筛选站点…" autocomplete="off" spellcheck="false" aria-label="筛选站点">
           {{end}}
           {{range .Sidebar.Groups}}
           <details class="group-details" data-group-id="{{.Group.ID}}" open>
@@ -154,7 +154,7 @@
             <span class="sidebar-footer-label">{{icon "layers"}}<span>队列</span></span>
             <span class="nav-count" id="sidebar-job-count">{{.Sidebar.Counts.QueuedJobs}}</span>
           </a>
-          <a class="nav-item sidebar-footer-item {{if eq .Sidebar.ActiveView "sites"}}active{{end}}" href="/manage" title="博主、合集与规则管理">
+          <a class="nav-item sidebar-footer-item {{if eq .Sidebar.ActiveView "sites"}}active{{end}}" href="/manage" title="站点、合集与规则管理">
             <span class="sidebar-footer-label">{{icon "sliders"}}<span>管理</span></span>
           </a>
           <button type="button" class="nav-item sidebar-footer-item {{if or (eq .Sidebar.ActiveView "backup") (eq .Sidebar.ActiveView "import")}}active{{end}}" data-open-settings title="设置与偏好 (,)">
@@ -192,8 +192,12 @@
     </main>
   </div>
 
-  <div id="lightbox" class="lightbox">
-    <img src="" alt="预览图片">
+  <div id="lightbox" class="lightbox" aria-hidden="true" role="dialog" aria-modal="true" aria-label="图片预览">
+    <button type="button" id="lightbox-close" class="lightbox-btn lightbox-close" title="关闭 (Esc)" aria-label="关闭图片预览">{{icon "x"}}</button>
+    <button type="button" id="lightbox-prev" class="lightbox-btn lightbox-prev" title="上一张 (←)" aria-label="上一张">{{icon "chevron-left"}}</button>
+    <img id="lightbox-img" src="" alt="预览图片">
+    <button type="button" id="lightbox-next" class="lightbox-btn lightbox-next" title="下一张 (→)" aria-label="下一张">{{icon "chevron-right"}}</button>
+    <div id="lightbox-caption" class="lightbox-caption" aria-live="polite"></div>
   </div>
 
   <div id="global-search-modal" class="gsearch-modal" aria-hidden="true" role="dialog" aria-modal="true" aria-label="全局搜索">
@@ -201,7 +205,7 @@
     <div class="gsearch-dialog">
       <div class="gsearch-input-row">
         <span class="gsearch-icon" aria-hidden="true">{{icon "search"}}</span>
-        <input type="text" id="gsearch-input" class="gsearch-input" placeholder="搜索文章、笔记、作者、博主、合集或标签…" autocomplete="off" spellcheck="false">
+        <input type="text" id="gsearch-input" class="gsearch-input" placeholder="搜索文章、笔记、作者、站点、合集或标签…" autocomplete="off" spellcheck="false">
         <button type="button" class="btn btn-sm btn-icon" data-close-search title="关闭搜索" aria-label="关闭搜索">{{icon "x"}}</button>
       </div>
       <div id="gsearch-results" class="gsearch-results">
@@ -300,6 +304,11 @@
               <span class="theme-card-title">松烟</span>
               <span class="theme-card-sub">夜间深色</span>
             </button>
+            <button type="button" class="theme-card" data-theme-set="auto">
+              <span class="theme-swatch theme-swatch-auto" aria-hidden="true"></span>
+              <span class="theme-card-title">跟随系统</span>
+              <span class="theme-card-sub">随设备切换</span>
+            </button>
           </div>
         </div>
 
@@ -348,17 +357,21 @@
           <div class="nav-label" style="padding:0 0 8px;">数据、账号与帮助</div>
           <div class="settings-link-list">
             <a class="settings-link-item" href="/import">
-              <span>书签与 Linkding 导入</span>
-              <span class="muted">→</span>
+              <span>书签导入</span>
+              <span class="muted">{{icon "arrow-right"}}</span>
             </a>
             <a class="settings-link-item" href="/backup">
-              <span>配置备份与 WebDAV 同步</span>
-              <span class="muted">→</span>
+              <span>备份与同步</span>
+              <span class="muted">{{icon "arrow-right"}}</span>
+            </a>
+            <a class="settings-link-item" href="/backup?tab=integrations#siyuan">
+              <span>外部联动（思源 / Linkding）</span>
+              <span class="muted">{{icon "arrow-right"}}</span>
             </a>
             {{if .Sidebar.MultiUser}}
             <a class="settings-link-item" href="/account">
               <span>账号与 API 密钥</span>
-              <span class="muted">→</span>
+              <span class="muted">{{icon "arrow-right"}}</span>
             </a>
             {{end}}
             <button type="button" class="settings-link-item" data-open-shortcuts>
@@ -405,7 +418,13 @@
             <div class="shortcut-row"><span>折叠 / 展开左侧导航</span><kbd>[</kbd></div>
             <div class="shortcut-row"><span>立即保存笔记</span><kbd>⌘S / Ctrl+S</kbd></div>
             <div class="shortcut-row"><span>星标当前文章</span><kbd>s</kbd></div>
+            <div class="shortcut-row"><span>标签与合集</span><kbd>t / c</kbd></div>
+            <div class="shortcut-row"><span>移入 / 恢复不重要</span><kbd>e</kbd></div>
             <div class="shortcut-row"><span>上一篇 / 下一篇</span><kbd>k / j</kbd></div>
+          </div>
+          <div>
+            <div class="nav-label" style="padding:0 0 6px;">历史版本对比</div>
+            <div class="shortcut-row"><span>上一处 / 下一处变更</span><kbd>p / n</kbd></div>
           </div>
         </div>
       </div>
@@ -413,7 +432,7 @@
   </div>
 
   <!-- Floating bulk action bar shown when list checkboxes are selected -->
-  <div id="bulk-action-bar" class="bulk-action-bar" role="region" aria-label="批量操作">
+  <div id="bulk-action-bar" class="bulk-action-bar" role="region" aria-label="批量操作" aria-hidden="true">
     <span class="bulk-count" id="bulk-count">已选 0 篇</span>
     <button type="button" class="btn btn-sm btn-icon" id="bulk-select-all" title="全选本页" aria-label="全选本页">{{icon "check-square"}}</button>
     <button type="button" class="btn btn-sm btn-icon" id="bulk-clear" title="清空选择" aria-label="清空选择">{{icon "x"}}</button>
@@ -425,8 +444,52 @@
     <button type="button" class="btn btn-sm btn-icon btn-danger" data-bulk-action="delete" title="批量删除" aria-label="批量删除">{{icon "trash"}}</button>
   </div>
 
+  <!-- Unified confirmation dialog replacing native window.confirm() -->
+  <div id="confirm-modal" class="ui-modal" aria-hidden="true" role="dialog" aria-modal="true" aria-label="操作确认">
+    <div class="ui-modal-backdrop" data-close-confirm></div>
+    <div class="ui-modal-dialog ui-modal-sm">
+      <div class="ui-modal-head">
+        <h3 id="confirm-modal-title">请确认操作</h3>
+        <button type="button" class="btn btn-sm btn-icon" data-close-confirm title="关闭" aria-label="关闭">{{icon "x"}}</button>
+      </div>
+      <div class="ui-modal-body">
+        <p id="confirm-modal-msg" class="confirm-modal-msg"></p>
+      </div>
+      <div class="ui-modal-foot">
+        <button type="button" class="btn btn-sm" id="confirm-modal-cancel" data-close-confirm>取消</button>
+        <button type="button" class="btn btn-sm btn-danger" id="confirm-modal-ok">确认</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
   <script src="/static/app.js?v={{assetVersion}}"></script>
 </body>
 </html>
+{{end}}
+
+{{define "article_meta_badges"}}
+{{if .UserNote}}
+<span class="badge badge-note" title="含全文笔记">{{icon "note"}}<span>笔记</span></span>
+{{end}}
+{{if gt .HighlightCount 0}}
+<span class="badge badge-note" title="含划词摘录">{{icon "sparkles"}}<span>{{.HighlightCount}} 摘录</span></span>
+{{end}}
+{{if eq .ArchiveStatus "partial"}}
+<span class="badge badge-warn" title="{{archiveDesc .ArchiveStatus}}">{{archiveLabel .ArchiveStatus}}</span>
+{{else if or (eq .ArchiveStatus "needs_manual") (eq .ArchiveStatus "failed")}}
+<span class="badge badge-danger" title="{{archiveDesc .ArchiveStatus}}">{{archiveLabel .ArchiveStatus}}</span>
+{{end}}
+{{if or (eq .OriginStatus "dead_404") (eq .OriginStatus "dead_dns")}}
+<span class="badge badge-rescue" title="原站已不可访问，本地已完整留存">{{icon "shield"}}<span>原站失联·本地留存</span></span>
+{{end}}
+{{if .IsNewOrigin}}
+<span class="badge badge-ok" title="迁移后来源域名：{{.SourceHost}}">新地址</span>
+{{end}}
+{{if eq .TriageStatus "low_value"}}
+<span class="badge badge-muted">{{if .TriageReason}}{{triageLabel .TriageReason}}{{else}}不重要{{end}}</span>
+{{end}}
+{{if gt .RevisionCount 0}}
+<span class="badge">{{.RevisionCount}} 版历史</span>
+{{end}}
 {{end}}

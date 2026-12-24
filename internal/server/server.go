@@ -264,6 +264,7 @@ func New(
 	mux.Handle("POST /capture", s.requireUIAuth(http.HandlerFunc(uiH.CaptureSubmit)))
 	mux.Handle("GET /articles/{id}", s.requireUIAuth(http.HandlerFunc(uiH.ArticlePage)))
 	mux.Handle("POST /articles/{id}/update", s.requireUIAuth(http.HandlerFunc(uiH.ArticleUpdate)))
+	mux.Handle("POST /articles/{id}/note-preview", s.requireUIAuth(http.HandlerFunc(uiH.NotePreviewSubmit)))
 	mux.Handle("POST /articles/{id}/sync-siyuan", s.requireUIAuth(http.HandlerFunc(uiH.SyncArticleSiYuanSubmit)))
 	mux.Handle("POST /articles/{id}/delete", s.requireUIAuth(http.HandlerFunc(uiH.ArticleDeleteSubmit)))
 	mux.Handle("POST /articles/{id}/recapture", s.requireUIAuth(http.HandlerFunc(uiH.RecaptureSubmit)))

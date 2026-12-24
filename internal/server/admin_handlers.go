@@ -216,7 +216,7 @@ func (s *Server) handleAdminSubscriptionsPage(w http.ResponseWriter, r *http.Req
 		s.logger.Warn("collect all subscriptions failed", "err", err)
 	}
 	s.assets.RenderAdmin(w, "admin_subscriptions.html", map[string]any{
-		"Title":         "追踪博主与 OPML · 芸阁管理后台",
+		"Title":         "追踪站点与 OPML · 芸阁管理后台",
 		"ActiveNav":     "subscriptions",
 		"AdminName":     p.EffectiveDisplayName(),
 		"Subscriptions": subs,
@@ -402,13 +402,13 @@ func (s *Server) handleAdminJobsRetryDeadSubmit(w http.ResponseWriter, r *http.R
 	n, err := s.scheduler.RetryAllDeadJobsForUser(r.Context(), strings.TrimSpace(r.FormValue("user_id")), strings.TrimSpace(r.FormValue("host")))
 	if err != nil {
 		s.logger.Error("admin retry dead jobs failed", "err", err)
-		http.Redirect(w, r, safeAdminJobsErr(r.FormValue("return_to"), "重试死信任务失败"), http.StatusSeeOther)
+		http.Redirect(w, r, safeAdminJobsErr(r.FormValue("return_to"), "重试多次失败任务失败"), http.StatusSeeOther)
 		return
 	}
 	if n > 0 && s.runner != nil {
 		s.runner.NotifyAllJobs()
 	}
-	http.Redirect(w, r, safeAdminJobsReturn(r.FormValue("return_to"), fmt.Sprintf("已重新入队 %d 条死信任务", n)), http.StatusSeeOther)
+	http.Redirect(w, r, safeAdminJobsReturn(r.FormValue("return_to"), fmt.Sprintf("已重新入队 %d 条多次失败任务", n)), http.StatusSeeOther)
 }
 
 func (s *Server) handleAdminJobsCancelQueuedSubmit(w http.ResponseWriter, r *http.Request) {

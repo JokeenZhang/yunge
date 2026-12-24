@@ -13,8 +13,9 @@
 {{if .NewTokenRaw}}
 <div class="flash flash-warn" style="word-break:break-all;">
   <strong>请立即复制新的管理员运维密钥（仅展示一次）：</strong>
-  <div style="margin-top:6px;">
-    <code style="user-select:all; padding:4px 8px; background:var(--bg-subtle); border-radius:4px; display:inline-block;">{{.NewTokenRaw}}</code>
+  <div style="margin-top:6px; display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+    <code style="user-select:all; padding:4px 8px; background:var(--surface-alt); border-radius:4px; display:inline-block;">{{.NewTokenRaw}}</code>
+    <button type="button" class="btn btn-sm" data-copy-text="{{.NewTokenRaw}}" data-copy-label="已复制密钥">复制密钥</button>
   </div>
   <div class="muted" style="font-size:12px; margin-top:6px;">仅限调用 <code>/api/v1/admin/*</code>（含用户管理与全员 OPML 导出），无法访问普通用户的阅读或剪藏接口。</div>
 </div>
@@ -68,7 +69,7 @@
           <td>{{if .RevokedAt}}<span class="badge badge-muted">已吊销</span>{{else}}<span class="badge badge-ok">有效</span>{{end}}</td>
           <td>
             {{if not .RevokedAt}}
-            <form method="post" action="/admin/account/tokens/{{.ID}}/revoke" onsubmit="return confirm('确认吊销该运维密钥？');">
+            <form method="post" action="/admin/account/tokens/{{.ID}}/revoke" data-confirm="确认吊销该运维密钥？" data-confirm-title="吊销运维密钥？" data-confirm-ok="确认吊销" data-confirm-danger="1">
               <button type="submit" class="btn btn-sm btn-danger">吊销</button>
             </form>
             {{end}}

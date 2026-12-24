@@ -7,7 +7,9 @@
   <link rel="manifest" href="/manifest.json">
   <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
   <link rel="apple-touch-icon" href="/static/icon-192.png">
-  <meta name="theme-color" content="#0969da">
+  <meta name="theme-color" content="#1f6373" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#111316" media="(prefers-color-scheme: dark)">
+  <script>(function(){try{var th=localStorage.getItem("yunge_theme");if(th==="dark"||th==="sepia"){document.documentElement.setAttribute("data-theme",th);}else if(th==="auto"&&window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches){document.documentElement.setAttribute("data-theme","dark");}}catch(e){}})();</script>
   <link rel="stylesheet" href="/static/app.css?v={{assetVersion}}">
 </head>
 <body>

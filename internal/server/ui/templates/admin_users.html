@@ -48,7 +48,7 @@
         <tr>
           <th>账号</th>
           <th>状态</th>
-          <th>文章 / 博主</th>
+          <th>文章 / 站点</th>
           <th>创建时间</th>
           <th>最近登录</th>
           <th>操作</th>
@@ -62,7 +62,7 @@
             <div class="muted" style="font-size:12px;"><code>{{.User.Username}}</code> · <a href="/admin/opml/export?user_id={{.User.ID}}" style="color:var(--accent);">导出 OPML</a></div>
           </td>
           <td>{{if .User.Disabled}}<span class="badge badge-danger">已禁用</span>{{else}}<span class="badge badge-ok">正常</span>{{end}}</td>
-          <td class="muted">{{.Articles}} 篇 / {{.TrackedSites}} 博主</td>
+          <td class="muted">{{.Articles}} 篇 / {{.TrackedSites}} 站点</td>
           <td class="muted">{{shortDateTime .User.CreatedAt}}</td>
           <td class="muted">{{if .User.LastLoginAt}}{{shortDateTime .User.LastLoginAt}}{{else}}从未登录{{end}}</td>
           <td>
@@ -74,11 +74,11 @@
               <details>
                 <summary class="btn btn-sm" style="cursor:pointer;">重置密码</summary>
                 <form method="post" action="/admin/users/{{.User.ID}}/reset-password" style="display:flex; gap:6px; margin-top:6px;">
-                  <input type="password" name="new_password" placeholder="新密码（≥8位）" minlength="8" required style="width:150px;">
+                  <input type="password" name="new_password" placeholder="新密码（≥ 8 位）" minlength="8" required style="width:150px;">
                   <button type="submit" class="btn btn-sm btn-primary">确定</button>
                 </form>
               </details>
-              <form method="post" action="/admin/users/{{.User.ID}}/delete" onsubmit="return confirm('确认删除用户 {{.User.Username}}？其会话、密钥和排队任务将被移除。');">
+              <form method="post" action="/admin/users/{{.User.ID}}/delete" data-confirm="确认删除用户 {{.User.Username}}？其会话、密钥和排队任务将被移除。" data-confirm-title="删除用户？" data-confirm-ok="确认删除" data-confirm-danger="1">
                 <label style="font-size:11.5px; margin-right:4px;" class="muted">
                   <input type="checkbox" name="delete_data" value="1"> 连同磁盘归档删除
                 </label>

@@ -371,7 +371,7 @@ func TestMultiUserSetupLoginRBACAndIsolation(t *testing.T) {
 	monOpmlReq.AddCookie(adminCookie)
 	monOpmlRec := httptest.NewRecorder()
 	h.ServeHTTP(monOpmlRec, monOpmlReq)
-	if monOpmlRec.Code != http.StatusOK || !strings.Contains(monOpmlRec.Header().Get("Content-Disposition"), "yunge-all-monitored-subscriptions.opml") || !strings.Contains(monOpmlRec.Body.String(), "<title>芸阁全员监控中追踪博主汇总</title>") || !strings.Contains(monOpmlRec.Body.String(), "Alice Blog") || strings.Contains(monOpmlRec.Body.String(), "Bob Blog") {
+	if monOpmlRec.Code != http.StatusOK || !strings.Contains(monOpmlRec.Header().Get("Content-Disposition"), "yunge-all-monitored-subscriptions.opml") || !strings.Contains(monOpmlRec.Body.String(), "<title>芸阁全员监控中追踪站点汇总</title>") || !strings.Contains(monOpmlRec.Body.String(), "Alice Blog") || strings.Contains(monOpmlRec.Body.String(), "Bob Blog") {
 		t.Fatalf("unexpected admin monitored OPML: code=%d disp=%q body=%s", monOpmlRec.Code, monOpmlRec.Header().Get("Content-Disposition"), monOpmlRec.Body.String())
 	}
 	userMonReq := httptest.NewRequest(http.MethodGet, "/admin/opml/export?user_id="+bob.ID+"&monitored=1", nil)

@@ -112,7 +112,7 @@ func TestSingleUserOPMLAndMonitoredFiltering(t *testing.T) {
 			t.Fatalf("GET %s unexpected Content-Disposition: %q", path, rec.Header().Get("Content-Disposition"))
 		}
 		body := rec.Body.String()
-		if !strings.Contains(body, "<title>芸阁监控中追踪博主") {
+		if !strings.Contains(body, "<title>芸阁监控中追踪站点") {
 			t.Fatalf("GET %s missing monitored OPML head title: %s", path, body)
 		}
 		if !strings.Contains(body, "Sync Blogger") || !strings.Contains(body, "Watch Blogger") || strings.Contains(body, "Paused Blogger") || strings.Contains(body, "Adhoc Host") {
@@ -127,7 +127,7 @@ func TestSingleUserOPMLAndMonitoredFiltering(t *testing.T) {
 		t.Fatalf("GET /manage failed: %d", manageRec.Code)
 	}
 	manageBody := manageRec.Body.String()
-	for _, want := range []string{"导出监控中 OPML (2)", "导出全部追踪博主 OPML (3)", "/manage/opml/export?monitored=1", "RSS: https://sync.example.com/rss.xml"} {
+	for _, want := range []string{"导出监控中 OPML (2)", "导出全部追踪站点 OPML (3)", "/manage/opml/export?monitored=1", "RSS: https://sync.example.com/rss.xml"} {
 		if !strings.Contains(manageBody, want) {
 			t.Fatalf("GET /manage missing %q", want)
 		}

@@ -294,6 +294,9 @@ func TestUIPrefsSeparateWebAndDesktopNamespaces(t *testing.T) {
 	if sanitized := SanitizeWebUIPrefs(WebUIPrefs{Theme: "neon"}); sanitized.Theme != "" {
 		t.Fatalf("expected unknown theme stripped, got %q", sanitized.Theme)
 	}
+	if autoTheme := SanitizeWebUIPrefs(WebUIPrefs{Theme: "auto"}); autoTheme.Theme != "auto" {
+		t.Fatalf("expected auto theme preserved, got %q", autoTheme.Theme)
+	}
 
 	// Reader 2.0 typography preferences (xl, serif, wide) round-trip cleanly.
 	typo, err := ImportUIPrefs(ctx, db, vaultDir, UIPrefsBundle{

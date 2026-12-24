@@ -10,14 +10,14 @@
   <link rel="apple-touch-icon" href="/static/icon-192.png">
   <meta name="theme-color" content="#1f6373" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#111316" media="(prefers-color-scheme: dark)">
-  <script>(function(){try{var th=localStorage.getItem("yunge_theme");if(th==="dark"||th==="sepia"){document.documentElement.setAttribute("data-theme",th);}}catch(e){}})();</script>
+  <script>(function(){try{var th=localStorage.getItem("yunge_theme");if(th==="dark"||th==="sepia"){document.documentElement.setAttribute("data-theme",th);}else if(th==="auto"&&window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches){document.documentElement.setAttribute("data-theme","dark");}}catch(e){}})();</script>
   <link rel="stylesheet" href="/static/app.css?v={{assetVersion}}">
 </head>
 <body>
   <header class="mobile-header">
     <button type="button" id="drawer-open-btn" class="btn btn-sm btn-icon" aria-label="打开菜单" title="打开菜单">{{icon "menu"}}</button>
-    <a href="/admin" class="brand-title" style="font-size:16px;">芸阁 · 管理后台</a>
-    <button type="button" class="btn btn-sm btn-icon" data-theme-toggle title="切换主题（素笺 / 芸纸 / 松烟）" aria-label="切换主题">{{icon "theme"}}</button>
+    <a href="/admin" class="brand-title" style="font-size:16px;">芸阁管理后台</a>
+    <button type="button" class="btn btn-sm btn-icon" data-theme-toggle title="切换主题（素笺 / 芸纸 / 松烟 / 跟随系统）" aria-label="切换主题">{{icon "theme"}}</button>
   </header>
   <div id="sidebar-backdrop" class="sidebar-backdrop"></div>
   <div class="app-shell">
@@ -28,9 +28,9 @@
           <div class="brand-sub">系统运维后台</div>
         </a>
         <div style="display:flex; gap:6px; align-items:center;">
-          <button type="button" class="btn btn-sm btn-icon" data-theme-toggle title="切换主题（素笺 / 芸纸 / 松烟）" aria-label="切换主题">{{icon "theme"}}</button>
+          <button type="button" class="btn btn-sm btn-icon" data-theme-toggle title="切换主题（素笺 / 芸纸 / 松烟 / 跟随系统）" aria-label="切换主题">{{icon "theme"}}</button>
           <form method="post" action="/logout">
-            <button type="submit" class="btn btn-sm">退出</button>
+            <button type="submit" class="btn btn-sm">退出登录</button>
           </form>
         </div>
       </div>
@@ -44,7 +44,7 @@
           <span>用户管理</span>
         </a>
         <a class="nav-item {{if eq .ActiveNav "subscriptions"}}active{{end}}" href="/admin/subscriptions">
-          <span>追踪博主与 OPML</span>
+          <span>追踪站点与 OPML</span>
         </a>
         <a class="nav-item {{if eq .ActiveNav "jobs"}}active{{end}}" href="/admin/jobs">
           <span>全局抓取队列</span>
@@ -61,12 +61,32 @@
           管理员不具备个人阅读与抓取权限，仅负责运维与账号管理。
         </div>
       </div>
+      <div id="sidebar-resizer" class="sidebar-resizer" role="separator" aria-orientation="vertical" aria-label="拖动调整侧边栏宽度" title="拖动调整宽度，双击恢复默认"></div>
     </aside>
 
     <main class="main-pane">
       {{template "admin_content" .}}
     </main>
   </div>
+  <!-- Unified confirmation dialog replacing native window.confirm() -->
+  <div id="confirm-modal" class="ui-modal" aria-hidden="true" role="dialog" aria-modal="true" aria-label="操作确认">
+    <div class="ui-modal-backdrop" data-close-confirm></div>
+    <div class="ui-modal-dialog ui-modal-sm">
+      <div class="ui-modal-head">
+        <h3 id="confirm-modal-title">请确认操作</h3>
+        <button type="button" class="btn btn-sm btn-icon" data-close-confirm title="关闭" aria-label="关闭">{{icon "x"}}</button>
+      </div>
+      <div class="ui-modal-body">
+        <p id="confirm-modal-msg" class="confirm-modal-msg"></p>
+      </div>
+      <div class="ui-modal-foot">
+        <button type="button" class="btn btn-sm" id="confirm-modal-cancel" data-close-confirm>取消</button>
+        <button type="button" class="btn btn-sm btn-danger" id="confirm-modal-ok">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
   <script src="/static/app.js?v={{assetVersion}}"></script>
 </body>
 </html>

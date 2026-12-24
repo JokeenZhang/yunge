@@ -6,9 +6,17 @@
 <div class="flash flash-err">{{.FlashError}}</div>
 {{end}}
 
+<div id="list-queue-done-banner" class="flash queue-done-banner" role="status" aria-live="polite">
+  <span>后台抓取任务已全部完成，可能有新文章已归档。</span>
+  <span class="queue-done-actions">
+    <button type="button" class="btn btn-sm btn-primary" id="list-queue-refresh-btn">刷新列表</button>
+    <button type="button" class="btn btn-sm btn-icon" id="list-queue-dismiss-btn" title="关闭提示" aria-label="关闭提示">{{icon "x"}}</button>
+  </span>
+</div>
+
 {{if .SearchQ}}
 <div class="flash legacy-search-banner">
-  <span>当前筛选词：<strong>{{.SearchQ}}</strong>（共找到 {{.Total}} 篇）</span>
+  <span>当前关键词：<strong>{{.SearchQ}}</strong>（共找到 {{.Total}} 篇）</span>
   <div style="display:flex; gap:6px; align-items:center;">
     <a class="btn btn-sm" href="/search?q={{.SearchQ | urlquery}}">前往完整全局搜索 →</a>
     <a class="btn btn-sm" href="{{.ClearSearchURL}}">清除</a>
@@ -34,11 +42,13 @@
     <button type="button" class="btn btn-sm btn-icon" id="list-select-all-btn" title="全选当前页" aria-label="全选当前页">{{icon "check-square"}}</button>
     {{end}}
     {{if and (not .SearchQ) (ne .ActiveView "recent_activity")}}
-    <a class="btn btn-sm {{if ne .SortBy "published"}}btn-primary{{end}}" href="{{.SortArchivedURL}}">最近归档</a>
-    <a class="btn btn-sm {{if eq .SortBy "published"}}btn-primary{{end}}" href="{{.SortPublishedURL}}">发布时间</a>
+    <div class="seg-group" role="group" aria-label="排序方式">
+      <a class="btn btn-sm {{if ne .SortBy "published"}}active{{end}}" href="{{.SortArchivedURL}}">最近归档</a>
+      <a class="btn btn-sm {{if eq .SortBy "published"}}active{{end}}" href="{{.SortPublishedURL}}">发布时间</a>
+    </div>
     {{end}}
     <div class="seg-group" role="group" aria-label="视图模式">
-      <button type="button" class="btn btn-sm active" data-list-view-btn="list" title="标准列表">列表</button>
+      <button type="button" class="btn btn-sm active" data-list-view-btn="list" title="标准列表">标准</button>
       <button type="button" class="btn btn-sm" data-list-view-btn="compact" title="紧凑列表">紧凑</button>
       <button type="button" class="btn btn-sm" data-list-view-btn="card" title="卡片网格">卡片</button>
     </div>
@@ -47,7 +57,7 @@
 
 {{if eq .ActiveView "adhoc"}}
 <p class="muted" style="margin:0 0 12px; font-size:13px;">
-  这里存放单独剪藏的零散文章；通过批量发现导入的博客或仓库会归入左侧「追踪博主」并按年份归档。
+  这里存放单独剪藏的零散文章；通过批量发现导入的站点或仓库会归入左侧「追踪站点」并按年份归档。
 </p>
 {{else if eq .ActiveView "low_value"}}
 <p class="muted" style="margin:0 0 12px; font-size:13px;">
@@ -55,10 +65,10 @@
 </p>
 {{else if eq .ActiveView "recent_activity"}}
 <div class="activity-subtabs" role="navigation" aria-label="近期动态筛选">
-  <a class="btn btn-sm {{if eq .ActivityMode "7d"}}active{{end}}" href="{{.Activity7dURL}}">近 7 天动态</a>
-  <a class="btn btn-sm {{if eq .ActivityMode "changed"}}active{{end}}" href="{{.ActivityChangedURL}}">正文有变更</a>
-  <a class="btn btn-sm {{if eq .ActivityMode "annotated"}}active{{end}}" href="{{.ActivityAnnotatedURL}}">笔记与摘录</a>
-  <a class="btn btn-sm {{if eq .ActivityMode "30d"}}active{{end}}" href="{{.Activity30dURL}}">近 30 天归档</a>
+  <a class="filter-pill {{if eq .ActivityMode "7d"}}active{{end}}" href="{{.Activity7dURL}}">近 7 天动态</a>
+  <a class="filter-pill {{if eq .ActivityMode "changed"}}active{{end}}" href="{{.ActivityChangedURL}}">正文有变更</a>
+  <a class="filter-pill {{if eq .ActivityMode "annotated"}}active{{end}}" href="{{.ActivityAnnotatedURL}}">摘录与笔记</a>
+  <a class="filter-pill {{if eq .ActivityMode "30d"}}active{{end}}" href="{{.Activity30dURL}}">近 30 天归档</a>
 </div>
 {{end}}
 {{if and .SearchQ (gt .HiddenLowValueCount 0) (not .IncludeLowValue)}}
@@ -101,29 +111,7 @@
               <span title="归档 {{if .Article.ArchivedAt}}{{shortDate .Article.ArchivedAt}}{{else}}{{shortDate .Article.CreatedAt}}{{end}}{{if .Article.PublishedAt}} · 发布 {{shortDate .Article.PublishedAt}}{{end}}">归档 {{if .Article.ArchivedAt}}{{shortDate .Article.ArchivedAt}}{{else}}{{shortDate .Article.CreatedAt}}{{end}}</span>
             {{end}}
             <span>{{.Article.WordCount}} 字</span>
-            {{if .Article.UserNote}}
-            <span class="badge badge-note" title="含个人笔记">✎ 笔记</span>
-            {{end}}
-            {{if gt .Article.HighlightCount 0}}
-            <span class="badge badge-note" title="含划词摘录">✦ {{.Article.HighlightCount}} 摘录</span>
-            {{end}}
-            {{if eq .Article.ArchiveStatus "partial"}}
-            <span class="badge badge-warn" title="{{archiveDesc .Article.ArchiveStatus}}">{{archiveLabel .Article.ArchiveStatus}}</span>
-            {{else if or (eq .Article.ArchiveStatus "needs_manual") (eq .Article.ArchiveStatus "failed")}}
-            <span class="badge badge-danger" title="{{archiveDesc .Article.ArchiveStatus}}">{{archiveLabel .Article.ArchiveStatus}}</span>
-            {{end}}
-            {{if or (eq .Article.OriginStatus "dead_404") (eq .Article.OriginStatus "dead_dns")}}
-            <span class="badge badge-rescue" title="原站已不可访问，本地已完整留存">🛡 原站失联·本地留存</span>
-            {{end}}
-            {{if .Article.IsNewOrigin}}
-            <span class="badge badge-ok" title="迁移后来源域名：{{.Article.SourceHost}}">新地址</span>
-            {{end}}
-            {{if eq .Article.TriageStatus "low_value"}}
-            <span class="badge badge-muted">{{if .Article.TriageReason}}{{triageLabel .Article.TriageReason}}{{else}}不重要{{end}}</span>
-            {{end}}
-            {{if gt .Article.RevisionCount 0}}
-            <span class="badge">{{.Article.RevisionCount}} 版历史</span>
-            {{end}}
+            {{template "article_meta_badges" .Article}}
           </div>
         </div>
       </a>

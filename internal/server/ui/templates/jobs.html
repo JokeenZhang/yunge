@@ -18,22 +18,22 @@
     {{if gt .Counts.DeadLetter 0}}
     <form method="post" action="/jobs/retry-dead">
       <input type="hidden" name="return_to" value="{{.CurrentURL}}">
-      <button type="submit" class="btn btn-sm">一键重试死信 ({{.Counts.DeadLetter}})</button>
+      <button type="submit" class="btn btn-sm">一键重试多次失败 ({{.Counts.DeadLetter}})</button>
     </form>
     {{end}}
     {{if or (gt .Counts.Queued 0) (gt .Counts.Retrying 0)}}
-    <form method="post" action="/jobs/cancel-queued" onsubmit="return confirm('确认取消全部排队中的任务？');">
+    <form method="post" action="/jobs/cancel-queued" data-confirm="确认取消全部排队中的任务？" data-confirm-title="取消全部排队？" data-confirm-ok="确认取消" data-confirm-danger="1">
       <input type="hidden" name="return_to" value="{{.CurrentURL}}">
       <button type="submit" class="btn btn-sm btn-danger">取消全部排队</button>
     </form>
     {{end}}
     {{if or (gt .Counts.Done 0) (gt .Counts.Canceled 0)}}
-    <form method="post" action="/jobs/clear-finished" onsubmit="return confirm('仅清理任务历史记录，不会删除已归档文章。确认清理？');">
+    <form method="post" action="/jobs/clear-finished" data-confirm="仅清理任务历史记录，不会删除已归档文章。确认清理？" data-confirm-title="清理已完成记录？" data-confirm-ok="确认清理">
       <input type="hidden" name="return_to" value="{{.CurrentURL}}">
       <button type="submit" class="btn btn-sm">清理已完成记录</button>
     </form>
     {{end}}
-    <a class="btn btn-sm btn-primary" id="jobs-stale-pill" href="{{.CurrentURL}}" title="后台任务执行状态已变化，点击刷新下方任务明细表（非博主发布新文章）" style="display:none;">任务进度有变化 · 点击刷新列表</a>
+    <a class="btn btn-sm btn-primary" id="jobs-stale-pill" href="{{.CurrentURL}}" title="后台任务执行状态已变化，点击刷新下方任务明细表（非站点发布新文章）" style="display:none;">任务进度有变化 · 点击刷新列表</a>
     <a class="btn btn-sm" href="{{.CurrentURL}}">刷新</a>
   </div>
 </div>
@@ -76,14 +76,14 @@
 </form>
 
 <details class="card" style="padding:8px 14px; margin-bottom:12px;">
-  <summary class="muted" style="cursor:pointer; font-size:12.5px;">状态说明（什么是「死信」等）</summary>
+  <summary class="muted" style="cursor:pointer; font-size:12.5px;">状态说明（什么是「多次失败」等）</summary>
   <ul class="muted" style="font-size:12px; margin:8px 0 4px; padding-left:18px; line-height:1.7;">
-    <li><strong>排队中</strong>：等待调度（单篇手动优先级 10 走独立按需快车道；整站收割 80 / 变更检测 90 / 存活巡检 95 按固定槽位执行；同一域名并发硬锁为 1）。</li>
+    <li><strong>排队中</strong>：等待调度（单篇手动优先级 10 走独立按需快车道；整站归档 80 / 变更检测 90 / 存活巡检 95 按固定槽位执行；同一域名并发硬锁为 1）。</li>
     <li><strong>等待槽位</strong>：前序站点仍在执行或冷却中，本站点不自动轮转抢占；前序站点完成、暂停或取消后自动接替。</li>
     <li><strong>执行中</strong>：已被后台 Worker 认领抓取，带 120 秒心跳租约；正常重启会优雅收尾，异常中断后重启会立即回收重试。</li>
     <li><strong>重试中</strong>：抓取失败但未超过最大重试次数（默认 3 次），等待指数退避后自动再试（429/503 会自动拉长退避）。</li>
     <li><strong>已完成</strong>：执行成功，任务记录保留 7 天后自动清理（清理记录不会删除已归档文章）。</li>
-    <li><strong>死信</strong>：自动重试 3 次后仍失败的最终失败任务，系统不再自动重试，避免无限死循环；排查原因后可点击「重试 / 一键重试死信」。</li>
+    <li><strong>多次失败</strong>：自动重试达到上限（默认 3 次）仍失败的最终失败任务，系统不再自动重试，避免无限循环；排查原因后可点击「重试 / 一键重试多次失败」。</li>
     <li><strong>已取消</strong>：用户手动取消的排队或重试任务。</li>
   </ul>
 </details>
@@ -104,7 +104,7 @@
       <div class="progress-fill {{if eq .ActiveCount 0}}done{{else if .Paused}}paused{{end}}" data-host-bar="{{.Host}}" style="width:{{.PercentDone}}%;"></div>
     </div>
     <div class="muted" style="font-size:12px; margin-bottom:6px;" data-host-stats="{{.Host}}">
-      完成 {{.Done}} · 排队 {{.Queued}}{{if gt .Running 0}} · 执行中 {{.Running}}{{end}}{{if gt .Retrying 0}} · 重试 {{.Retrying}}{{end}}{{if gt .DeadLetter 0}} · 死信 {{.DeadLetter}}{{end}}{{if gt .Canceled 0}} · 已取消 {{.Canceled}}{{end}}{{if gt .ETAMinutes 0}} · 预计约 {{.ETAMinutes}} 分钟{{end}}
+      完成 {{.Done}} · 排队 {{.Queued}}{{if gt .Running 0}} · 执行中 {{.Running}}{{end}}{{if gt .Retrying 0}} · 重试 {{.Retrying}}{{end}}{{if gt .DeadLetter 0}} · 多次失败 {{.DeadLetter}}{{end}}{{if gt .Canceled 0}} · 已取消 {{.Canceled}}{{end}}{{if gt .ETAMinutes 0}} · 预计约 {{.ETAMinutes}} 分钟{{end}}
     </div>
     <div class="host-current" data-host-current="{{.Host}}">
       {{if .Paused}}
@@ -139,7 +139,7 @@
       </form>
       {{end}}
       {{if gt .ActiveCount 0}}
-      <form method="post" action="/jobs/cancel-queued" onsubmit="return confirm('确认取消 {{.Host}} 的全部排队任务？');">
+      <form method="post" action="/jobs/cancel-queued" data-confirm="确认取消 {{.Host}} 的全部排队任务？" data-confirm-title="取消该站排队？" data-confirm-ok="确认取消" data-confirm-danger="1">
         <input type="hidden" name="host" value="{{.Host}}">
         <input type="hidden" name="return_to" value="{{$.CurrentURL}}">
         <button type="submit" class="btn btn-sm btn-danger">取消该站排队</button>
@@ -149,7 +149,7 @@
       <form method="post" action="/jobs/retry-dead">
         <input type="hidden" name="host" value="{{.Host}}">
         <input type="hidden" name="return_to" value="{{$.CurrentURL}}">
-        <button type="submit" class="btn btn-sm">重试死信 ({{.DeadLetter}})</button>
+        <button type="submit" class="btn btn-sm">重试多次失败 ({{.DeadLetter}})</button>
       </form>
       {{end}}
     </div>
@@ -170,13 +170,13 @@
 
 <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin-bottom:10px;">
   <div style="display:flex; flex-wrap:wrap; gap:6px;">
-    <a class="btn btn-sm {{if eq .ActiveStatus ""}}btn-primary{{end}}" href="{{.StatusURLAll}}">全部 (<span data-job-count="all">{{.Counts.All}}</span>)</a>
-    <a class="btn btn-sm {{if eq .ActiveStatus "queued"}}btn-primary{{end}}" href="{{.StatusURLQ}}" title="等待调度执行的任务">排队中 (<span data-job-count="queued">{{.Counts.Queued}}</span>)</a>
-    <a class="btn btn-sm {{if eq .ActiveStatus "running"}}btn-primary{{end}}" href="{{.StatusURLRun}}" title="后台正在抓取的任务">执行中 (<span data-job-count="running">{{.Counts.Running}}</span>)</a>
-    <a class="btn btn-sm {{if eq .ActiveStatus "retrying"}}btn-primary{{end}}" href="{{.StatusURLRet}}" title="失败后等待退避自动重试的任务">重试中 (<span data-job-count="retrying">{{.Counts.Retrying}}</span>)</a>
-    <a class="btn btn-sm {{if eq .ActiveStatus "done"}}btn-primary{{end}}" href="{{.StatusURLDone}}" title="执行成功的历史记录">已完成 (<span data-job-count="done">{{.Counts.Done}}</span>)</a>
-    <a class="btn btn-sm {{if eq .ActiveStatus "dead_letter"}}btn-primary{{end}}" href="{{.StatusURLDead}}" title="重试达到上限（默认3次）仍失败的任务，需人工排查后重试">死信 (<span data-job-count="dead_letter">{{.Counts.DeadLetter}}</span>)</a>
-    <a class="btn btn-sm {{if eq .ActiveStatus "canceled"}}btn-primary{{end}}" href="{{.StatusURLCan}}" title="已手动取消的任务">已取消 (<span data-job-count="canceled">{{.Counts.Canceled}}</span>)</a>
+    <a class="filter-pill {{if eq .ActiveStatus ""}}active{{end}}" href="{{.StatusURLAll}}">全部 (<span data-job-count="all">{{.Counts.All}}</span>)</a>
+    <a class="filter-pill {{if eq .ActiveStatus "queued"}}active{{end}}" href="{{.StatusURLQ}}" title="等待调度执行的任务">排队中 (<span data-job-count="queued">{{.Counts.Queued}}</span>)</a>
+    <a class="filter-pill {{if eq .ActiveStatus "running"}}active{{end}}" href="{{.StatusURLRun}}" title="后台正在抓取的任务">执行中 (<span data-job-count="running">{{.Counts.Running}}</span>)</a>
+    <a class="filter-pill {{if eq .ActiveStatus "retrying"}}active{{end}}" href="{{.StatusURLRet}}" title="失败后等待退避自动重试的任务">重试中 (<span data-job-count="retrying">{{.Counts.Retrying}}</span>)</a>
+    <a class="filter-pill {{if eq .ActiveStatus "done"}}active{{end}}" href="{{.StatusURLDone}}" title="执行成功的历史记录">已完成 (<span data-job-count="done">{{.Counts.Done}}</span>)</a>
+    <a class="filter-pill {{if eq .ActiveStatus "dead_letter"}}active{{end}}" href="{{.StatusURLDead}}" title="重试达到上限（默认 3 次）仍失败的任务，需人工排查后重试">多次失败 (<span data-job-count="dead_letter">{{.Counts.DeadLetter}}</span>)</a>
+    <a class="filter-pill {{if eq .ActiveStatus "canceled"}}active{{end}}" href="{{.StatusURLCan}}" title="已手动取消的任务">已取消 (<span data-job-count="canceled">{{.Counts.Canceled}}</span>)</a>
   </div>
 </div>
 
@@ -218,15 +218,10 @@
       {{range .Jobs}}
       <tr>
         <td>#{{.ID}}</td>
-        <td>{{if eq .JobType "check_watch"}}变更检测{{else if eq .JobType "check_origin"}}存活巡检{{else if eq .JobType "discover_site"}}整站发现{{else if eq .JobType "capture_browser"}}浏览器抓取{{else if eq .JobType "capture_static"}}静态抓取{{else}}{{.JobType}}{{end}}</td>
+        <td>{{jobTypeLabel .JobType}}</td>
         <td style="max-width:360px; word-break:break-all;">{{.TargetURL}}</td>
         <td>
-          {{if eq .Status "done"}}<span class="badge badge-ok" title="执行成功，历史记录保留7天后自动清理">已完成</span>
-          {{else if eq .Status "dead_letter"}}<span class="badge badge-danger" title="自动重试达到上限仍失败，系统不再自动重试，可排查后手动重试">死信</span>
-          {{else if eq .Status "retrying"}}<span class="badge badge-warn" title="失败未达上限，等待指数退避后自动重试">重试中</span>
-          {{else if eq .Status "running"}}<span class="badge" title="已被后台 Worker 认领抓取中">执行中</span>
-          {{else if eq .Status "canceled"}}<span class="badge" title="已手动取消">已取消</span>
-          {{else}}<span class="badge" title="等待调度执行">排队中</span>{{end}}
+          <span class="badge {{jobStatusBadge .Status}}"{{if eq .Status "dead_letter"}} title="自动重试已达上限（默认 3 次）仍失败，排查后可手动重试"{{else if eq .Status "done"}} title="执行成功，历史记录保留 7 天后自动清理"{{end}}>{{jobStatusLabel .Status}}</span>
         </td>
         <td>{{.Attempt}}/{{.MaxAttempts}}</td>
         <td class="muted" style="white-space:nowrap; font-size:12px;">{{if .FinishedAt}}{{shortDateTime .FinishedAt}}{{else}}{{shortDateTime .CreatedAt}}{{end}}</td>

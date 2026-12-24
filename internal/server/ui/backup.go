@@ -40,7 +40,7 @@ func (h *Handler) BackupPage(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Pragma", "no-cache")
 	h.exec(w, "backup.html", map[string]any{
-		"Title":         "配置备份 (WebDAV) — 芸阁",
+		"Title":         "备份与同步 · 芸阁",
 		"Sidebar":       sidebar,
 		"WebDAV":        cfg.Redacted(),
 		"SiYuan":        siyuanCfg.Redacted(),
@@ -198,7 +198,7 @@ func (h *Handler) ImportLocalUserDataSubmit(w http.ResponseWriter, r *http.Reque
 		http.Redirect(w, r, "/backup?err="+urlQueryEscape("已导入用户数据，但同步抓取并发槽位失败，请查看服务日志"), http.StatusSeeOther)
 		return
 	}
-	http.Redirect(w, r, "/backup?msg="+urlQueryEscape(fmt.Sprintf("已导入用户数据（模式 %s：分组 %d / 博主 %d / 合集 %d / 广告规则 %d）", rep.Mode, rep.GroupsImported, rep.SitesImported, rep.CollectionsImport, rep.AdCleanImported)), http.StatusSeeOther)
+	http.Redirect(w, r, "/backup?msg="+urlQueryEscape(fmt.Sprintf("已导入用户数据（模式 %s：分组 %d / 站点 %d / 合集 %d / 广告规则 %d）", rep.Mode, rep.GroupsImported, rep.SitesImported, rep.CollectionsImport, rep.AdCleanImported)), http.StatusSeeOther)
 }
 
 func (h *Handler) syncCrawlPrefsToScheduler(ctx context.Context) error {

@@ -407,7 +407,7 @@ func TestHomeSortingJobLinksAndDiscoveryGuidance(t *testing.T) {
 	adhocReq := httptest.NewRequest(http.MethodGet, "/?view=adhoc", nil)
 	adhocRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(adhocRec, adhocReq)
-	if adhocRec.Code != http.StatusOK || !strings.Contains(adhocRec.Body.String(), "追踪博主") {
+	if adhocRec.Code != http.StatusOK || !strings.Contains(adhocRec.Body.String(), "追踪站点") {
 		t.Fatalf("expected adhoc explanatory note on /?view=adhoc")
 	}
 
@@ -484,7 +484,7 @@ func TestJobsPaginationAndStatusFilterHTTP(t *testing.T) {
 		t.Fatalf("GET /jobs missing page 2 link")
 	}
 	// Dead-letter jobs must appear before done jobs on page 1.
-	if strings.Index(p1Body, "badge-danger\">死信") > strings.Index(p1Body, "badge-ok\">已完成") {
+	if strings.Index(p1Body, "badge-danger\">多次失败") > strings.Index(p1Body, "badge-ok\">已完成") {
 		t.Fatalf("expected dead_letter rows sorted before done rows on page 1")
 	}
 
@@ -1960,7 +1960,7 @@ func TestQueuePauseAndUIExperienceOptimizations(t *testing.T) {
 		`id="sidebar-resizer"`,
 		`yunge_sidebar_width`,
 		`title="一个非常非常非常长的追踪博主名称用于验证悬浮提示"`,
-		`未通过自动质量门禁`,
+		`未通过自动质量检测`,
 	} {
 		if !strings.Contains(homeBody, want) {
 			t.Fatalf("GET / missing %q", want)
@@ -2020,7 +2020,7 @@ func TestQueuePauseAndUIExperienceOptimizations(t *testing.T) {
 	jobsRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(jobsRec, httptest.NewRequest(http.MethodGet, "/jobs", nil))
 	jobsBody := jobsRec.Body.String()
-	for _, want := range []string{"队列已暂停", "恢复队列", "什么是「死信」"} {
+	for _, want := range []string{"队列已暂停", "恢复队列", "什么是「多次失败」"} {
 		if !strings.Contains(jobsBody, want) {
 			t.Fatalf("/jobs missing %q when paused", want)
 		}
@@ -2534,7 +2534,7 @@ func TestP3OrganizeTagGovernanceManageTabsAndRecentActivity(t *testing.T) {
 	raRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(raRec, raReq)
 	raBody := raRec.Body.String()
-	for _, want := range []string{`class="activity-subtabs"`, `近 7 天动态`, `正文有变更`, `笔记与摘录`, `1 摘录`} {
+	for _, want := range []string{`class="activity-subtabs"`, `近 7 天动态`, `正文有变更`, `摘录与笔记`, `1 摘录`} {
 		if !strings.Contains(raBody, want) {
 			t.Fatalf("recent_activity missing %q", want)
 		}
@@ -2740,5 +2740,86 @@ func TestCrawlPrefsAndSiteRateLimitAPIAndUI(t *testing.T) {
 	reloadedSite, _ := metaDB.GetSite(ctx, site.ID)
 	if reloadedSite.Config.RateLimitMS != 900 {
 		t.Fatalf("expected site rate_limit_ms=900, got %d", reloadedSite.Config.RateLimitMS)
+	}
+}
+
+func TestNotePreviewSubmit(t *testing.T) {
+	srv, _, _, _ := newTestServer(t, "")
+	h := srv.Handler()
+
+	// 1. Valid Markdown renders expected HTML tags.
+	req := httptest.NewRequest(http.MethodPost, "/articles/test-art-id/note-preview", strings.NewReader(`{"markdown":"# Title\n\n**bold**"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid markdown, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	var okResp struct {
+		HTML string `json:"html"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &okResp); err != nil {
+		t.Fatalf("decode note preview json: %v body=%s", err, rec.Body.String())
+	}
+	if !strings.Contains(okResp.HTML, "<h1") || !strings.Contains(okResp.HTML, "Title") || !strings.Contains(okResp.HTML, "<strong>bold</strong>") {
+		t.Fatalf("unexpected rendered markdown HTML: %q", okResp.HTML)
+	}
+
+	// 2. XSS payload strips <script> tags and javascript: links.
+	xssReq := httptest.NewRequest(http.MethodPost, "/articles/test-art-id/note-preview", strings.NewReader(`{"markdown":"<script>alert(1)</script> [bad](javascript:alert(1))"}`))
+	xssReq.Header.Set("Content-Type", "application/json")
+	xssRec := httptest.NewRecorder()
+	h.ServeHTTP(xssRec, xssReq)
+	if xssRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for xss markdown, got %d body=%s", xssRec.Code, xssRec.Body.String())
+	}
+	var xssResp struct {
+		HTML string `json:"html"`
+	}
+	if err := json.Unmarshal(xssRec.Body.Bytes(), &xssResp); err != nil {
+		t.Fatalf("decode xss preview json: %v", err)
+	}
+	lowerHTML := strings.ToLower(xssResp.HTML)
+	if strings.Contains(lowerHTML, "<script") || strings.Contains(lowerHTML, "javascript:") {
+		t.Fatalf("unsafe HTML leaked from note preview: %q", xssResp.HTML)
+	}
+
+	// 3. Malformed JSON returns 400.
+	badReq := httptest.NewRequest(http.MethodPost, "/articles/test-art-id/note-preview", strings.NewReader(`{"markdown":`))
+	badReq.Header.Set("Content-Type", "application/json")
+	badRec := httptest.NewRecorder()
+	h.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for malformed json, got %d body=%s", badRec.Code, badRec.Body.String())
+	}
+
+	// 4. Oversized payload (> 1 MB) is truncated by LimitReader and rejected with 400.
+	bigBody := `{"markdown":"` + strings.Repeat("a", (1<<20)+128) + `"}`
+	bigReq := httptest.NewRequest(http.MethodPost, "/articles/test-art-id/note-preview", strings.NewReader(bigBody))
+	bigReq.Header.Set("Content-Type", "application/json")
+	bigRec := httptest.NewRecorder()
+	h.ServeHTTP(bigRec, bigReq)
+	if bigRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for >1MB payload, got %d body=%s", bigRec.Code, bigRec.Body.String())
+	}
+
+	// 5. Cross-origin request is blocked with 403.
+	corsReq := httptest.NewRequest(http.MethodPost, "/articles/test-art-id/note-preview", strings.NewReader(`{"markdown":"hi"}`))
+	corsReq.Header.Set("Content-Type", "application/json")
+	corsReq.Header.Set("Origin", "https://evil.example")
+	corsRec := httptest.NewRecorder()
+	h.ServeHTTP(corsRec, corsReq)
+	if corsRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin note preview, got %d", corsRec.Code)
+	}
+
+	// 6. Auth-protected server rejects unauthenticated UI POST with redirect to /login.
+	authSrv, _, _, _ := newTestServer(t, "secret-token-123")
+	authReq := httptest.NewRequest(http.MethodPost, "/articles/test-art-id/note-preview", strings.NewReader(`{"markdown":"hi"}`))
+	authReq.Header.Set("Content-Type", "application/json")
+	authRec := httptest.NewRecorder()
+	authSrv.Handler().ServeHTTP(authRec, authReq)
+	if authRec.Code != http.StatusSeeOther || authRec.Header().Get("Location") != "/login" {
+		t.Fatalf("expected 303 redirect to /login without auth, got code=%d loc=%q", authRec.Code, authRec.Header().Get("Location"))
 	}
 }

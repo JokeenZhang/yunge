@@ -34,6 +34,7 @@
             <button type="button" class="btn btn-sm" data-theme-set="light">素笺</button>
             <button type="button" class="btn btn-sm" data-theme-set="sepia">芸纸</button>
             <button type="button" class="btn btn-sm" data-theme-set="dark">松烟</button>
+            <button type="button" class="btn btn-sm" data-theme-set="auto">跟随系统</button>
           </div>
         </div>
         <div class="aa-group">
@@ -127,7 +128,7 @@
           <button type="submit" class="dropdown-item">浏览器模式重抓</button>
         </form>
         {{end}}
-        <form method="post" action="/articles/{{.Article.PublicID}}/delete" onsubmit="return confirm('确认永久删除这篇文章及其本地文件？');">
+        <form method="post" action="/articles/{{.Article.PublicID}}/delete" data-confirm="删除后将同时移除本地离线文件与配图，且无法恢复。" data-confirm-title="永久删除这篇文章？" data-confirm-ok="永久删除" data-confirm-danger="1">
           <input type="hidden" name="return_to" id="article-delete-return-to" value="{{.FallbackBackURL}}">
           <button type="submit" class="dropdown-item danger">删除文章</button>
         </form>
@@ -182,7 +183,7 @@
 
       {{if or (eq .Article.OriginStatus "dead_404") (eq .Article.OriginStatus "dead_dns")}}
       <div class="rescue-banner" role="note">
-        <strong>🛡 原站已失联 · 芸阁已抢救留存</strong>
+        <strong>{{icon "shield"}} 原站已失联 · 芸阁已抢救留存</strong>
         <span>
           {{if .Article.OriginLastCheckedAt}}最近探测：{{shortDate .Article.OriginLastCheckedAt}} · {{end}}正在阅读于 {{if .Article.ArchivedAt}}{{shortDate .Article.ArchivedAt}}{{else}}{{shortDate .Article.CreatedAt}}{{end}} 归档的离线图文副本。
         </span>
@@ -238,7 +239,7 @@
           role="tab"
           aria-selected="{{if not .TOC}}true{{else}}false{{end}}"
         >
-          <span>笔记与摘录</span>
+          <span>摘录与笔记</span>
           <span class="nav-count" id="hl-count-badge">{{len .Article.Highlights}}</span>
         </button>
       </div>
@@ -253,7 +254,7 @@
           {{end}}
         </ul>
         {{else}}
-        <div class="muted" style="font-size:12.5px; padding:12px 2px;">本文暂无章节目录，可直接切换到「笔记与摘录」记录高亮和想法。</div>
+        <div class="muted" style="font-size:12.5px; padding:12px 2px;">本文暂无章节目录，可直接切换到「摘录与笔记」记录划词摘录和想法。</div>
         {{end}}
         <div class="reader-opt-divider" style="margin-top:14px;">
           <button
@@ -277,7 +278,7 @@
 
         <div class="reader-opt-divider" style="margin-top:14px;">
           <div class="reader-sub-head">
-            <span class="nav-label" style="padding:0;">整篇笔记</span>
+            <span class="nav-label" style="padding:0;">全文笔记</span>
             <div style="display:flex; align-items:center; gap:6px;">
               <span id="note-save-status" class="note-save-status">已同步</span>
               <button type="button" class="btn btn-sm btn-icon" id="note-save-btn" title="立即保存笔记 (⌘S / Ctrl+S)" aria-label="立即保存笔记">{{icon "save"}}</button>
@@ -295,6 +296,7 @@
 
         <details class="reader-meta-details" {{if .Article.SiYuanBlockID}}open{{end}}>
           <summary>标签、合集与思源联动</summary>
+          <button type="button" class="btn btn-sm reader-organize-btn" data-open-organize="{{.Article.ID}}" title="使用标签编辑器整理 (t)"><span>使用标签编辑器整理</span><kbd class="kbd-hint">t</kbd></button>
           <form id="reader-meta-form" method="post" action="/articles/{{.Article.PublicID}}/update" style="margin-top:10px;">
             <input type="hidden" name="action" value="meta">
             <div class="nav-label" style="padding:0 0 6px;">标签（逗号分隔）</div>

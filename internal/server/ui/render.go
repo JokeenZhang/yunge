@@ -84,11 +84,18 @@ var (
 		"kt":     "kotlin",
 	}
 	calloutTitles = map[string]string{
-		"note":      "ℹ 说明",
-		"tip":       "💡 提示",
-		"important": "★ 重要",
-		"warning":   "⚠ 注意",
-		"caution":   "⛔ 警告",
+		"note":      "说明",
+		"tip":       "提示",
+		"important": "重要",
+		"warning":   "注意",
+		"caution":   "警告",
+	}
+	calloutIcons = map[string]string{
+		"note":      "info",
+		"tip":       "lightbulb",
+		"important": "sparkles",
+		"warning":   "alert-triangle",
+		"caution":   "alert-octagon",
 	}
 	genericAltNames = map[string]bool{
 		"image":   true,
@@ -766,6 +773,13 @@ func buildCalloutNode(kind string, src *html.Node) *html.Node {
 		DataAtom: atom.Div,
 		Data:     "div",
 		Attr:     []html.Attribute{{Key: "class", Val: "callout-title"}},
+	}
+	if iconName, ok := calloutIcons[kind]; ok {
+		if frag, err := html.ParseFragment(strings.NewReader(string(renderSVGIcon(iconName))), titleDiv); err == nil {
+			for _, n := range frag {
+				titleDiv.AppendChild(n)
+			}
+		}
 	}
 	titleDiv.AppendChild(&html.Node{Type: html.TextNode, Data: titleText})
 

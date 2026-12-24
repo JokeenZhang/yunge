@@ -145,7 +145,7 @@ func (h *Handler) SyncArticleSiYuanSubmit(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if cfg.Endpoint == "" {
-		http.Redirect(w, r, "/articles/"+art.PublicID()+"?msg="+urlQueryEscape("请先在「配置备份 → 思源笔记联动」中配置思源 API 地址"), http.StatusSeeOther)
+		http.Redirect(w, r, "/articles/"+art.PublicID()+"?msg="+urlQueryEscape("请先在「外部联动 → 思源笔记联动」中配置思源 API 地址"), http.StatusSeeOther)
 		return
 	}
 	incoming, kind, fErr := connectors.FetchSiYuanBlockMarkdown(r.Context(), cfg, blockID, nil)

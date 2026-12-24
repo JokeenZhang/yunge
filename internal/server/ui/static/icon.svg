@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="芸阁 Yunge">
-  <rect width="512" height="512" rx="112" fill="#0969da"/>
+  <rect width="512" height="512" rx="112" fill="#1f6373"/>
   <path fill="#ffffff" d="M132 152c0-20 16-36 36-36h76c11 0 21 5 28 13 7-8 17-13 28-13h44c20 0 36 16 36 36v188c0 15-12 28-28 28h-62c-10 0-20 4-28 11-8-7-18-11-28-11h-74c-16 0-28-13-28-28V152zm40 0v180h62c11 0 21 3 29 9V162c-5-6-13-10-21-10h-70zm111 189c8-6 18-9 29-9h30V152h-38c-8 0-16 4-21 10v179z"/>
-  <rect x="192" y="196" width="52" height="16" rx="8" fill="#0969da" opacity="0.28"/>
-  <rect x="192" y="232" width="52" height="16" rx="8" fill="#0969da" opacity="0.28"/>
-  <rect x="192" y="268" width="38" height="16" rx="8" fill="#0969da" opacity="0.28"/>
+  <rect x="192" y="196" width="52" height="16" rx="8" fill="#1f6373" opacity="0.28"/>
+  <rect x="192" y="232" width="52" height="16" rx="8" fill="#1f6373" opacity="0.28"/>
+  <rect x="192" y="268" width="38" height="16" rx="8" fill="#1f6373" opacity="0.28"/>
 </svg>

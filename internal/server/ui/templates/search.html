@@ -1,7 +1,7 @@
 {{define "content"}}
 <div class="topbar" style="margin-bottom:14px;">
   <form class="toolbar-form" method="get" action="/search" style="max-width:720px; flex:1;">
-    <input type="text" name="q" value="{{.SearchQ}}" placeholder="搜索文章标题、正文、个人笔记、作者、博主、合集或标签…" autofocus>
+    <input type="text" name="q" value="{{.SearchQ}}" placeholder="搜索文章标题、正文、全文笔记、作者、站点、合集或标签…" autofocus>
     {{if ne .Scope "all"}}<input type="hidden" name="scope" value="{{.Scope}}">{{end}}
     {{if .IncludeLowValue}}<input type="hidden" name="include_low_value" value="1">{{end}}
     <button type="submit" class="btn btn-primary">搜索</button>
@@ -10,7 +10,7 @@
     {{end}}
   </form>
   <div class="seg-group" role="group" aria-label="视图模式">
-    <button type="button" class="btn btn-sm active" data-list-view-btn="list" title="标准列表">列表</button>
+    <button type="button" class="btn btn-sm active" data-list-view-btn="list" title="标准列表">标准</button>
     <button type="button" class="btn btn-sm" data-list-view-btn="compact" title="紧凑列表">紧凑</button>
     <button type="button" class="btn btn-sm" data-list-view-btn="card" title="卡片网格">卡片</button>
   </div>
@@ -21,7 +21,7 @@
   <a class="search-tab {{if eq .Scope "all"}}active{{end}}" href="{{.ScopeURLAll}}">全部 <span class="nav-count">{{.Counts.Total}}</span></a>
   <a class="search-tab {{if eq .Scope "articles"}}active{{end}}" href="{{.ScopeURLArticles}}">文章 <span class="nav-count">{{.Counts.Articles}}</span></a>
   <a class="search-tab {{if eq .Scope "authors"}}active{{end}}" href="{{.ScopeURLAuthors}}">作者 <span class="nav-count">{{.Counts.Authors}}</span></a>
-  <a class="search-tab {{if eq .Scope "sites"}}active{{end}}" href="{{.ScopeURLSites}}">博主 <span class="nav-count">{{.Counts.Sites}}</span></a>
+  <a class="search-tab {{if eq .Scope "sites"}}active{{end}}" href="{{.ScopeURLSites}}">站点 <span class="nav-count">{{.Counts.Sites}}</span></a>
   <a class="search-tab {{if eq .Scope "collections"}}active{{end}}" href="{{.ScopeURLCollections}}">合集 <span class="nav-count">{{.Counts.Collections}}</span></a>
   <a class="search-tab {{if eq .Scope "tags"}}active{{end}}" href="{{.ScopeURLTags}}">标签 <span class="nav-count">{{.Counts.Tags}}</span></a>
 </div>
@@ -41,7 +41,7 @@
 {{if and (or (eq .Scope "all") (eq .Scope "sites")) .Sites}}
 <section class="search-section">
   <div class="search-section-head">
-    <h3>博主 / 站点</h3>
+    <h3>站点</h3>
     {{if and (eq .Scope "all") (gt .Counts.Sites (len .Sites))}}
     <a class="muted" href="{{.ScopeURLSites}}">查看全部 {{.Counts.Sites}} 个 →</a>
     {{end}}
@@ -153,9 +153,7 @@
             {{if .Article.Author}}<span>作者 {{.Article.Author}}</span>{{end}}
             {{if .Article.PublishedAt}}<span>发布 {{shortDate .Article.PublishedAt}}</span>{{end}}
             <span>{{.Article.WordCount}} 字</span>
-            {{if eq .Article.TriageStatus "low_value"}}
-            <span class="badge badge-muted">{{if .Article.TriageReason}}{{triageLabel .Article.TriageReason}}{{else}}不重要{{end}}</span>
-            {{end}}
+            {{template "article_meta_badges" .Article}}
           </div>
         </div>
       </a>
@@ -191,11 +189,11 @@
 {{end}}
 
 {{if eq .Counts.Total 0}}
-<div class="card empty-state">未找到与「{{.SearchQ}}」相关的文章、作者、博主、合集或标签。</div>
+<div class="card empty-state">未找到与「{{.SearchQ}}」相关的文章、作者、站点、合集或标签。</div>
 {{else if and (eq .Scope "authors") (not .Authors)}}
 <div class="card empty-state">未找到匹配的作者。</div>
 {{else if and (eq .Scope "sites") (not .Sites)}}
-<div class="card empty-state">未找到匹配的博主 / 站点。</div>
+<div class="card empty-state">未找到匹配的站点。</div>
 {{else if and (eq .Scope "collections") (not .Collections)}}
 <div class="card empty-state">未找到匹配的专题合集。</div>
 {{else if and (eq .Scope "tags") (not .Tags)}}
@@ -204,7 +202,7 @@
 
 {{else}}
 <div class="card empty-state">
-  输入关键词跨全库检索文章（含个人笔记）、作者、博主、专题合集与标签；也可以随时按 <strong>⌘K</strong> / <strong>Ctrl+K</strong> 呼出快捷搜索。
+  输入关键词跨全库搜索文章（含全文笔记）、作者、站点、专题合集与标签；也可以随时按 <strong>⌘K</strong> / <strong>Ctrl+K</strong> 呼出快捷搜索。
 </div>
 {{end}}
 {{end}}

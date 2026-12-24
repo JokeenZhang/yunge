@@ -48,7 +48,7 @@
       </label>
       {{if gt .FromRevNo 0}}
       <a class="btn btn-sm" href="/articles/{{.Article.PublicID}}/revisions/{{.FromRevNo}}/download" title="下载旧版本 Markdown">下载 #{{.FromRevNo}}</a>
-      <form method="post" action="/articles/{{.Article.PublicID}}/revisions/{{.FromRevNo}}/restore" onsubmit="return confirm('确认将当前版先备份为新历史记录，再恢复为版本 #{{.FromRevNo}}？');">
+      <form method="post" action="/articles/{{.Article.PublicID}}/revisions/{{.FromRevNo}}/restore" data-confirm="将当前版先备份为新历史记录，再恢复为版本 #{{.FromRevNo}}？" data-confirm-title="恢复历史版本？" data-confirm-ok="确认恢复">
         <button type="submit" class="btn btn-sm btn-primary">恢复此版本</button>
       </form>
       {{end}}
@@ -68,7 +68,7 @@
     <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; margin-bottom:10px;">
       <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
         <strong style="font-size:15px;">当前版（初始归档版）</strong>
-        <span class="badge badge-ok">HEAD</span>
+        <span class="badge badge-ok">当前版</span>
         <span class="badge" title="{{archiveDesc .Article.ArchiveStatus}}">{{archiveLabel .Article.ArchiveStatus}}</span>
       </div>
       <form method="post" action="/articles/{{.Article.PublicID}}/watch-check" style="margin:0;">
@@ -78,10 +78,10 @@
     <div class="muted" style="font-size:13px; margin-bottom:10px; display:flex; gap:12px; flex-wrap:wrap;">
       <span>归档时间：{{if .Article.ArchivedAt}}{{shortDateTime .Article.ArchivedAt}}{{else}}{{shortDateTime .Article.CreatedAt}}{{end}}</span>
       <span>字数：{{.Article.WordCount}} 字</span>
-      {{if .Article.CaptureEngine}}<span>采集方式：{{.Article.CaptureEngine}}</span>{{end}}
+      {{if .Article.CaptureEngine}}<span>采集方式：{{engineLabel .Article.CaptureEngine}}</span>{{end}}
     </div>
     <div class="muted" style="font-size:13px; padding-top:10px; border-top:1px solid var(--border);">
-      当前这篇文章尚无更早的修订快照。为避免重复占用空间，首次归档即作为当前版（HEAD）；当重新抓取或定期变更检测发现正文或标题发生实质变化时，系统会自动将旧版保存为历史快照（#1、#2…）。
+      当前这篇文章尚无更早的修订快照。为避免重复占用空间，首次归档即作为当前版；当重新抓取或定期变更检测发现正文或标题发生实质变化时，系统会自动将旧版保存为历史快照（#1、#2…）。
     </div>
   </div>
   {{else}}
@@ -91,7 +91,7 @@
       <div class="rev-item rev-current {{if eq .ToSpec "current"}}active-to{{end}}">
         <div class="rev-item-head">
           <strong>当前版</strong>
-          <span class="badge badge-ok">HEAD</span>
+          <span class="badge badge-ok">当前版</span>
         </div>
         <div class="rev-item-meta">
           <span>{{.Article.WordCount}} 字</span>
@@ -109,7 +109,7 @@
         </div>
         <div class="rev-item-title" title="{{.Title}}">{{.Title}}</div>
         <div class="rev-item-meta">
-          {{if .CaptureEngine}}<span class="badge">{{.CaptureEngine}}</span>{{end}}
+          {{if .CaptureEngine}}<span class="badge">{{engineLabel .CaptureEngine}}</span>{{end}}
           <span class="diff-stat-add">+{{.AddedLines}}</span>
           <span class="diff-stat-del">-{{.RemovedLines}}</span>
           <span>{{if gt .WordDelta 0}}+{{.WordDelta}}{{else}}{{.WordDelta}}{{end}} 字</span>

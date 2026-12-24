@@ -159,7 +159,7 @@ func (s *Server) handleAdminAccountPage(w http.ResponseWriter, r *http.Request) 
 	}
 	tokens, _ := s.sysDB.ListUserAPITokens(ctx, p.UserID)
 	s.assets.RenderAdmin(w, "admin_account.html", map[string]any{
-		"Title":       "管理员账号 · 芸阁",
+		"Title":       "管理员账号 · 芸阁管理后台",
 		"ActiveNav":   "account",
 		"AdminName":   p.EffectiveDisplayName(),
 		"User":        u,
@@ -235,7 +235,7 @@ func (s *Server) handleAdminCreateTokenSubmit(w http.ResponseWriter, r *http.Req
 		s.logger.Warn("list admin tokens after creation failed", "admin_id", p.UserID, "err", err)
 	}
 	s.assets.RenderAdmin(w, "admin_account.html", map[string]any{
-		"Title":       "管理员账号 · 芸阁",
+		"Title":       "管理员账号 · 芸阁管理后台",
 		"ActiveNav":   "account",
 		"AdminName":   p.EffectiveDisplayName(),
 		"User":        u,

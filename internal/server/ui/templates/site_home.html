@@ -2,6 +2,9 @@
 {{if .Flash}}
 <div class="flash">{{.Flash}}</div>
 {{end}}
+{{if .FlashError}}
+<div class="flash flash-err">{{.FlashError}}</div>
+{{end}}
 
 <div class="card">
   <div class="topbar" style="margin-bottom:8px;">
@@ -29,7 +32,7 @@
   </div>
 
   <form method="get" action="/sites/{{.Site.PublicID}}" style="display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; align-items:center;">
-    <input type="text" name="q" value="{{.SearchQ}}" placeholder="在当前博主文章内搜索…" style="max-width:280px;">
+    <input type="text" name="q" value="{{.SearchQ}}" placeholder="在当前站点文章内筛选…" style="max-width:280px;">
     {{if .Filter}}<input type="hidden" name="filter" value="{{.Filter}}">{{end}}
     {{if .ActiveYear}}<input type="hidden" name="year" value="{{.ActiveYear}}">{{end}}
     <button type="submit" class="btn btn-sm">筛选</button>
@@ -49,7 +52,7 @@
       <button type="button" class="btn btn-sm btn-icon" id="list-select-all-btn" title="全选当前页" aria-label="全选当前页">{{icon "check-square"}}</button>
       {{end}}
       <div class="seg-group" role="group" aria-label="视图模式">
-        <button type="button" class="btn btn-sm active" data-list-view-btn="list" title="标准列表">列表</button>
+        <button type="button" class="btn btn-sm active" data-list-view-btn="list" title="标准列表">标准</button>
         <button type="button" class="btn btn-sm" data-list-view-btn="compact" title="紧凑列表">紧凑</button>
         <button type="button" class="btn btn-sm" data-list-view-btn="card" title="卡片网格">卡片</button>
       </div>
@@ -57,9 +60,9 @@
   </form>
   {{if .YearTabs}}
   <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:10px;">
-    <a class="btn btn-sm {{if eq .ActiveYear ""}}btn-primary{{end}}" href="{{.YearURLAll}}">全部年份</a>
+    <a class="filter-pill {{if eq .ActiveYear ""}}active{{end}}" href="{{.YearURLAll}}">全部年份</a>
     {{range .YearTabs}}
-    <a class="btn btn-sm {{if eq $.ActiveYear .Year}}btn-primary{{end}}" href="{{.URL}}">{{.Year}} ({{.Count}})</a>
+    <a class="filter-pill {{if eq $.ActiveYear .Year}}active{{end}}" href="{{.URL}}">{{.Year}} ({{.Count}})</a>
     {{end}}
   </div>
   {{end}}
@@ -119,21 +122,7 @@
           <div class="meta-row">
             {{if .PublishedAt}}<span>{{shortDate .PublishedAt}}</span>{{else}}<span>{{shortDate .CreatedAt}}</span>{{end}}
             <span>{{.WordCount}} 字</span>
-            {{if .UserNote}}
-            <span class="badge badge-note" title="含个人笔记">✎ 笔记</span>
-            {{end}}
-            {{if or (eq .OriginStatus "dead_404") (eq .OriginStatus "dead_dns")}}
-            <span class="badge badge-rescue" title="原站已不可访问，本地已完整留存">🛡 原站失联·本地留存</span>
-            {{end}}
-            {{if .IsNewOrigin}}
-            <span class="badge badge-ok" title="迁移后来源域名：{{.SourceHost}}">新地址</span>
-            {{end}}
-            {{if eq .TriageStatus "low_value"}}
-            <span class="badge badge-muted">{{if .TriageReason}}{{triageLabel .TriageReason}}{{else}}不重要{{end}}</span>
-            {{end}}
-            {{if gt .RevisionCount 0}}
-            <span class="badge">{{.RevisionCount}} 版历史</span>
-            {{end}}
+            {{template "article_meta_badges" .}}
           </div>
         </div>
       </a>
@@ -156,7 +145,7 @@
   </div>
 </div>
 {{else}}
-<div class="card empty-state">该博主暂无匹配文章，可点击上方「增量检查新文章」开始收割。</div>
+<div class="card empty-state">该站点暂无匹配文章，可点击上方「增量检查新文章」开始归档。</div>
 {{end}}
 {{if gt .TotalPages 1}}
 <div class="pager">

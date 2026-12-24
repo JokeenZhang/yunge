@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net/http"
@@ -295,7 +296,7 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if searchQ != "" {
-		heading = fmt.Sprintf("检索：%s", searchQ)
+		heading = fmt.Sprintf("搜索：%s", searchQ)
 		if utf8.RuneCountInString(searchQ) < 3 {
 			page, err := h.metaDB.ListArticles(ctx, meta.ArticleFilter{
 				QueryLike:       searchQ,
@@ -442,7 +443,7 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 			heading = "零散单篇"
 		case view == "needs_manual":
 			f.NeedsManual = true
-			heading = "抓取异常待处理"
+			heading = "待处理异常"
 		case view == "low_value":
 			f.TriageStatus = "low_value"
 			heading = "不重要"
@@ -452,7 +453,7 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 			case "changed":
 				heading = "近期动态 · 正文有变更"
 			case "annotated":
-				heading = "近期动态 · 笔记与摘录"
+				heading = "近期动态 · 摘录与笔记"
 			case "30d":
 				f.SinceRFC3339 = time.Now().UTC().AddDate(0, 0, -30).Format(time.RFC3339Nano)
 				heading = "近期动态 · 近 30 天"
@@ -1367,6 +1368,30 @@ func (h *Handler) CheckOriginSubmit(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/articles/"+art.PublicID()+"?msg="+urlQueryEscape(fmt.Sprintf("原站检测结果：%s (HTTP %d)", status, code)), http.StatusSeeOther)
 }
 
+// NotePreviewSubmit handles POST /articles/{id}/note-preview returning safe rendered Markdown HTML.
+func (h *Handler) NotePreviewSubmit(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		Markdown string `json:"markdown"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"invalid json"}`))
+		return
+	}
+	rendered, _, err := RenderMarkdown(req.Markdown, id)
+	if err != nil {
+		h.logger.Error("render note preview failed", "article_id", id, "err", err)
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"render failed"}`))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(map[string]string{"html": string(rendered)})
+}
+
 // ArticleUpdate handles POST /articles/{id}/update from the reader sidebar form.
 func (h *Handler) ArticleUpdate(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
@@ -1681,17 +1706,17 @@ func (h *Handler) RetryDeadSubmit(w http.ResponseWriter, r *http.Request) {
 	host := strings.TrimSpace(r.FormValue("host"))
 	n, err := h.scheduler.RetryAllDeadJobs(r.Context(), host)
 	if err != nil {
-		http.Redirect(w, r, safeJobsReturnURL(ret, "重试死信失败："+err.Error()), http.StatusSeeOther)
+		http.Redirect(w, r, safeJobsReturnURL(ret, "重试多次失败任务失败："+err.Error()), http.StatusSeeOther)
 		return
 	}
 	if h.runner != nil && n > 0 {
 		h.runner.NotifyJob()
 	}
 	if host != "" {
-		http.Redirect(w, r, safeJobsReturnURL(ret, fmt.Sprintf("已重新入队 %s 的 %d 条死信任务", host, n)), http.StatusSeeOther)
+		http.Redirect(w, r, safeJobsReturnURL(ret, fmt.Sprintf("已重新入队 %s 的 %d 条多次失败任务", host, n)), http.StatusSeeOther)
 		return
 	}
-	http.Redirect(w, r, safeJobsReturnURL(ret, fmt.Sprintf("已重新入队 %d 条死信任务", n)), http.StatusSeeOther)
+	http.Redirect(w, r, safeJobsReturnURL(ret, fmt.Sprintf("已重新入队 %d 条多次失败任务", n)), http.StatusSeeOther)
 }
 
 // PauseJobsSubmit handles POST /jobs/pause.
@@ -2210,13 +2235,13 @@ func (h *Handler) ExportOPMLSubmit(w http.ResponseWriter, r *http.Request) {
 	groups, err := h.metaDB.ListSiteGroups(ctx)
 	if err != nil {
 		h.logger.Error("ui export opml: list site groups failed", "err", err)
-		http.Error(w, "读取博主分组失败", http.StatusInternalServerError)
+		http.Error(w, "读取站点分组失败", http.StatusInternalServerError)
 		return
 	}
 	sites, err := h.metaDB.ListSites(ctx, "tracked")
 	if err != nil {
 		h.logger.Error("ui export opml: list tracked sites failed", "err", err)
-		http.Error(w, "读取追踪博主失败", http.StatusInternalServerError)
+		http.Error(w, "读取追踪站点失败", http.StatusInternalServerError)
 		return
 	}
 	filename := "yunge-subscriptions.opml"
@@ -3140,6 +3165,11 @@ func (h *Handler) BuildSidebar(ctx context.Context, view string) (SidebarData, e
 }
 
 func (h *Handler) exec(w http.ResponseWriter, name string, data map[string]any) {
+	if data != nil {
+		if _, exists := data["PageKind"]; !exists {
+			data["PageKind"] = pageKindForTemplate(name)
+		}
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err := h.templates[name].ExecuteTemplate(w, "layout", data); err != nil {
 		h.logger.Error("render template failed", "template", name, "err", err)

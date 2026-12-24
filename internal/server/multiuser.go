@@ -285,6 +285,7 @@ func NewMultiUser(
 	mux.Handle("POST /capture", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.CaptureSubmit(w, r) }))
 	mux.Handle("GET /articles/{id}", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.ArticlePage(w, r) }))
 	mux.Handle("POST /articles/{id}/update", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.ArticleUpdate(w, r) }))
+	mux.Handle("POST /articles/{id}/note-preview", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.NotePreviewSubmit(w, r) }))
 	mux.Handle("POST /articles/{id}/sync-siyuan", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.SyncArticleSiYuanSubmit(w, r) }))
 	mux.Handle("POST /articles/{id}/delete", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.ArticleDeleteSubmit(w, r) }))
 	mux.Handle("POST /articles/{id}/recapture", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.RecaptureSubmit(w, r) }))

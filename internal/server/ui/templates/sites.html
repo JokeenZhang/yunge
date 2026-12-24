@@ -3,7 +3,7 @@
   <h2 style="margin:0; font-size:18px;">管理台</h2>
   <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
     <a class="btn btn-sm" href="/manage/opml/export?monitored=1">导出监控中 OPML ({{.MonitoredCount}})</a>
-    <a class="btn btn-sm" href="/manage/opml/export">导出全部追踪博主 OPML ({{.TrackedCount}})</a>
+    <a class="btn btn-sm" href="/manage/opml/export">导出全部追踪站点 OPML ({{.TrackedCount}})</a>
   </div>
 </div>
 
@@ -16,7 +16,7 @@
 
 <nav class="manage-tabs" role="tablist" aria-label="管理分类">
   <button type="button" class="manage-tab {{if eq .ActiveTab "sites"}}active{{end}}" data-manage-tab="sites" role="tab" aria-selected="{{if eq .ActiveTab "sites"}}true{{else}}false{{end}}">
-    <span>博主与分组</span>
+    <span>站点与分组</span>
     <span class="nav-count">{{len .Sites}}</span>
   </button>
   <button type="button" class="manage-tab {{if eq .ActiveTab "collections"}}active{{end}}" data-manage-tab="collections" role="tab" aria-selected="{{if eq .ActiveTab "collections"}}true{{else}}false{{end}}">
@@ -42,7 +42,7 @@
 
 <section class="manage-tab-panel {{if eq .ActiveTab "sites"}}active{{end}}" data-manage-panel="sites" role="tabpanel">
   <div class="card" style="margin-bottom:16px;">
-    <div class="nav-label" style="padding:0 0 8px;">博主分组</div>
+    <div class="nav-label" style="padding:0 0 8px;">站点分组</div>
     <form method="post" action="/manage/groups" style="display:flex; gap:8px; margin-bottom:12px; max-width:540px;">
       <input type="text" name="icon" placeholder="图标" style="max-width:64px;">
       <input type="text" name="name" placeholder="分组名称（如：Go / Rust）" required>
@@ -56,12 +56,12 @@
           <input type="text" name="name" value="{{.Name}}" required>
           <button type="submit" class="btn btn-sm">保存</button>
         </form>
-        <form method="post" action="/manage/groups/{{.ID}}/delete" onsubmit="return confirm('删除分组不会删除博主和文章，确认删除？');">
+        <form method="post" action="/manage/groups/{{.ID}}/delete" data-confirm="删除分组不会删除站点和文章，确认删除？" data-confirm-title="删除分组？" data-confirm-ok="确认删除" data-confirm-danger="1">
           <button type="submit" class="btn btn-sm btn-danger">删除</button>
         </form>
       </div>
       {{else}}
-      <span class="muted" style="font-size:13px;">暂无分组，可创建后将博主归类。</span>
+      <span class="muted" style="font-size:13px;">暂无分组，可创建后将站点归类。</span>
       {{end}}
     </div>
   </div>
@@ -84,7 +84,7 @@
           <div style="display:flex; gap:6px; align-items:center;">
             <a class="btn btn-sm" href="/sites/{{.PublicID}}">查看文章</a>
             {{if eq .TotalArticleCount 0}}
-            <form method="post" action="/manage/sites/{{.ID}}/delete" onsubmit="return confirm('确认删除这个 0 篇内容的空站点？');">
+            <form method="post" action="/manage/sites/{{.ID}}/delete" data-confirm="确认删除这个 0 篇内容的空站点？" data-confirm-title="删除空站点？" data-confirm-ok="确认删除" data-confirm-danger="1">
               <button type="submit" class="btn btn-sm btn-danger">删除空站</button>
             </form>
             {{end}}
@@ -99,7 +99,7 @@
             <div class="nav-label" style="padding:0 0 3px;">归类方式</div>
             <select name="mode">
               <option value="adhoc" {{if eq .Mode "adhoc"}}selected{{end}}>零散单篇</option>
-              <option value="tracked" {{if eq .Mode "tracked"}}selected{{end}}>追踪博主</option>
+              <option value="tracked" {{if eq .Mode "tracked"}}selected{{end}}>追踪站点</option>
             </select>
           </div>
           <div>
@@ -123,11 +123,11 @@
             </label>
           </div>
           <div>
-            <div class="nav-label" style="padding:0 0 3px;">巡检周期(小时)</div>
+            <div class="nav-label" style="padding:0 0 3px;">巡检周期（小时）</div>
             <input type="number" name="watch_interval_hours" min="1" max="720" value="{{if gt .WatchIntervalHours 0}}{{.WatchIntervalHours}}{{else}}24{{end}}">
           </div>
           <div>
-            <div class="nav-label" style="padding:0 0 3px;">抓取间隔(ms)</div>
+            <div class="nav-label" style="padding:0 0 3px;">抓取间隔（ms）</div>
             <input type="number" name="rate_limit_ms" min="200" max="60000" step="1" value="{{if gt .Config.RateLimitMS 0}}{{.Config.RateLimitMS}}{{end}}" placeholder="默认 2000-4000">
           </div>
           <div>
@@ -155,8 +155,8 @@
               <input type="url" name="rss_url" placeholder="留空保持不变">
             </div>
             <label class="toggle-row" style="height:34px; font-size:12px;">
-              <input type="checkbox" name="trigger_sync" value="1">
-              <span>立即检查新文章</span>
+              <input type="checkbox" name="trigger_sync" value="1" checked>
+              <span>迁移后立即检查新文章</span>
             </label>
             <div>
               <button type="submit" class="btn btn-sm btn-primary">确认迁移</button>
@@ -196,7 +196,7 @@
           <a class="badge" href="/?collection_id={{.ID}}" title="查看该合集文章">{{.ArticleCount}} 篇</a>
           <button type="submit" class="btn btn-sm">保存</button>
         </form>
-        <form method="post" action="/manage/collections/{{.ID}}/delete" onsubmit="return confirm('删除合集不会删除文章，确认删除？');">
+        <form method="post" action="/manage/collections/{{.ID}}/delete" data-confirm="删除合集不会删除文章，确认删除？" data-confirm-title="删除专题合集？" data-confirm-ok="确认删除" data-confirm-danger="1">
           <button type="submit" class="btn btn-sm btn-danger">删除</button>
         </form>
       </div>
@@ -228,7 +228,7 @@
           <input type="text" name="to" value="{{.Name}}" placeholder="新标签名（同名合并）" required aria-label="重命名或合并标签 {{.Name}}">
           <button type="submit" class="btn btn-sm">重命名 / 合并</button>
         </form>
-        <form method="post" action="/manage/tags/delete" onsubmit="return confirm('确认从全部文章移除并删除标签「{{.Name}}」？');">
+        <form method="post" action="/manage/tags/delete" data-confirm="确认从全部文章移除并删除标签「{{.Name}}」？" data-confirm-title="删除标签？" data-confirm-ok="确认删除" data-confirm-danger="1">
           <input type="hidden" name="name" value="{{.Name}}">
           <button type="submit" class="btn btn-sm btn-icon btn-danger" title="删除标签 {{.Name}}" aria-label="删除标签 {{.Name}}">{{icon "trash"}}</button>
         </form>
@@ -248,8 +248,8 @@
         <div class="muted" style="font-size:12px; margin-top:2px;">新抓取与存量重扫时按优先级累加匹配全部启用规则；只做增量追加，不会删除你已手动添加的标签、合集或星标。</div>
       </div>
       <div style="display:flex; gap:8px; flex-wrap:wrap;">
-        <button type="button" id="organize-dryrun-btn" class="btn btn-sm">预览存量命中 (Dry-Run)</button>
-        <form method="post" action="/manage/organize/rescan" onsubmit="return confirm('确认按当前启用的自动归类规则增量处理全部正常文章？');">
+        <button type="button" id="organize-dryrun-btn" class="btn btn-sm">预览匹配结果</button>
+        <form method="post" action="/manage/organize/rescan" data-confirm="确认按当前启用的自动归类规则增量处理全部正常文章？" data-confirm-title="应用自动归类规则？" data-confirm-ok="确认应用">
           <button type="submit" class="btn btn-sm btn-primary">应用规则到存量文章</button>
         </form>
       </div>
@@ -268,7 +268,7 @@
           </div>
           <div style="display:flex; flex-wrap:wrap; gap:6px; margin-top:6px;">
             {{range .Conditions}}
-            <span class="rule-cond-pill">{{.Field}} {{.Operator}} {{.Value}}</span>
+            <span class="rule-cond-pill">{{ruleFieldLabel .Field}} {{ruleOpLabel .Operator}} {{.Value}}</span>
             {{end}}
           </div>
           <div style="display:flex; flex-wrap:wrap; gap:6px; margin-top:6px;">
@@ -287,7 +287,7 @@
           <form method="post" action="/manage/organize/rules/{{.ID}}/toggle">
             <button type="submit" class="btn btn-sm">{{if .Enabled}}停用{{else}}启用{{end}}</button>
           </form>
-          <form method="post" action="/manage/organize/rules/{{.ID}}/delete" onsubmit="return confirm('确认删除这条自动归类规则？');">
+          <form method="post" action="/manage/organize/rules/{{.ID}}/delete" data-confirm="确认删除这条自动归类规则？" data-confirm-title="删除规则？" data-confirm-ok="确认删除" data-confirm-danger="1">
             <button type="submit" class="btn btn-sm btn-danger">删除</button>
           </form>
         </div>
@@ -320,38 +320,38 @@
 
         <div class="rule-cond-grid">
           <select name="cond1_field">
-            <option value="title">标题 (title)</option>
-            <option value="url">链接 (url)</option>
-            <option value="body">正文 (body)</option>
-            <option value="excerpt">摘要 (excerpt)</option>
-            <option value="author">作者 (author)</option>
-            <option value="word_count">字数 (word_count)</option>
+            <option value="title">标题</option>
+            <option value="url">链接</option>
+            <option value="body">正文</option>
+            <option value="excerpt">摘要</option>
+            <option value="author">作者</option>
+            <option value="word_count">字数</option>
           </select>
           <select name="cond1_op">
-            <option value="contains">包含 (contains)</option>
-            <option value="regex">正则 (regex)</option>
-            <option value="prefix">前缀 (prefix)</option>
-            <option value="lt">小于 (lt)</option>
-            <option value="gt">大于 (gt)</option>
+            <option value="contains">包含</option>
+            <option value="regex">正则匹配</option>
+            <option value="prefix">开头是</option>
+            <option value="lt">小于</option>
+            <option value="gt">大于</option>
           </select>
           <input type="text" name="cond1_value" placeholder="条件 1 匹配值（必填）" required>
         </div>
 
         <div class="rule-cond-grid">
           <select name="cond2_field">
-            <option value="body">正文 (body)</option>
-            <option value="title">标题 (title)</option>
-            <option value="url">链接 (url)</option>
-            <option value="excerpt">摘要 (excerpt)</option>
-            <option value="author">作者 (author)</option>
-            <option value="word_count">字数 (word_count)</option>
+            <option value="body">正文</option>
+            <option value="title">标题</option>
+            <option value="url">链接</option>
+            <option value="excerpt">摘要</option>
+            <option value="author">作者</option>
+            <option value="word_count">字数</option>
           </select>
           <select name="cond2_op">
-            <option value="contains">包含 (contains)</option>
-            <option value="regex">正则 (regex)</option>
-            <option value="prefix">前缀 (prefix)</option>
-            <option value="lt">小于 (lt)</option>
-            <option value="gt">大于 (gt)</option>
+            <option value="contains">包含</option>
+            <option value="regex">正则匹配</option>
+            <option value="prefix">开头是</option>
+            <option value="lt">小于</option>
+            <option value="gt">大于</option>
           </select>
           <input type="text" name="cond2_value" placeholder="条件 2 匹配值（可选）">
         </div>
@@ -390,8 +390,8 @@
         <div class="muted" style="font-size:12px; margin-top:2px;">匹配规则的文章自动归入「不重要」清单；手动恢复或加星标的文章会被锁定，不再被规则或重抓覆盖。</div>
       </div>
       <div style="display:flex; gap:8px; flex-wrap:wrap;">
-        <button type="button" id="triage-dryrun-btn" class="btn btn-sm">预览存量命中 (Dry-Run)</button>
-        <form method="post" action="/manage/triage/rescan" onsubmit="return confirm('确认按当前启用规则重扫全部未手动锁定的存量文章？');">
+        <button type="button" id="triage-dryrun-btn" class="btn btn-sm">预览匹配结果</button>
+        <form method="post" action="/manage/triage/rescan" data-confirm="确认按当前启用规则重扫全部未手动锁定的存量文章？" data-confirm-title="应用分拣规则？" data-confirm-ok="确认应用">
           <button type="submit" class="btn btn-sm btn-primary">应用规则到存量文章</button>
         </form>
       </div>
@@ -411,7 +411,7 @@
           </div>
           <div style="display:flex; flex-wrap:wrap; gap:6px; margin-top:6px;">
             {{range .Conditions}}
-            <span class="rule-cond-pill">{{.Field}} {{.Operator}} {{.Value}}</span>
+            <span class="rule-cond-pill">{{ruleFieldLabel .Field}} {{ruleOpLabel .Operator}} {{.Value}}</span>
             {{end}}
           </div>
         </div>
@@ -420,7 +420,7 @@
             <button type="submit" class="btn btn-sm">{{if .Enabled}}停用{{else}}启用{{end}}</button>
           </form>
           {{if not .Builtin}}
-          <form method="post" action="/manage/triage/rules/{{.ID}}/delete" onsubmit="return confirm('确认删除这条自定义规则？');">
+          <form method="post" action="/manage/triage/rules/{{.ID}}/delete" data-confirm="确认删除这条自定义规则？" data-confirm-title="删除规则？" data-confirm-ok="确认删除" data-confirm-danger="1">
             <button type="submit" class="btn btn-sm btn-danger">删除</button>
           </form>
           {{end}}
@@ -462,38 +462,38 @@
 
         <div class="rule-cond-grid">
           <select name="cond1_field">
-            <option value="title">标题 (title)</option>
-            <option value="url">链接 (url)</option>
-            <option value="body">正文 (body)</option>
-            <option value="excerpt">摘要 (excerpt)</option>
-            <option value="author">作者 (author)</option>
-            <option value="word_count">字数 (word_count)</option>
+            <option value="title">标题</option>
+            <option value="url">链接</option>
+            <option value="body">正文</option>
+            <option value="excerpt">摘要</option>
+            <option value="author">作者</option>
+            <option value="word_count">字数</option>
           </select>
           <select name="cond1_op">
-            <option value="contains">包含 (contains)</option>
-            <option value="regex">正则 (regex)</option>
-            <option value="prefix">前缀 (prefix)</option>
-            <option value="lt">小于 (lt)</option>
-            <option value="gt">大于 (gt)</option>
+            <option value="contains">包含</option>
+            <option value="regex">正则匹配</option>
+            <option value="prefix">开头是</option>
+            <option value="lt">小于</option>
+            <option value="gt">大于</option>
           </select>
           <input type="text" name="cond1_value" placeholder="条件 1 匹配值（必填）" required>
         </div>
 
         <div class="rule-cond-grid">
           <select name="cond2_field">
-            <option value="body">正文 (body)</option>
-            <option value="title">标题 (title)</option>
-            <option value="url">链接 (url)</option>
-            <option value="excerpt">摘要 (excerpt)</option>
-            <option value="author">作者 (author)</option>
-            <option value="word_count">字数 (word_count)</option>
+            <option value="body">正文</option>
+            <option value="title">标题</option>
+            <option value="url">链接</option>
+            <option value="excerpt">摘要</option>
+            <option value="author">作者</option>
+            <option value="word_count">字数</option>
           </select>
           <select name="cond2_op">
-            <option value="contains">包含 (contains)</option>
-            <option value="regex">正则 (regex)</option>
-            <option value="prefix">前缀 (prefix)</option>
-            <option value="lt">小于 (lt)</option>
-            <option value="gt">大于 (gt)</option>
+            <option value="contains">包含</option>
+            <option value="regex">正则匹配</option>
+            <option value="prefix">开头是</option>
+            <option value="lt">小于</option>
+            <option value="gt">大于</option>
           </select>
           <input type="text" name="cond2_value" placeholder="条件 2 匹配值（可选）">
         </div>
@@ -537,7 +537,7 @@
             <button type="submit" class="btn btn-sm">{{if .Enabled}}停用{{else}}启用{{end}}</button>
           </form>
           {{if not .Builtin}}
-          <form method="post" action="/manage/adclean/rules/{{.ID}}/delete" onsubmit="return confirm('确认删除这条自定义广告净化规则？');">
+          <form method="post" action="/manage/adclean/rules/{{.ID}}/delete" data-confirm="确认删除这条自定义广告净化规则？" data-confirm-title="删除净化规则？" data-confirm-ok="确认删除" data-confirm-danger="1">
             <button type="submit" class="btn btn-sm btn-danger">删除</button>
           </form>
           {{end}}
@@ -556,8 +556,8 @@
         <div>
           <div class="nav-label" style="padding:0 0 3px;">匹配类型</div>
           <select name="match_type">
-            <option value="block_regex">短块正则 (block_regex)</option>
-            <option value="css">CSS 选择器 (css)</option>
+            <option value="block_regex">短块正则</option>
+            <option value="css">CSS 选择器</option>
           </select>
         </div>
         <div>
@@ -596,7 +596,7 @@
     <div class="card stats-kpi-card">
       <div class="nav-label" style="padding:0;">原站失联留存</div>
       <div class="stats-kpi-val" style="color:var(--rescue);">{{.Stats.OriginDeadCount}}</div>
-      <div class="muted" style="font-size:12px;">{{.Stats.TotalRevisions}} 版历史快照 · {{.Stats.TrackedSites}} 位追踪博主</div>
+      <div class="muted" style="font-size:12px;">{{.Stats.TotalRevisions}} 版历史快照 · {{.Stats.TrackedSites}} 个追踪站点</div>
     </div>
   </div>
 
@@ -612,7 +612,7 @@
         <strong>{{.Stats.PartialCount}}</strong>
       </div>
       <a class="stats-health-item stats-health-link" href="/?view=needs_manual">
-        <span class="badge badge-danger">异常待处理</span>
+        <span class="badge badge-danger">待处理异常</span>
         <strong>{{.Stats.NeedsManualCount}}</strong>
       </a>
       <a class="stats-health-item stats-health-link" href="/?view=origin_dead">
@@ -649,7 +649,7 @@
     </div>
 
     <div class="card">
-      <div class="nav-label" style="padding:0 0 10px;">主要追踪博主排行</div>
+      <div class="nav-label" style="padding:0 0 10px;">主要追踪站点排行</div>
       {{if .Stats.TopSites}}
       <div class="stats-site-list">
         {{range .Stats.TopSites}}
@@ -666,7 +666,7 @@
         {{end}}
       </div>
       {{else}}
-      <div class="muted" style="font-size:13px;">暂无追踪博主统计。</div>
+      <div class="muted" style="font-size:13px;">暂无追踪站点统计。</div>
       {{end}}
     </div>
   </div>

@@ -1,6 +1,6 @@
 {{define "content"}}
 <div class="topbar">
-  <h2 style="margin:0; font-size:18px;">配置备份 (WebDAV)</h2>
+  <h2 style="margin:0; font-size:18px;">备份与同步</h2>
   <span class="muted" style="font-size:12px;">用户数据与界面偏好分文件存储，导入/覆盖均不会删除已归档文章与媒体文件</span>
 </div>
 
@@ -11,6 +11,12 @@
 <div class="flash flash-err">{{.FlashError}}</div>
 {{end}}
 
+<nav class="manage-tabs" role="tablist" aria-label="备份与联动分类">
+  <button type="button" class="manage-tab active" data-backup-tab="sync" role="tab" aria-selected="true">备份与同步</button>
+  <button type="button" class="manage-tab" data-backup-tab="integrations" role="tab" aria-selected="false">外部联动</button>
+</nav>
+
+<section class="manage-tab-panel active" data-backup-panel="sync" role="tabpanel">
 <div class="card" style="margin-bottom:16px;">
   <h3 style="margin:0 0 8px; font-size:15px;">WebDAV 连接配置</h3>
   <p class="muted" style="margin:0 0 12px; font-size:13px;">
@@ -67,7 +73,7 @@
   <div class="card">
     <h3 style="margin:0 0 8px; font-size:15px;">① 用户数据备份（<code>yunge-user-data.json</code>）</h3>
     <p class="muted" style="margin:0 0 12px; font-size:13px;">
-      包含：博主分组、追踪站点与提取规则、抓取并发偏好与站点抓取间隔、巡检周期/更新监测开关、专题合集、分拣规则、广告净化全局开关与规则。不包含密码、API 密钥与文章正文。
+      包含：站点分组、追踪站点与提取规则、抓取并发偏好与站点抓取间隔、巡检周期/更新监测开关、专题合集、分拣规则、广告净化全局开关与规则。不包含密码、API 密钥与文章正文。
     </p>
     <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px;">
       <form method="post" action="/backup/webdav/export">
@@ -156,8 +162,10 @@
     <pre style="margin:8px 0 0; padding:10px; background:var(--surface-alt, #f6f8fa); border-radius:6px; overflow:auto; font-size:12px;"><code>{{.UIPrefsRaw}}</code></pre>
   </details>
 </div>
+</section>
 
-<div class="card" id="siyuan" style="margin-top:16px;">
+<section class="manage-tab-panel" data-backup-panel="integrations" role="tabpanel">
+<div class="card" id="siyuan">
   <h3 style="margin:0 0 8px; font-size:15px;">思源笔记联动配置</h3>
   <p class="muted" style="margin:0 0 12px; font-size:13px;">
     绑定文章的「思源笔记块 ID」后，可在文章页通过 <code>siyuan://blocks/&lt;id&gt;</code> 唤起思源，或主动拉取该块/文档内容到个人笔记；NAS 无法反连电脑端思源时，也可从思源侧调用 <code>POST /api/v1/articles/{id}/sync-note</code> 被动推送。API Token 不会回显或写入备份。
@@ -208,4 +216,5 @@
     <div>被动推送批注 API：<code>POST {{.PublicBaseURL}}/api/v1/articles/&lt;short_id&gt;/sync-note</code></div>
   </div>
 </div>
+</section>
 {{end}}

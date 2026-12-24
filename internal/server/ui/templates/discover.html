@@ -1,6 +1,6 @@
 {{define "content"}}
 <div class="topbar">
-  <h2 style="margin:0; font-size:18px;">整站历史发现（Dry-Run）</h2>
+  <h2 style="margin:0; font-size:18px;">整站历史发现（试运行预览）</h2>
 </div>
 
 {{if .Flash}}
@@ -12,7 +12,7 @@
 
 <div class="card">
   <p class="muted" style="margin:0 0 10px;">
-    用于批量收割博客主页（自动探测 Sitemap / 归档分页 / RSS）、专栏目录页或 <strong>GitHub 仓库</strong>。确认入队后会归入左侧「博主分组」并按年份时间轴展示；若只是收藏一篇文章，首页自动识别或直接保存单页即可，会归入「零散单篇」。
+    用于批量归档博客主页（自动探测 Sitemap / 归档分页 / RSS）、专栏目录页或 <strong>GitHub 仓库</strong>。确认入队后会归入左侧「站点分组」并按年份时间轴展示；若只是收藏一篇文章，首页自动识别或直接保存单页即可，会归入「零散单篇」。
   </p>
   <form method="post" action="/discover" style="display:flex; flex-direction:column; gap:8px;">
     <div style="display:flex; gap:8px;">
@@ -123,11 +123,11 @@
 
     <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:10px; margin-bottom:12px;">
       <div>
-        <div class="nav-label" style="padding:0 0 4px;">博主展示名称</div>
+        <div class="nav-label" style="padding:0 0 4px;">站点展示名称</div>
         <input type="text" name="title" value="{{.Batch.Site.Title}}">
       </div>
       <div>
-        <div class="nav-label" style="padding:0 0 4px;">归入博主分组</div>
+        <div class="nav-label" style="padding:0 0 4px;">归入站点分组</div>
         <select name="group_id">
           <option value="">不分组</option>
           {{range .Groups}}
@@ -168,7 +168,7 @@
       <div id="selector-preview-box" class="muted" style="margin-top:8px; font-size:12px; display:none; padding:8px 10px; background:var(--surface-alt); border-radius:6px;"></div>
     </details>
 
-    <button type="submit" class="btn btn-primary">确认并批量入队收割</button>
+    <button type="submit" class="btn btn-primary">确认并批量入队归档</button>
   </form>
 </div>
 {{end}}

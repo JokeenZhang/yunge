@@ -13,8 +13,9 @@
 {{if .NewTokenRaw}}
 <div class="flash flash-warn" style="word-break:break-all;">
   <strong>请立即复制你的新 API 密钥（仅展示一次）：</strong>
-  <div style="margin-top:6px;">
-    <code id="new-api-token" style="user-select:all; padding:4px 8px; background:var(--bg-subtle); border-radius:4px; display:inline-block;">{{.NewTokenRaw}}</code>
+  <div style="margin-top:6px; display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+    <code id="new-api-token" style="user-select:all; padding:4px 8px; background:var(--surface-alt); border-radius:4px; display:inline-block;">{{.NewTokenRaw}}</code>
+    <button type="button" class="btn btn-sm" data-copy-text="{{.NewTokenRaw}}" data-copy-label="已复制密钥">复制密钥</button>
   </div>
   <div class="muted" style="font-size:12px; margin-top:6px;">Chrome 剪藏扩展、MCP 与 REST API 请求均通过 <code>Authorization: Bearer &lt;密钥&gt;</code> 自动路由到你的独立归档库。</div>
 </div>
@@ -69,7 +70,7 @@
           <td>{{if .RevokedAt}}<span class="badge badge-muted">已吊销</span>{{else}}<span class="badge badge-ok">有效</span>{{end}}</td>
           <td>
             {{if not .RevokedAt}}
-            <form method="post" action="/account/tokens/{{.ID}}/revoke" onsubmit="return confirm('确认吊销该密钥？使用它的扩展或 MCP 将立即失去访问权限。');">
+            <form method="post" action="/account/tokens/{{.ID}}/revoke" data-confirm="确认吊销该密钥？使用它的扩展或 MCP 将立即失去访问权限。" data-confirm-title="吊销 API 密钥？" data-confirm-ok="确认吊销" data-confirm-danger="1">
               <button type="submit" class="btn btn-sm btn-danger">吊销</button>
             </form>
             {{end}}
