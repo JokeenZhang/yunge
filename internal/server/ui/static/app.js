@@ -1258,6 +1258,12 @@
           selPop.setAttribute("aria-hidden", "true");
           return;
         }
+        var tipPop = document.getElementById("ui-popover-tooltip");
+        if (tipPop && tipPop.classList.contains("is-open")) {
+          ev.preventDefault();
+          hideActivePopoverTooltip();
+          return;
+        }
         var drawerOpen = document.querySelector(".sidebar.drawer-open");
         if (drawerOpen) {
           ev.preventDefault();
@@ -1476,20 +1482,367 @@
     }
   }
 
-  function setupReadingProgress() {
-    var bar = document.getElementById("reading-progress");
-    if (!bar) {
+  var hideActivePopoverTooltip = function () {};
+
+  function setupPopoverTooltips() {
+    var tip = document.getElementById("ui-popover-tooltip");
+    if (!tip) {
       return;
     }
-    function update() {
-      var doc = document.documentElement;
-      var max = doc.scrollHeight - window.innerHeight;
-      var pct = max > 0 ? Math.min(100, Math.max(0, (window.scrollY / max) * 100)) : 0;
-      bar.style.width = pct.toFixed(1) + "%";
+    var activeAnchor = null;
+    var pinnedByClick = false;
+
+    function hide() {
+      activeAnchor = null;
+      pinnedByClick = false;
+      tip.classList.remove("is-open");
+      tip.setAttribute("aria-hidden", "true");
     }
-    window.addEventListener("scroll", update, { passive: true });
-    window.addEventListener("resize", update, { passive: true });
-    update();
+    hideActivePopoverTooltip = hide;
+
+    function positionFor(el) {
+      var rect = el.getBoundingClientRect();
+      var tipRect = tip.getBoundingClientRect();
+      var margin = 10;
+      var gap = 8;
+      var left = rect.left + (rect.width - tipRect.width) / 2;
+      if (left < margin) {
+        left = margin;
+      }
+      if (left + tipRect.width > window.innerWidth - margin) {
+        left = Math.max(margin, window.innerWidth - margin - tipRect.width);
+      }
+      var top = rect.bottom + gap;
+      if (top + tipRect.height > window.innerHeight - margin) {
+        top = rect.top - tipRect.height - gap;
+      }
+      if (top < margin) {
+        top = margin;
+      }
+      tip.style.left = Math.round(left) + "px";
+      tip.style.top = Math.round(top) + "px";
+    }
+
+    function show(el, pinned) {
+      var text = el.getAttribute("data-tooltip") || "";
+      if (!text) {
+        return;
+      }
+      activeAnchor = el;
+      pinnedByClick = Boolean(pinned);
+      tip.textContent = text;
+      tip.setAttribute("aria-hidden", "false");
+      tip.classList.add("is-open");
+      positionFor(el);
+    }
+
+    document.addEventListener("mouseenter", function (ev) {
+      var el = ev.target && ev.target.closest ? ev.target.closest("[data-tooltip]") : null;
+      if (!el) {
+        return;
+      }
+      show(el, false);
+    }, true);
+
+    document.addEventListener("mouseleave", function (ev) {
+      var el = ev.target && ev.target.closest ? ev.target.closest("[data-tooltip]") : null;
+      if (!el || ev.target !== el || el !== activeAnchor || pinnedByClick) {
+        return;
+      }
+      hide();
+    }, true);
+
+    document.addEventListener("focusin", function (ev) {
+      var el = ev.target && ev.target.closest ? ev.target.closest("[data-tooltip]") : null;
+      if (!el) {
+        return;
+      }
+      show(el, false);
+    });
+
+    document.addEventListener("focusout", function (ev) {
+      var el = ev.target && ev.target.closest ? ev.target.closest("[data-tooltip]") : null;
+      if (!el || el !== activeAnchor) {
+        return;
+      }
+      hide();
+    });
+
+    document.addEventListener("click", function (ev) {
+      var badge = ev.target && ev.target.closest ? ev.target.closest(".status-tip-badge[data-tooltip]") : null;
+      if (badge) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (activeAnchor === badge && pinnedByClick) {
+          hide();
+        } else {
+          show(badge, true);
+        }
+        return;
+      }
+      if (activeAnchor && !activeAnchor.contains(ev.target)) {
+        hide();
+      }
+    });
+
+    window.addEventListener("scroll", function () {
+      if (activeAnchor) {
+        hide();
+      }
+    }, { passive: true });
+    window.addEventListener("resize", function () {
+      if (activeAnchor) {
+        positionFor(activeAnchor);
+      }
+    }, { passive: true });
+  }
+
+  function setupReaderStickyHeader() {
+    var topbar = document.querySelector(".reader-topbar");
+    var titleEl = document.querySelector(".reader-article .reader-title");
+    var ctxEl = document.getElementById("reader-topbar-context");
+    if (!topbar || !titleEl || !ctxEl) {
+      return;
+    }
+    function setScrolled(scrolled) {
+      topbar.classList.toggle("is-scrolled", scrolled);
+      ctxEl.setAttribute("aria-hidden", scrolled ? "false" : "true");
+    }
+    if (typeof window.IntersectionObserver === "function") {
+      var observer = new IntersectionObserver(function (entries) {
+        if (!entries || entries.length === 0) {
+          return;
+        }
+        var entry = entries[0];
+        var scrolled = !entry.isIntersecting && entry.boundingClientRect.bottom <= 64;
+        setScrolled(scrolled);
+      }, {
+        root: null,
+        rootMargin: "-48px 0px 0px 0px",
+        threshold: 0
+      });
+      observer.observe(titleEl);
+      return;
+    }
+    function updateFallback() {
+      setScrolled(titleEl.getBoundingClientRect().bottom <= 48);
+    }
+    window.addEventListener("scroll", updateFallback, { passive: true });
+    window.addEventListener("resize", updateFallback, { passive: true });
+    updateFallback();
+  }
+
+  function getArticleLocalizeURL() {
+    var existing = document.querySelector(".js-localize-images-btn[data-localize-url]");
+    if (existing) {
+      return existing.getAttribute("data-localize-url") || "";
+    }
+    var ctxEl = document.getElementById("reader-context");
+    if (!ctxEl) {
+      return "";
+    }
+    var pubID = ctxEl.getAttribute("data-article-public-id") || ctxEl.getAttribute("data-article-id") || "";
+    return pubID ? "/articles/" + encodeURIComponent(pubID) + "/localize-images" : "";
+  }
+
+  function isSafeHTTPURL(raw) {
+    return /^https?:\/\//i.test(String(raw || "").trim());
+  }
+
+  function markBrokenReaderImage(img) {
+    if (!img || img.dataset.brokenHandled === "1") {
+      return;
+    }
+    img.dataset.brokenHandled = "1";
+    img.classList.add("is-broken-img");
+
+    var src = (img.getAttribute("src") || "").trim();
+    var alt = (img.getAttribute("alt") || "").trim();
+    var isExt = img.getAttribute("data-ext-img") === "1" && isSafeHTTPURL(src);
+
+    var box = document.createElement("div");
+    box.className = "broken-img-fallback";
+    box.setAttribute("role", "note");
+
+    var title = document.createElement("div");
+    title.className = "broken-img-title";
+    if (isExt) {
+      title.textContent = alt ? "外链图片加载失败：" + alt : "外链图片加载失败";
+    } else {
+      title.textContent = alt ? "本地图片缺失：" + alt : "本地图片缺失，可尝试重新抓取文章";
+    }
+    box.appendChild(title);
+
+    if (isExt) {
+      var actions = document.createElement("div");
+      actions.className = "broken-img-actions";
+
+      var viewLink = document.createElement("a");
+      viewLink.className = "btn btn-sm";
+      viewLink.href = src;
+      viewLink.target = "_blank";
+      viewLink.rel = "noopener noreferrer";
+      viewLink.textContent = "查看原图";
+      actions.appendChild(viewLink);
+
+      var localizeURL = getArticleLocalizeURL();
+      if (localizeURL) {
+        var locBtn = document.createElement("button");
+        locBtn.type = "button";
+        locBtn.className = "btn btn-sm btn-primary js-localize-images-btn";
+        locBtn.setAttribute("data-localize-url", localizeURL);
+        locBtn.textContent = "本地化外链图片";
+        actions.appendChild(locBtn);
+      }
+      box.appendChild(actions);
+    }
+
+    if (img.parentNode) {
+      img.parentNode.insertBefore(box, img.nextSibling);
+    }
+  }
+
+  function setupReaderBrokenImages() {
+    var bodyEl = document.querySelector("#mode-md-panel .reader-body");
+    if (!bodyEl) {
+      return;
+    }
+    var imgs = Array.from(bodyEl.querySelectorAll("img"));
+    imgs.forEach(function (img) {
+      img.addEventListener("error", function () {
+        markBrokenReaderImage(img);
+      });
+      if (img.complete && img.naturalWidth === 0) {
+        markBrokenReaderImage(img);
+      }
+    });
+  }
+
+  function renderLocalizeBanner(data) {
+    var banner = document.getElementById("localize-result-banner");
+    if (!banner) {
+      return;
+    }
+    while (banner.firstChild) {
+      banner.removeChild(banner.firstChild);
+    }
+    banner.hidden = false;
+    banner.classList.remove("flash-err", "flash-warn");
+    if (data.failed_count > 0) {
+      banner.classList.add(data.localized_count > 0 ? "flash-warn" : "flash-err");
+    }
+
+    var head = document.createElement("div");
+    head.className = "localize-result-head";
+    var summary = document.createElement("span");
+    summary.textContent = data.message || "外链图片处理完成";
+    head.appendChild(summary);
+
+    var btns = document.createElement("span");
+    btns.className = "broken-img-actions";
+    if (data.localized_count > 0) {
+      var refreshBtn = document.createElement("button");
+      refreshBtn.type = "button";
+      refreshBtn.className = "btn btn-sm btn-primary";
+      refreshBtn.textContent = "刷新查看已本地化图片";
+      refreshBtn.addEventListener("click", function () {
+        location.reload();
+      });
+      btns.appendChild(refreshBtn);
+    }
+    var closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "btn btn-sm";
+    closeBtn.textContent = "关闭";
+    closeBtn.addEventListener("click", function () {
+      banner.hidden = true;
+    });
+    btns.appendChild(closeBtn);
+    head.appendChild(btns);
+    banner.appendChild(head);
+
+    if (Array.isArray(data.failures) && data.failures.length > 0) {
+      var list = document.createElement("ul");
+      list.className = "localize-failure-list";
+      data.failures.forEach(function (f) {
+        var li = document.createElement("li");
+        li.textContent = (f.reason || "下载失败") + " — " + (f.url || "");
+        list.appendChild(li);
+      });
+      banner.appendChild(list);
+    }
+  }
+
+  function setupLocalizeExternalImages() {
+    var running = false;
+    document.addEventListener("click", function (ev) {
+      var btn = ev.target && ev.target.closest ? ev.target.closest(".js-localize-images-btn") : null;
+      if (!btn || running) {
+        return;
+      }
+      var url = btn.getAttribute("data-localize-url") || "";
+      if (!url) {
+        return;
+      }
+      ev.preventDefault();
+      running = true;
+
+      var allBtns = Array.from(document.querySelectorAll(".js-localize-images-btn"));
+      allBtns.forEach(function (b) {
+        setButtonLoading(b, "正在本地化…");
+      });
+
+      fetch(url, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "Accept": "application/json",
+          "X-Requested-With": "fetch"
+        }
+      })
+        .then(function (r) {
+          var ct = r.headers.get("content-type") || "";
+          if (ct.indexOf("application/json") === -1) {
+            return { ok: false, data: { error: r.redirected ? "登录已过期，请刷新页面后重试" : ("服务返回异常响应（HTTP " + r.status + "）") } };
+          }
+          return r.json().then(function (data) {
+            return { ok: r.ok, data: data };
+          });
+        })
+        .then(function (res) {
+          if (!res.ok || !res.data || res.data.ok === false) {
+            var errMsg = (res.data && res.data.error) || "本地化外链图片失败，请稍后重试";
+            showToast(errMsg, { type: "error" });
+            allBtns.forEach(function (b) { resetButtonLoading(b); });
+            return;
+          }
+          var d = res.data;
+          if (d.total_external === 0) {
+            showToast(d.message || "本文已无需要本地化的外链图片", { type: "info" });
+            if (d.archive_status === "archived") {
+              setTimeout(function () { location.reload(); }, 500);
+            } else {
+              allBtns.forEach(function (b) { resetButtonLoading(b); });
+            }
+            return;
+          }
+          if (d.failed_count === 0) {
+            showToast(d.message || "全部外链图片已本地化", { type: "success" });
+            setTimeout(function () { location.reload(); }, 600);
+            return;
+          }
+          showToast(d.message || "部分外链图片本地化失败", { type: "warn" });
+          renderLocalizeBanner(d);
+          allBtns.forEach(function (b) { resetButtonLoading(b); });
+        })
+        .catch(function () {
+          showToast("网络异常，本地化外链图片失败", { type: "error" });
+          allBtns.forEach(function (b) { resetButtonLoading(b); });
+        })
+        .finally(function () {
+          running = false;
+        });
+    });
   }
 
   function setupTOCScrollSpy() {
@@ -2191,7 +2544,10 @@
     setupMobileDrawer();
     setupKeyboardShortcuts();
     setupCodeCopy();
-    setupReadingProgress();
+    setupPopoverTooltips();
+    setupReaderStickyHeader();
+    setupReaderBrokenImages();
+    setupLocalizeExternalImages();
     setupTOCScrollSpy();
     setupFontSizeControl();
     setupListViewSwitch();

@@ -91,6 +91,7 @@ type ArticleMeta struct {
 	Collections   []string                `json:"collections,omitempty"`
 	Highlights    []meta.ArticleHighlight `json:"highlights,omitempty"`
 	ArchiveStatus string      `json:"archive_status"`
+	ArchiveDetail string      `json:"archive_detail,omitempty"`
 	CaptureEngine string      `json:"capture_engine"`
 	IngestSource  string      `json:"ingest_source"`
 	OriginStatus  string      `json:"origin_status"`
@@ -412,6 +413,7 @@ func SyncArticleMeta(vaultDir string, a meta.Article) error {
 	am.Collections = a.CollectionNames
 	am.Highlights = CleanHighlightsForMeta(a.Highlights)
 	am.ArchiveStatus = a.ArchiveStatus
+	am.ArchiveDetail = a.ArchiveDetail
 	am.OriginStatus = a.OriginStatus
 	am.RevisionCount = a.RevisionCount
 	am.LastChangedAt = a.LastChangedAt

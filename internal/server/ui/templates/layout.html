@@ -462,6 +462,7 @@
     </div>
   </div>
 
+  <div id="ui-popover-tooltip" class="ui-popover-tooltip" role="tooltip" aria-hidden="true"></div>
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
   <script src="/static/app.js?v={{assetVersion}}"></script>
 </body>
@@ -476,9 +477,9 @@
 <span class="badge badge-note" title="含划词摘录">{{icon "sparkles"}}<span>{{.HighlightCount}} 摘录</span></span>
 {{end}}
 {{if eq .ArchiveStatus "partial"}}
-<span class="badge badge-warn" title="{{archiveDesc .ArchiveStatus}}">{{archiveLabel .ArchiveStatus}}</span>
+<span class="badge badge-warn status-tip-badge" tabindex="0" data-tooltip="{{archiveTooltip .ArchiveStatus .ArchiveDetail}}">{{archiveLabel .ArchiveStatus}}</span>
 {{else if or (eq .ArchiveStatus "needs_manual") (eq .ArchiveStatus "failed")}}
-<span class="badge badge-danger" title="{{archiveDesc .ArchiveStatus}}">{{archiveLabel .ArchiveStatus}}</span>
+<span class="badge badge-danger status-tip-badge" tabindex="0" data-tooltip="{{archiveTooltip .ArchiveStatus .ArchiveDetail}}">{{archiveLabel .ArchiveStatus}}</span>
 {{end}}
 {{if or (eq .OriginStatus "dead_404") (eq .OriginStatus "dead_dns")}}
 <span class="badge badge-rescue" title="原站已不可访问，本地已完整留存">{{icon "shield"}}<span>原站失联·本地留存</span></span>

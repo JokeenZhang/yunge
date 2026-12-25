@@ -280,12 +280,12 @@ func (d *DB) ForceUpsertSite(ctx context.Context, s Site) error {
 
 // articleSelectColumns defines the shared SELECT projection for scanArticleRow / scanArticleRows.
 const articleSelectColumns = `
-	a.id, a.short_id, a.site_id, s.site_key, s.host, s.title,
+	a.id, a.short_id, a.site_id, s.site_key, s.host, s.title, s.short_id,
 	a.original_url, a.canonical_url, a.url_hash, a.title, a.author, a.excerpt,
 	COALESCE(a.published_at, ''), a.word_count, a.is_starred, a.read_status,
 	a.triage_status, a.triage_reason, a.triage_source,
 	a.user_note, a.siyuan_block_id,
-	a.archive_status, a.capture_engine, a.ingest_source, a.origin_status,
+	a.archive_status, a.archive_detail, a.capture_engine, a.ingest_source, a.origin_status,
 	COALESCE(a.origin_last_checked_at, ''), a.storage_tier, a.vault_rel_path,
 	a.content_sha256, a.total_size_bytes, a.fts_indexed,
 	a.revision_count, COALESCE(a.last_changed_at, ''),
@@ -801,14 +801,14 @@ func (d *DB) UpsertArticle(ctx context.Context, a Article) (Article, error) {
 			id, short_id, site_id, original_url, canonical_url, url_hash, title, author, excerpt,
 			published_at, word_count, is_starred, read_status,
 			triage_status, triage_reason, triage_source,
-			user_note, siyuan_block_id, archive_status,
+			user_note, siyuan_block_id, archive_status, archive_detail,
 			capture_engine, ingest_source, origin_status, origin_last_checked_at,
 			storage_tier, vault_rel_path, content_sha256, total_size_bytes,
 			fts_indexed, revision_count, last_changed_at,
 			watch_enabled, watch_etag, watch_last_modified, watch_last_checked_at,
 			ad_clean_enabled, source_host, is_new_origin,
 			archived_at, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(url_hash) DO UPDATE SET
 			short_id = CASE WHEN articles.short_id != '' THEN articles.short_id ELSE excluded.short_id END,
 			title = excluded.title,
@@ -821,6 +821,7 @@ func (d *DB) UpsertArticle(ctx context.Context, a Article) (Article, error) {
 			triage_source = CASE WHEN articles.triage_source = 'manual' THEN articles.triage_source ELSE excluded.triage_source END,
 			siyuan_block_id = CASE WHEN articles.siyuan_block_id != '' THEN articles.siyuan_block_id ELSE excluded.siyuan_block_id END,
 			archive_status = excluded.archive_status,
+			archive_detail = excluded.archive_detail,
 			capture_engine = excluded.capture_engine,
 			origin_status = excluded.origin_status,
 			origin_last_checked_at = COALESCE(excluded.origin_last_checked_at, articles.origin_last_checked_at),
@@ -841,7 +842,7 @@ func (d *DB) UpsertArticle(ctx context.Context, a Article) (Article, error) {
 		nullIfEmpty(a.PublishedAt), a.WordCount, boolToInt(a.IsStarred), a.ReadStatus,
 		a.TriageStatus, a.TriageReason, a.TriageSource,
 		a.UserNote, strings.TrimSpace(a.SiYuanBlockID),
-		a.ArchiveStatus, a.CaptureEngine, a.IngestSource, a.OriginStatus, nullIfEmpty(a.OriginLastCheckedAt),
+		a.ArchiveStatus, strings.TrimSpace(a.ArchiveDetail), a.CaptureEngine, a.IngestSource, a.OriginStatus, nullIfEmpty(a.OriginLastCheckedAt),
 		a.StorageTier, a.VaultRelPath, a.ContentSHA256, a.TotalSizeBytes,
 		boolToInt(a.FTSIndexed), a.RevisionCount, nullIfEmpty(a.LastChangedAt),
 		boolToInt(a.WatchEnabled), a.WatchETag, a.WatchLastModified, nullIfEmpty(a.WatchLastCheckedAt),
@@ -1433,12 +1434,12 @@ func (d *DB) ListArticles(ctx context.Context, f ArticleFilter) (ArticleListPage
 			var starredInt, ftsInt, watchInt, adCleanInt, newOriginInt int
 			var sortTime string
 			if err := rows.Scan(
-				&a.ID, &a.ShortID, &a.SiteID, &a.SiteKey, &a.SiteHost, &a.SiteTitle,
+				&a.ID, &a.ShortID, &a.SiteID, &a.SiteKey, &a.SiteHost, &a.SiteTitle, &a.SiteShortID,
 				&a.OriginalURL, &a.CanonicalURL, &a.URLHash, &a.Title, &a.Author, &a.Excerpt,
 				&a.PublishedAt, &a.WordCount, &starredInt, &a.ReadStatus,
 				&a.TriageStatus, &a.TriageReason, &a.TriageSource,
 				&a.UserNote, &a.SiYuanBlockID,
-				&a.ArchiveStatus, &a.CaptureEngine, &a.IngestSource, &a.OriginStatus,
+				&a.ArchiveStatus, &a.ArchiveDetail, &a.CaptureEngine, &a.IngestSource, &a.OriginStatus,
 				&a.OriginLastCheckedAt, &a.StorageTier, &a.VaultRelPath,
 				&a.ContentSHA256, &a.TotalSizeBytes, &ftsInt,
 				&a.RevisionCount, &a.LastChangedAt,
@@ -1496,12 +1497,12 @@ func (d *DB) ListArticles(ctx context.Context, f ArticleFilter) (ArticleListPage
 		var starredInt, ftsInt, watchInt, adCleanInt, newOriginInt int
 		var sortTime string
 		err := rows.Scan(
-			&a.ID, &a.ShortID, &a.SiteID, &a.SiteKey, &a.SiteHost, &a.SiteTitle,
+			&a.ID, &a.ShortID, &a.SiteID, &a.SiteKey, &a.SiteHost, &a.SiteTitle, &a.SiteShortID,
 			&a.OriginalURL, &a.CanonicalURL, &a.URLHash, &a.Title, &a.Author, &a.Excerpt,
 			&a.PublishedAt, &a.WordCount, &starredInt, &a.ReadStatus,
 			&a.TriageStatus, &a.TriageReason, &a.TriageSource,
 			&a.UserNote, &a.SiYuanBlockID,
-			&a.ArchiveStatus, &a.CaptureEngine, &a.IngestSource, &a.OriginStatus,
+			&a.ArchiveStatus, &a.ArchiveDetail, &a.CaptureEngine, &a.IngestSource, &a.OriginStatus,
 			&a.OriginLastCheckedAt, &a.StorageTier, &a.VaultRelPath,
 			&a.ContentSHA256, &a.TotalSizeBytes, &ftsInt,
 			&a.RevisionCount, &a.LastChangedAt,
@@ -2896,12 +2897,12 @@ func scanArticleRow(row *sql.Row) (Article, error) {
 	var a Article
 	var starredInt, ftsInt, watchInt, adCleanInt, newOriginInt int
 	err := row.Scan(
-		&a.ID, &a.ShortID, &a.SiteID, &a.SiteKey, &a.SiteHost, &a.SiteTitle,
+		&a.ID, &a.ShortID, &a.SiteID, &a.SiteKey, &a.SiteHost, &a.SiteTitle, &a.SiteShortID,
 		&a.OriginalURL, &a.CanonicalURL, &a.URLHash, &a.Title, &a.Author, &a.Excerpt,
 		&a.PublishedAt, &a.WordCount, &starredInt, &a.ReadStatus,
 		&a.TriageStatus, &a.TriageReason, &a.TriageSource,
 		&a.UserNote, &a.SiYuanBlockID,
-		&a.ArchiveStatus, &a.CaptureEngine, &a.IngestSource, &a.OriginStatus,
+		&a.ArchiveStatus, &a.ArchiveDetail, &a.CaptureEngine, &a.IngestSource, &a.OriginStatus,
 		&a.OriginLastCheckedAt, &a.StorageTier, &a.VaultRelPath,
 		&a.ContentSHA256, &a.TotalSizeBytes, &ftsInt,
 		&a.RevisionCount, &a.LastChangedAt,
@@ -2927,12 +2928,12 @@ func scanArticleRows(rows *sql.Rows) (Article, error) {
 	var a Article
 	var starredInt, ftsInt, watchInt, adCleanInt, newOriginInt int
 	err := rows.Scan(
-		&a.ID, &a.ShortID, &a.SiteID, &a.SiteKey, &a.SiteHost, &a.SiteTitle,
+		&a.ID, &a.ShortID, &a.SiteID, &a.SiteKey, &a.SiteHost, &a.SiteTitle, &a.SiteShortID,
 		&a.OriginalURL, &a.CanonicalURL, &a.URLHash, &a.Title, &a.Author, &a.Excerpt,
 		&a.PublishedAt, &a.WordCount, &starredInt, &a.ReadStatus,
 		&a.TriageStatus, &a.TriageReason, &a.TriageSource,
 		&a.UserNote, &a.SiYuanBlockID,
-		&a.ArchiveStatus, &a.CaptureEngine, &a.IngestSource, &a.OriginStatus,
+		&a.ArchiveStatus, &a.ArchiveDetail, &a.CaptureEngine, &a.IngestSource, &a.OriginStatus,
 		&a.OriginLastCheckedAt, &a.StorageTier, &a.VaultRelPath,
 		&a.ContentSHA256, &a.TotalSizeBytes, &ftsInt,
 		&a.RevisionCount, &a.LastChangedAt,

@@ -1,5 +1,4 @@
 {{define "content"}}
-<div id="reading-progress" class="reading-progress" aria-hidden="true"></div>
 <div
   id="reader-context"
   data-article-id="{{.Article.ID}}"
@@ -16,15 +15,22 @@
 {{end}}
 
 <div class="topbar reader-topbar">
-  <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+  <div class="reader-topbar-left">
     <a class="btn btn-sm btn-icon" id="reader-back-btn" href="{{.FallbackBackURL}}" data-back-fallback="{{.FallbackBackURL}}" title="返回" aria-label="返回">{{icon "arrow-left"}}</a>
     <button type="button" id="reader-sidebar-toggle" class="btn btn-sm btn-icon" title="收起左侧导航 ([)" aria-label="收起或展开左侧导航" aria-pressed="false">{{icon "sidebar"}}</button>
     <div class="seg-group">
-      <button type="button" id="mode-md-btn" class="btn btn-sm active">纯净图文</button>
-      <button type="button" id="mode-clean-btn" class="btn btn-sm">语义原貌</button>
+      <button type="button" id="mode-md-btn" class="btn btn-sm active" data-tooltip="统一 Markdown 排版，支持主题、字号、划词摘录与广告净化">纯净图文</button>
+      <button type="button" id="mode-clean-btn" class="btn btn-sm" data-tooltip="在隔离沙盒中保留清洗后的原始 HTML 结构，适合核对复杂表格与原排版">语义原貌</button>
     </div>
   </div>
-  <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+  <div class="reader-topbar-context" id="reader-topbar-context" aria-hidden="true">
+    <div class="reader-topbar-title">{{.Article.Title}}</div>
+    <div class="reader-topbar-meta">
+      <a class="meta-link" href="/sites/{{.Article.SitePublicID}}">{{.Article.SiteDisplayName}}</a>
+      {{if .Article.Author}}<span aria-hidden="true">·</span><a class="meta-link" href="/sites/{{.Article.SitePublicID}}">{{.Article.Author}}</a>{{end}}
+    </div>
+  </div>
+  <div class="reader-topbar-right">
     <details class="dropdown reader-aa-dropdown">
       <summary class="btn btn-sm btn-icon reader-aa-btn" title="排版与阅读选项" aria-label="排版与阅读选项">Aa</summary>
       <div class="dropdown-menu reader-aa-menu">
@@ -101,7 +107,7 @@
     <details class="dropdown">
       <summary class="btn btn-sm btn-icon" title="更多操作" aria-label="更多操作">{{icon "more"}}</summary>
       <div class="dropdown-menu">
-        <a class="dropdown-item" href="{{.Article.OriginalURL}}" target="_blank" rel="noopener noreferrer">打开原站 ↗</a>
+        <a class="dropdown-item" href="{{.Article.OriginalURL}}" target="_blank" rel="noopener noreferrer">打开原站</a>
         <button type="button" class="dropdown-item" data-copy-text="{{.PublicArticleURL}}" data-copy-label="已复制短链">复制归档短链</button>
         <button type="button" class="dropdown-item" data-copy-text="[{{.Article.Title}}]({{.PublicArticleURL}})" data-copy-label="已复制 Markdown 引用">复制 Markdown 引用</button>
         <button type="button" class="dropdown-item" data-copy-text="[芸阁归档：{{.Article.Title}}]({{.PublicGoURL}})" data-copy-label="已复制思源外链">复制思源/Linkding 外链</button>
@@ -122,6 +128,9 @@
         <form method="post" action="/articles/{{.Article.PublicID}}/recapture">
           <button type="submit" class="dropdown-item">重新抓取</button>
         </form>
+        {{if or (gt .ExternalImageCount 0) (eq .Article.ArchiveStatus "partial")}}
+        <button type="button" class="dropdown-item js-localize-images-btn" data-localize-url="/articles/{{.Article.PublicID}}/localize-images">本地化外链图片</button>
+        {{end}}
         {{if .RendererEnabled}}
         <form method="post" action="/articles/{{.Article.PublicID}}/recapture">
           <input type="hidden" name="engine" value="browser">
@@ -140,24 +149,22 @@
 <div class="reader-grid">
   <div>
     <div id="mode-md-panel" class="reader-article">
-      <h1 class="reader-title">
-        {{if .Article.OriginalURL}}
-        <a class="reader-title-link" href="{{.Article.OriginalURL}}" target="_blank" rel="noopener noreferrer" title="打开原文">{{.Article.Title}}<span class="reader-title-ext" aria-hidden="true">↗</span></a>
-        {{else}}
-        {{.Article.Title}}
-        {{end}}
-      </h1>
+      <h1 class="reader-title">{{.Article.Title}}</h1>
       <div class="meta-row" style="margin-bottom:18px; padding-bottom:14px; border-bottom:1px solid var(--border);">
-        <span>{{.Article.SiteHost}}</span>
-        {{if .Article.Author}}<a class="meta-link" href="/?author={{.Article.Author | urlquery}}" title="查看该作者全部文章">作者：{{.Article.Author}}</a>{{end}}
+        <a class="meta-link" href="/sites/{{.Article.SitePublicID}}" title="前往站点主页">{{.Article.SiteDisplayName}}</a>
+        {{if .Article.Author}}<a class="meta-link" href="/sites/{{.Article.SitePublicID}}" title="前往站点主页">作者：{{.Article.Author}}</a>{{end}}
         {{if .Article.PublishedAt}}<span>发布：{{shortDate .Article.PublishedAt}}</span>{{end}}
         <span>{{.Article.WordCount}} 字 · 约 {{.EstimatedMinutes}} 分钟</span>
-        {{if ne .Article.ArchiveStatus "archived"}}
-        <span class="badge" title="{{archiveDesc .Article.ArchiveStatus}}">{{archiveLabel .Article.ArchiveStatus}}</span>
+        {{if eq .Article.ArchiveStatus "partial"}}
+        <span class="badge badge-warn status-tip-badge" tabindex="0" data-tooltip="{{archiveTooltip .Article.ArchiveStatus .Article.ArchiveDetail}}">{{archiveLabel .Article.ArchiveStatus}}</span>
+        {{else if or (eq .Article.ArchiveStatus "needs_manual") (eq .Article.ArchiveStatus "failed")}}
+        <span class="badge badge-danger status-tip-badge" tabindex="0" data-tooltip="{{archiveTooltip .Article.ArchiveStatus .Article.ArchiveDetail}}">{{archiveLabel .Article.ArchiveStatus}}</span>
+        {{else if ne .Article.ArchiveStatus "archived"}}
+        <span class="badge status-tip-badge" tabindex="0" data-tooltip="{{archiveTooltip .Article.ArchiveStatus .Article.ArchiveDetail}}">{{archiveLabel .Article.ArchiveStatus}}</span>
         {{end}}
         {{if or (eq .Article.OriginStatus "dead_404") (eq .Article.OriginStatus "dead_dns")}}
         <span class="badge badge-rescue">{{originLabel .Article.OriginStatus}}</span>
-        {{else if ne .Article.OriginStatus "unknown"}}
+        {{else if eq .Article.OriginStatus "redirected"}}
         <span class="badge">{{originLabel .Article.OriginStatus}}</span>
         {{end}}
         {{if .Article.IsNewOrigin}}
@@ -179,7 +186,12 @@
           <button type="submit" class="btn btn-sm" style="padding:1px 8px; font-size:11.5px;">显示原文</button>
         </form>
         {{end}}
+        {{if or (gt .ExternalImageCount 0) (eq .Article.ArchiveStatus "partial")}}
+        <button type="button" class="btn btn-sm js-localize-images-btn" data-localize-url="/articles/{{.Article.PublicID}}/localize-images">本地化外链图片{{if gt .ExternalImageCount 0}}（{{.ExternalImageCount}}）{{end}}</button>
+        {{end}}
       </div>
+
+      <div id="localize-result-banner" class="flash localize-result-banner" role="status" aria-live="polite" hidden></div>
 
       {{if or (eq .Article.OriginStatus "dead_404") (eq .Article.OriginStatus "dead_dns")}}
       <div class="rescue-banner" role="note">

@@ -467,4 +467,11 @@ CREATE TABLE IF NOT EXISTS user_queue_prefs (
 );
 `,
 	},
+	{
+		version: 19,
+		sql: `
+-- Human-readable reason explaining partial or needs_manual archive_status.
+ALTER TABLE articles ADD COLUMN archive_detail TEXT NOT NULL DEFAULT '';
+`,
+	},
 }

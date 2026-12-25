@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/yunge-org/yunge/internal/capture"
 	"github.com/yunge-org/yunge/internal/db/meta"
@@ -820,5 +821,91 @@ func TestCommitValidatesAndPersistsRateLimitMS(t *testing.T) {
 	reloaded, err := metaDB.GetSite(ctx, site.ID)
 	if err != nil || reloaded.Config.RateLimitMS != 1500 {
 		t.Fatalf("expected persisted rate_limit_ms=1500, got %+v err=%v", reloaded.Config, err)
+	}
+}
+
+func TestDiscoverSitemapTimeoutDoesNotStarveEntry(t *testing.T) {
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/robots.txt":
+			_, _ = w.Write([]byte("Sitemap: " + srvURL + "/sitemap.xml\n"))
+		case "/sitemap.xml":
+			// Exceed the short client timeout to verify Tier 1 does not starve entry-page discovery.
+			select {
+			case <-r.Context().Done():
+			case <-time.After(2 * time.Second):
+			}
+		case "/":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><head><title>Fast Entry Blog</title></head><body><main><a href="/posts/hello">Hello</a><a href="/posts/world">World</a></main></body></html>`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	dir := t.TempDir()
+	metaDB, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+
+	eng := NewEngine(metaDB, nil, queue.NewScheduler(metaDB), filepath.Join(dir, "vault"), "YungeTest/1.0", nil)
+	eng.SetPageDelay(0)
+	c := srv.Client()
+	c.Timeout = 150 * time.Millisecond
+	eng.SetHTTPClient(c)
+
+	view, err := eng.Discover(context.Background(), srv.URL+"/")
+	if err != nil {
+		t.Fatalf("discover failed when sitemap timed out: %v", err)
+	}
+	if view.PendingTotal < 2 {
+		t.Fatalf("expected at least 2 candidates from entry/archive fallback, got %d", view.PendingTotal)
+	}
+}
+
+func TestDiscoverEntryTimeoutFallsBackToArchives(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			select {
+			case <-r.Context().Done():
+			case <-time.After(2 * time.Second):
+			}
+		case "/archives/":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><head><title>归档 | TonyBai Test</title></head><body><main><a href="/2026/01/post-a/">Post A</a><a href="/2026/02/post-b/">Post B</a></main></body></html>`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	metaDB, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+
+	eng := NewEngine(metaDB, nil, queue.NewScheduler(metaDB), filepath.Join(dir, "vault"), "YungeTest/1.0", nil)
+	eng.SetPageDelay(0)
+	c := srv.Client()
+	c.Timeout = 150 * time.Millisecond
+	eng.SetHTTPClient(c)
+
+	view, err := eng.Discover(context.Background(), srv.URL+"/")
+	if err != nil {
+		t.Fatalf("expected fallback to /archives/ when entry timed out, got err: %v", err)
+	}
+	if view.PendingTotal < 2 {
+		t.Fatalf("expected >= 2 candidates from /archives/, got %d", view.PendingTotal)
+	}
+	if view.Site.Title != "TonyBai Test" {
+		t.Fatalf("expected stripped title 'TonyBai Test', got %q", view.Site.Title)
 	}
 }

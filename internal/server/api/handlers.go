@@ -516,6 +516,34 @@ func (h *Handler) RecaptureArticle(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, job)
 }
 
+// LocalizeArticleImages handles POST /api/v1/articles/{id}/localize-images.
+func (h *Handler) LocalizeArticleImages(w http.ResponseWriter, r *http.Request) {
+	if h.pipeline == nil {
+		writeError(w, http.StatusServiceUnavailable, "capture pipeline unavailable")
+		return
+	}
+	res, err := h.pipeline.LocalizeExternalImages(r.Context(), r.PathValue("id"))
+	if errors.Is(err, meta.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "article not found")
+		return
+	}
+	if err != nil {
+		h.logger.Error("api localize article images failed", "article_id", r.PathValue("id"), "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to localize external images")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"article_id":      res.Article.ID,
+		"total_external":  res.TotalExternal,
+		"localized_count": res.LocalizedCount,
+		"failed_count":    res.FailedCount,
+		"failures":        res.Failures,
+		"archive_status":  res.Article.ArchiveStatus,
+		"archive_detail":  res.Article.ArchiveDetail,
+		"promoted_to_hot": res.PromotedToHot,
+	})
+}
+
 // CheckArticleOrigin handles POST /api/v1/articles/{id}/check-origin.
 func (h *Handler) CheckArticleOrigin(w http.ResponseWriter, r *http.Request) {
 	art, err := h.metaDB.GetArticle(r.Context(), r.PathValue("id"))

@@ -1269,3 +1269,79 @@ func TestCaptureAutoOrganizesTagsCollectionAndStar(t *testing.T) {
 		t.Fatalf("expected auto-organized metadata in meta.json, got %+v", am)
 	}
 }
+
+func TestCapturePersistsAndClearsArchiveDetail(t *testing.T) {
+	ctx := context.Background()
+	pngData := tinyPNG(t, 20, 100, 140)
+	failMissing := true
+	longBody := strings.Repeat("这是一段用于验证归档质量详情持久化的中文技术正文内容。", 15)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/partial-post":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<html><head><title>部分缺图测试</title></head><body><article><h1>部分缺图测试</h1><p>` + longBody + `</p><img src="/ok.png"><img src="/missing.png"></article></body></html>`))
+		case "/thin-post":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<html><head><title>过短内容</title></head><body><article><h1>过短内容</h1><p>太短了</p></article></body></html>`))
+		case "/ok.png":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(pngData)
+		case "/missing.png":
+			if failMissing {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(pngData)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	vaultDir := filepath.Join(dir, "vault")
+	metaDB, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+	p := NewPipeline(vaultDir, metaDB, media.NewStore(vaultDir, metaDB, nil, nil), "", "YungeTest/1.0", nil)
+	p.SetHTTPClient(srv.Client())
+
+	// 1. partial capture persists human-readable missing image count.
+	resPartial, err := p.CaptureURL(ctx, srv.URL+"/partial-post", "manual", "detail-partial-1")
+	if err != nil {
+		t.Fatalf("capture partial: %v", err)
+	}
+	if resPartial.Article.ArchiveStatus != "partial" {
+		t.Fatalf("expected partial, got %q", resPartial.Article.ArchiveStatus)
+	}
+	if !strings.Contains(resPartial.Article.ArchiveDetail, "1 / 共 2") {
+		t.Fatalf("expected missing image ratio in archive_detail, got %q", resPartial.Article.ArchiveDetail)
+	}
+	amPartial, err := vault.ReadArticleMeta(vaultDir, resPartial.Article.VaultRelPath)
+	if err != nil || amPartial.ArchiveDetail != resPartial.Article.ArchiveDetail {
+		t.Fatalf("meta.json archive_detail mismatch: got %q want %q err=%v", amPartial.ArchiveDetail, resPartial.Article.ArchiveDetail, err)
+	}
+
+	// 2. recapture after image recovers clears archive_detail.
+	failMissing = false
+	resFixed, err := p.CaptureURL(ctx, srv.URL+"/partial-post", "manual", "detail-partial-2")
+	if err != nil {
+		t.Fatalf("recapture fixed: %v", err)
+	}
+	if resFixed.Article.ArchiveStatus != "archived" || resFixed.Article.ArchiveDetail != "" {
+		t.Fatalf("expected archived with empty detail after recovery, got status=%q detail=%q", resFixed.Article.ArchiveStatus, resFixed.Article.ArchiveDetail)
+	}
+
+	// 3. needs_manual thin content persists threshold explanation.
+	resThin, err := p.CaptureURL(ctx, srv.URL+"/thin-post", "manual", "detail-thin-1")
+	if err != nil {
+		t.Fatalf("capture thin: %v", err)
+	}
+	if resThin.Article.ArchiveStatus != "needs_manual" || !strings.Contains(resThin.Article.ArchiveDetail, "200 字") {
+		t.Fatalf("expected needs_manual with thin content detail, got status=%q detail=%q", resThin.Article.ArchiveStatus, resThin.Article.ArchiveDetail)
+	}
+}

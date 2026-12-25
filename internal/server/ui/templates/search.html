@@ -134,14 +134,16 @@
   <div class="card article-collection" style="padding:0;">
     {{range .Items}}
     <div class="article-row" data-article-row="{{.Article.ID}}">
-      <a class="article-link" href="/articles/{{.Article.PublicID}}">
+      <div class="article-main">
         {{if .CoverURL}}
         <div class="article-cover-wrap"><img class="article-cover" src="{{.CoverURL}}" alt="" loading="lazy"></div>
         {{end}}
         <div class="article-body">
           <div class="article-title">
-            <span class="badge badge-star js-star-badge" style="{{if not .Article.IsStarred}}display:none;{{end}}">★</span>
-            {{.Article.Title}}
+            <a class="article-link" href="/articles/{{.Article.PublicID}}">
+              <span class="badge badge-star js-star-badge" style="{{if not .Article.IsStarred}}display:none;{{end}}">★</span>
+              {{.Article.Title}}
+            </a>
           </div>
           {{if .Snippet}}
           <p class="article-excerpt snippet">{{.Snippet}}</p>
@@ -149,14 +151,14 @@
           <p class="article-excerpt">{{.Article.Excerpt}}</p>
           {{end}}
           <div class="meta-row">
-            <span>{{.Article.SiteHost}}</span>
+            <a class="meta-link article-site-link" href="/sites/{{.Article.SitePublicID}}" title="前往站点主页">{{.Article.SiteDisplayName}}</a>
             {{if .Article.Author}}<span>作者 {{.Article.Author}}</span>{{end}}
             {{if .Article.PublishedAt}}<span>发布 {{shortDate .Article.PublishedAt}}</span>{{end}}
             <span>{{.Article.WordCount}} 字</span>
             {{template "article_meta_badges" .Article}}
           </div>
         </div>
-      </a>
+      </div>
     </div>
     {{end}}
   </div>

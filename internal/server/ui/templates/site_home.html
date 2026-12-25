@@ -103,18 +103,20 @@
   <div class="article-collection">
     {{range .Articles}}
     {{$cover := index $.CoverMap .ID}}
-    <div class="article-row" data-article-row="{{.ID}}" data-active-view="{{$.Filter}}" data-filter-text="{{.Title}} {{.Excerpt}} {{.SiteHost}} {{.Author}}">
+    <div class="article-row" data-article-row="{{.ID}}" data-active-view="{{$.Filter}}" data-filter-text="{{.Title}} {{.Excerpt}} {{.SiteTitle}} {{.SiteHost}} {{.Author}}">
       <label class="row-select-wrap" title="勾选批量整理 (x)">
         <input type="checkbox" class="article-select-cb" value="{{.ID}}" aria-label="选择 {{.Title}}">
       </label>
-      <a class="article-link" href="/articles/{{.PublicID}}">
+      <div class="article-main">
         {{if $cover}}
         <div class="article-cover-wrap"><img class="article-cover" src="{{$cover}}" alt="" loading="lazy"></div>
         {{end}}
         <div class="article-body">
           <div class="article-title">
-            <span class="badge badge-star js-star-badge" style="{{if not .IsStarred}}display:none;{{end}}">★</span>
-            {{.Title}}
+            <a class="article-link" href="/articles/{{.PublicID}}">
+              <span class="badge badge-star js-star-badge" style="{{if not .IsStarred}}display:none;{{end}}">★</span>
+              {{.Title}}
+            </a>
           </div>
           {{if .Excerpt}}
           <p class="article-excerpt site-home-excerpt">{{.Excerpt}}</p>
@@ -125,7 +127,7 @@
             {{template "article_meta_badges" .}}
           </div>
         </div>
-      </a>
+      </div>
       <div class="quick-actions">
         <button type="button" class="btn btn-sm btn-icon" data-open-organize="{{.ID}}" title="标签与合集 (t)" aria-label="标签与合集">{{icon "tag"}}</button>
         <button type="button" class="btn btn-sm btn-icon {{if .IsStarred}}active{{end}}" data-ajax-star="{{.ID}}" data-starred="{{if .IsStarred}}1{{else}}0{{end}}" data-icon-toggle="1" title="{{if .IsStarred}}取消星标 (s){{else}}星标 (s){{end}}" aria-label="{{if .IsStarred}}取消星标{{else}}星标{{end}}"><span class="icon-off">{{icon "star"}}</span><span class="icon-on">{{icon "star-fill"}}</span></button>

@@ -895,3 +895,58 @@ func TestRebuildRestoresCrawlPrefs(t *testing.T) {
 		t.Fatalf("expected rebuilt user_queue_prefs=3, got %d err=%v", schedVal, err)
 	}
 }
+
+func TestRebuildRestoresArchiveDetail(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	vaultDir := filepath.Join(dir, "vault")
+	if err := Init(vaultDir); err != nil {
+		t.Fatalf("init vault: %v", err)
+	}
+	relDir := ArticleRelDir("adhoc", "example.com", "2026-12-25T10:00:00Z", "abcd1234", "Partial Test")
+	detail := "部分配图下载失败（失败 2 / 共 5 张），正文已完整归档，可尝试重新抓取"
+	am := ArticleMeta{
+		ID:            meta.NewID(),
+		ShortID:       "012345abcd",
+		SiteKey:       "example.com",
+		SiteHost:      "example.com",
+		SiteTitle:     "Example Blog",
+		SiteMode:      "adhoc",
+		OriginalURL:   "https://example.com/partial",
+		CanonicalURL:  "https://example.com/partial",
+		URLHash:       "abcd1234",
+		Title:         "Partial Test",
+		ArchiveStatus: "partial",
+		ArchiveDetail: detail,
+		CaptureEngine: "static",
+		IngestSource:  "manual",
+		OriginStatus:  "alive",
+		CreatedAt:     meta.NowRFC3339(),
+		UpdatedAt:     meta.NowRFC3339(),
+	}
+	if _, err := WriteArticleAtomic(vaultDir, "rb-detail-stage", relDir, am, "# Partial Test\n\nBody text.", "<p>Body text.</p>"); err != nil {
+		t.Fatalf("write article: %v", err)
+	}
+
+	rbMeta, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = rbMeta.Close() }()
+	rbSearch, err := search.Open(filepath.Join(dir, "search.sqlite"))
+	if err != nil {
+		t.Fatalf("open search db: %v", err)
+	}
+	defer func() { _ = rbSearch.Close() }()
+
+	if _, err := RebuildIndex(ctx, vaultDir, rbMeta, rbSearch, nil); err != nil {
+		t.Fatalf("rebuild index: %v", err)
+	}
+	art, err := rbMeta.GetArticle(ctx, am.ID)
+	if err != nil {
+		t.Fatalf("get rebuilt article: %v", err)
+	}
+	if art.ArchiveDetail != detail {
+		t.Fatalf("expected rebuilt archive_detail=%q, got %q", detail, art.ArchiveDetail)
+	}
+}

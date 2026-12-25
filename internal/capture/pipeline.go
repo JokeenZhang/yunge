@@ -261,6 +261,7 @@ func (p *Pipeline) processAndStore(
 
 	issue := CheckQualityGate(rawHTML, ext)
 	archiveStatus := "archived"
+	archiveDetail := ""
 	needsBrowser := false
 	if issue != nil {
 		p.logger.Warn("capture quality gate flagged article",
@@ -270,11 +271,24 @@ func (p *Pipeline) processAndStore(
 			"reason", issue.Message,
 		)
 		archiveStatus = "needs_manual"
+		switch issue.Code {
+		case "blocked_title":
+			archiveDetail = "疑似触发反爬或访问拦截页，建议使用浏览器渲染或扩展剪藏"
+		case "spa_empty_shell":
+			archiveDetail = "页面为未渲染的空壳应用（SPA），请使用浏览器渲染或扩展剪藏"
+		case "thin_content":
+			archiveDetail = fmt.Sprintf("提取正文过短（仅 %d 字，低于 200 字质量阈值），可能未命中正文区域", utf8.RuneCountInString(strings.TrimSpace(ext.BodyText)))
+		case "images_failed":
+			archiveDetail = fmt.Sprintf("超过半数配图下载失败（失败 %d / 共 %d 张），可尝试重新抓取", ext.FailedImages, ext.TotalImages)
+		default:
+			archiveDetail = issue.Message
+		}
 		if engine == "static" && p.RendererEnabled() {
 			needsBrowser = true
 		}
 	} else if ext.FailedImages > 0 {
 		archiveStatus = "partial"
+		archiveDetail = fmt.Sprintf("部分配图下载失败（失败 %d / 共 %d 张），正文已完整归档，可尝试重新抓取", ext.FailedImages, ext.TotalImages)
 	}
 
 	now := meta.NowRFC3339()
@@ -520,6 +534,7 @@ func (p *Pipeline) processAndStore(
 		Collections:   mergedColNames,
 		Highlights:    vault.CleanHighlightsForMeta(existing.Highlights),
 		ArchiveStatus: archiveStatus,
+		ArchiveDetail: archiveDetail,
 		CaptureEngine: engine,
 		IngestSource:  firstNonEmpty(ingestSource, "manual"),
 		OriginStatus:  "alive",
@@ -595,6 +610,7 @@ func (p *Pipeline) processAndStore(
 		UserNote:            existing.UserNote,
 		SiYuanBlockID:       existing.SiYuanBlockID,
 		ArchiveStatus:       archiveStatus,
+		ArchiveDetail:       archiveDetail,
 		CaptureEngine:       engine,
 		IngestSource:        firstNonEmpty(ingestSource, "manual"),
 		OriginStatus:        "alive",
@@ -925,8 +941,12 @@ func (p *Pipeline) RestoreRevision(ctx context.Context, articleID string, revNo 
 		totalImgBytes += b.SizeBytes
 	}
 	restoredArchiveStatus := art.ArchiveStatus
+	restoredArchiveDetail := art.ArchiveDetail
 	if restoredArchiveStatus == "" || restoredArchiveStatus == "needs_manual" {
 		restoredArchiveStatus = "archived"
+	}
+	if restoredArchiveStatus == "archived" {
+		restoredArchiveDetail = ""
 	}
 	am := vault.ArticleMeta{
 		ID:            art.ID,
@@ -955,6 +975,7 @@ func (p *Pipeline) RestoreRevision(ctx context.Context, articleID string, revNo 
 		Collections:   art.CollectionNames,
 		Highlights:    vault.CleanHighlightsForMeta(art.Highlights),
 		ArchiveStatus: restoredArchiveStatus,
+		ArchiveDetail: restoredArchiveDetail,
 		CaptureEngine: firstNonEmpty(targetSnap.CaptureEngine, art.CaptureEngine),
 		IngestSource:  firstNonEmpty(art.IngestSource, "manual"),
 		OriginStatus:  firstNonEmpty(art.OriginStatus, "unknown"),
@@ -1057,6 +1078,7 @@ func (p *Pipeline) RestoreRevision(ctx context.Context, articleID string, revNo 
 		UserNote:            art.UserNote,
 		SiYuanBlockID:       art.SiYuanBlockID,
 		ArchiveStatus:       am.ArchiveStatus,
+		ArchiveDetail:       am.ArchiveDetail,
 		CaptureEngine:       am.CaptureEngine,
 		IngestSource:        am.IngestSource,
 		OriginStatus:        am.OriginStatus,

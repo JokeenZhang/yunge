@@ -69,7 +69,13 @@
       <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
         <strong style="font-size:15px;">当前版（初始归档版）</strong>
         <span class="badge badge-ok">当前版</span>
-        <span class="badge" title="{{archiveDesc .Article.ArchiveStatus}}">{{archiveLabel .Article.ArchiveStatus}}</span>
+        {{if eq .Article.ArchiveStatus "partial"}}
+        <span class="badge badge-warn status-tip-badge" tabindex="0" data-tooltip="{{archiveTooltip .Article.ArchiveStatus .Article.ArchiveDetail}}">{{archiveLabel .Article.ArchiveStatus}}</span>
+        {{else if or (eq .Article.ArchiveStatus "needs_manual") (eq .Article.ArchiveStatus "failed")}}
+        <span class="badge badge-danger status-tip-badge" tabindex="0" data-tooltip="{{archiveTooltip .Article.ArchiveStatus .Article.ArchiveDetail}}">{{archiveLabel .Article.ArchiveStatus}}</span>
+        {{else}}
+        <span class="badge status-tip-badge" tabindex="0" data-tooltip="{{archiveTooltip .Article.ArchiveStatus .Article.ArchiveDetail}}">{{archiveLabel .Article.ArchiveStatus}}</span>
+        {{end}}
       </div>
       <form method="post" action="/articles/{{.Article.PublicID}}/watch-check" style="margin:0;">
         <button type="submit" class="btn btn-sm">立即检测正文变更</button>

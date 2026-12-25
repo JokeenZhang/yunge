@@ -362,19 +362,39 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 			}
 		}
 	} else {
-		// Tier 1: robots.txt & sitemap.xml recursion.
-		sitemaps := e.findSitemapURLs(fetchCtx, baseOrigin, site.Config.SitemapURL)
+		// Tier 1: robots.txt & sitemap.xml recursion under an isolated sub-budget
+		// so a slow/huge sitemap index cannot starve entry-page fetch or archive fallback.
+		smBudget := 20 * time.Second
+		if budget > 0 && budget/3 < smBudget {
+			smBudget = budget / 3
+		}
+		if smBudget < 5*time.Second {
+			smBudget = 5 * time.Second
+		}
+		smCtx, cancelSM := context.WithTimeout(fetchCtx, smBudget)
+		sitemaps := e.findSitemapURLs(smCtx, baseOrigin, site.Config.SitemapURL)
 		smVisited := make(map[string]bool)
 		for _, sm := range sitemaps {
-			if fetchCtx.Err() != nil || activeCount >= maxDiscoveryURLs || len(smVisited) >= maxSitemapFetches {
+			if smCtx.Err() != nil || activeCount >= maxDiscoveryURLs || len(smVisited) >= maxSitemapFetches {
 				break
 			}
-			e.walkSitemap(fetchCtx, sm, host, 0, smVisited, addCandidate)
+			e.walkSitemap(smCtx, sm, host, 0, smVisited, addCandidate)
 		}
+		cancelSM()
 		sitemapCount := activeCount
 
-		// Fetch entry HTML once to discover RSS/Atom feeds, favicon, and fallback archive links.
-		entryHTML, _, entryErr := e.fetchHTMLWithFallback(fetchCtx, canonEntry, opts.UseBrowserFallback)
+		// Fetch entry HTML under a bounded sub-budget so a hanging homepage
+		// still leaves time inside fetchCtx for Tier 2 archive fallback.
+		entryBudget := 15 * time.Second
+		if budget > 0 && budget/4 < entryBudget {
+			entryBudget = budget / 4
+		}
+		if entryBudget < 5*time.Second {
+			entryBudget = 5 * time.Second
+		}
+		entryCtx, cancelEntry := context.WithTimeout(fetchCtx, entryBudget)
+		entryHTML, _, entryErr := e.fetchHTMLWithFallback(entryCtx, canonEntry, opts.UseBrowserFallback)
+		cancelEntry()
 		if entryErr == nil {
 			if pt := extractSiteTitle(entryHTML, canonEntry); pt != "" && site.Title == host {
 				if site.ID != "" {
@@ -407,19 +427,40 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 			e.logger.Warn("discovery entry fetch failed", "url", logging.RedactURL(canonEntry), "err", entryErr)
 		}
 
-		// Tier 2: same-host archive/category crawl when sitemap yielded few articles
-		// (even if RSS returned recent items, since feeds rarely contain full history).
+		// Tier 2: same-host archive/category crawl within the remaining fetchCtx budget
+		// when sitemap yielded few articles (even if RSS returned recent items).
 		if fetchCtx.Err() == nil && sitemapCount < 5 && !(activeCount == 0 && errors.Is(entryErr, ErrAntiBotBlocked)) {
 			rawSeeds := []string{
-				canonEntry,
-				baseOrigin + "/blog/",
-				baseOrigin + "/blog/archives.html",
+				baseOrigin + "/archives/",
 				baseOrigin + "/archives",
 				baseOrigin + "/archive",
+				baseOrigin + "/blog/archives.html",
+				baseOrigin + "/blog/",
 				baseOrigin + "/posts",
 				baseOrigin + "/articles",
 			}
-			e.crawlArchives(fetchCtx, rawSeeds, host, opts.UseBrowserFallback, maxPages, addCandidate)
+			if entryErr == nil {
+				rawSeeds = append([]string{canonEntry}, rawSeeds...)
+			}
+			fbTitle, fbHTML, fbURL := e.crawlArchives(fetchCtx, rawSeeds, host, opts.UseBrowserFallback, maxPages, addCandidate)
+			if entryErr != nil && fbHTML != "" {
+				if fbTitle != "" && site.Title == host {
+					if site.ID != "" {
+						_, _ = e.metaDB.UpdateSite(ctx, site.ID, meta.SitePatch{Title: &fbTitle})
+					} else {
+						pendingTitle = fbTitle
+					}
+				}
+				favBase := fbURL
+				if favBase == "" {
+					favBase = canonEntry
+				}
+				if site.ID != "" {
+					e.tryCacheFavicon(fetchCtx, site.ID, fbHTML, favBase, baseOrigin)
+				} else {
+					pendingFaviconHTML = fbHTML
+				}
+			}
 		}
 	}
 
@@ -881,7 +922,7 @@ func (e *Engine) discoverFeed(ctx context.Context, feedURL string, add func(stri
 	return true
 }
 
-func (e *Engine) crawlArchives(ctx context.Context, seeds []string, targetHost string, useBrowserFallback bool, maxPages int, add func(string, string, string)) {
+func (e *Engine) crawlArchives(ctx context.Context, seeds []string, targetHost string, useBrowserFallback bool, maxPages int, add func(string, string, string)) (string, string, string) {
 	type queueItem struct {
 		url   string
 		depth int
@@ -892,25 +933,23 @@ func (e *Engine) crawlArchives(ctx context.Context, seeds []string, targetHost s
 	visited := make(map[string]bool)
 	queued := make(map[string]bool)
 	q := make([]queueItem, 0, len(seeds))
-	seenNorm := make(map[string]bool, len(seeds))
 	for _, s := range seeds {
 		canon, h, err := capture.CanonicalizeURL(s)
 		if err != nil || h != targetHost {
 			continue
 		}
-		norm := strings.TrimRight(canon, "/")
-		if !queued[canon] && !seenNorm[norm] {
+		if !queued[canon] {
 			queued[canon] = true
-			seenNorm[norm] = true
 			q = append(q, queueItem{url: canon, depth: 0})
 		}
 	}
 	succeeded := 0
 	attempts := 0
 	maxAttempts := maxPages * 2
+	var firstTitle, firstHTML, firstURL string
 	for len(q) > 0 && succeeded < maxPages && attempts < maxAttempts {
 		if ctx.Err() != nil {
-			return
+			return firstTitle, firstHTML, firstURL
 		}
 		cur := q[0]
 		q = q[1:]
@@ -918,7 +957,7 @@ func (e *Engine) crawlArchives(ctx context.Context, seeds []string, targetHost s
 			continue
 		}
 		if attempts > 0 && !e.sleepPolite(ctx) {
-			return
+			return firstTitle, firstHTML, firstURL
 		}
 		visited[cur.url] = true
 		attempts++
@@ -929,6 +968,11 @@ func (e *Engine) crawlArchives(ctx context.Context, seeds []string, targetHost s
 			continue
 		}
 		succeeded++
+		if firstHTML == "" {
+			firstHTML = htmlStr
+			firstURL = cur.url
+			firstTitle = extractSiteTitle(htmlStr, cur.url)
+		}
 		doc, err := goquery.NewDocumentFromReader(strings.NewReader(htmlStr))
 		if err != nil {
 			continue
@@ -971,6 +1015,7 @@ func (e *Engine) crawlArchives(ctx context.Context, seeds []string, targetHost s
 	if len(q) > 0 && succeeded < maxPages && attempts >= maxAttempts {
 		e.logger.Warn("archive crawl stopped at attempt cap", "host", targetHost, "succeeded", succeeded, "attempts", attempts, "remaining", len(q))
 	}
+	return firstTitle, firstHTML, firstURL
 }
 
 func (e *Engine) tryCacheFavicon(ctx context.Context, siteID, pageHTML, pageURL, baseOrigin string) {

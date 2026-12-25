@@ -98,33 +98,22 @@ func LoadSharedAssets(logger *slog.Logger) (*SharedAssets, error) {
 				return "未读"
 			}
 		},
-		"archiveLabel": func(status string) string {
-			switch status {
-			case "archived":
-				return "已归档"
-			case "partial":
-				return "部分缺图"
-			case "needs_manual":
-				return "待处理异常"
-			case "failed":
-				return "抓取失败"
-			default:
-				return "待处理"
+		"archiveLabel": archiveLabelText,
+		"archiveDesc":  archiveDescText,
+		"archiveTooltip": func(status, detail string) string {
+			if d := strings.TrimSpace(detail); d != "" {
+				return archiveLabelText(status) + "：" + d
 			}
+			return archiveDescText(status)
 		},
-		"archiveDesc": func(status string) string {
-			switch status {
-			case "archived":
-				return "已完整归档：正文通过质量检测，配图完整保存"
-			case "partial":
-				return "部分缺图：正文通过质量检测，少量（≤ 50%）配图下载失败，可尝试重抓"
-			case "needs_manual":
-				return "待处理异常：未通过自动质量检测（如反爬拦截、空壳页面或正文不足 200 字），建议使用浏览器渲染或扩展剪藏"
-			case "failed":
-				return "抓取失败：请求异常或解析失败，可查看队列或重试"
-			default:
-				return "待处理：尚未完成抓取"
+		"hostDisplayName": func(labels map[string]string, host string) string {
+			key := strings.ToLower(strings.TrimSpace(host))
+			if labels != nil {
+				if name := strings.TrimSpace(labels[key]); name != "" {
+					return name
+				}
 			}
+			return host
 		},
 		"jobTypeLabel": func(t string) string {
 			switch t {
@@ -439,6 +428,36 @@ var svgIconPaths = map[string]string{
 	"arrow-right":     `<path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>`,
 	"copy":            `<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>`,
 	"link":            `<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>`,
+}
+
+func archiveLabelText(status string) string {
+	switch status {
+	case "archived":
+		return "已归档"
+	case "partial":
+		return "部分缺图"
+	case "needs_manual":
+		return "待处理异常"
+	case "failed":
+		return "抓取失败"
+	default:
+		return "待处理"
+	}
+}
+
+func archiveDescText(status string) string {
+	switch status {
+	case "archived":
+		return "已完整归档：正文通过质量检测，配图完整保存"
+	case "partial":
+		return "部分缺图：正文通过质量检测，少量（≤ 50%）配图下载失败，可尝试重抓"
+	case "needs_manual":
+		return "待处理异常：未通过自动质量检测（如反爬拦截、空壳页面或正文不足 200 字），建议使用浏览器渲染或扩展剪藏"
+	case "failed":
+		return "抓取失败：请求异常或解析失败，可查看队列或重试"
+	default:
+		return "待处理：尚未完成抓取"
+	}
 }
 
 func renderSVGIcon(name string) template.HTML {

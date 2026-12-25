@@ -94,7 +94,7 @@
   <div class="host-card{{if .Paused}} is-paused{{end}}" data-host-card="{{.Host}}">
     <div class="host-card-head">
       <span class="host-card-title">
-        <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">{{.Host}}</span>
+        <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="{{.Host}}">{{hostDisplayName $.HostLabels .Host}}</span>
         <span class="badge badge-warn host-paused-badge" data-host-paused="{{.Host}}"{{if not .Paused}} style="display:none;"{{end}}>已暂停</span>
         <span class="badge host-waiting-badge" data-host-waiting="{{.Host}}"{{if ne .SlotState "waiting"}} style="display:none;"{{end}}>等待槽位</span>
       </span>
@@ -139,7 +139,7 @@
       </form>
       {{end}}
       {{if gt .ActiveCount 0}}
-      <form method="post" action="/jobs/cancel-queued" data-confirm="确认取消 {{.Host}} 的全部排队任务？" data-confirm-title="取消该站排队？" data-confirm-ok="确认取消" data-confirm-danger="1">
+      <form method="post" action="/jobs/cancel-queued" data-confirm="确认取消 {{hostDisplayName $.HostLabels .Host}} 的全部排队任务？" data-confirm-title="取消该站排队？" data-confirm-ok="确认取消" data-confirm-danger="1">
         <input type="hidden" name="host" value="{{.Host}}">
         <input type="hidden" name="return_to" value="{{$.CurrentURL}}">
         <button type="submit" class="btn btn-sm btn-danger">取消该站排队</button>
@@ -162,7 +162,7 @@
   <summary class="muted" style="cursor:pointer; font-size:13px;">已完成站点（{{len .CompletedHosts}} 个）</summary>
   <div style="display:flex; flex-wrap:wrap; gap:6px; margin-top:8px;">
     {{range .CompletedHosts}}
-    <a class="btn btn-sm" href="/jobs?host={{.Host | urlquery}}">{{.Host}}（完成 {{.Done}}{{if gt .Canceled 0}} · 取消 {{.Canceled}}{{end}}）</a>
+    <a class="btn btn-sm" href="/jobs?host={{.Host | urlquery}}" title="{{.Host}}">{{hostDisplayName $.HostLabels .Host}}（完成 {{.Done}}{{if gt .Canceled 0}} · 取消 {{.Canceled}}{{end}}）</a>
     {{end}}
   </div>
 </details>
@@ -185,7 +185,7 @@
   <select name="host" style="width:auto; min-width:170px;">
     <option value="">全部站点</option>
     {{range .Hosts}}
-    <option value="{{.Host}}" {{if eq $.ActiveHost .Host}}selected{{end}}>{{.Host}} ({{.Total}})</option>
+    <option value="{{.Host}}" {{if eq $.ActiveHost .Host}}selected{{end}}>{{hostDisplayName $.HostLabels .Host}} ({{.Total}})</option>
     {{end}}
   </select>
   <input type="text" name="q" value="{{.SearchQ}}" placeholder="搜索 URL 关键词…" style="flex:1; min-width:200px; max-width:360px;">

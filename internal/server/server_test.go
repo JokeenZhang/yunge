@@ -1617,8 +1617,8 @@ func TestGlobalSearchAPIAndUI(t *testing.T) {
 	artUIReq.AddCookie(cookie)
 	artUIRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(artUIRec, artUIReq)
-	if artUIRec.Code != http.StatusOK || !strings.Contains(artUIRec.Body.String(), `href="/?author=Ferris"`) {
-		t.Fatalf("article page missing clickable author link: status=%d", artUIRec.Code)
+	if artUIRec.Code != http.StatusOK || !strings.Contains(artUIRec.Body.String(), `href="/sites/`+art.SitePublicID()+`"`) || !strings.Contains(artUIRec.Body.String(), `>作者：Ferris</a>`) {
+		t.Fatalf("article page missing clickable site/author link: status=%d", artUIRec.Code)
 	}
 }
 
@@ -2821,5 +2821,258 @@ func TestNotePreviewSubmit(t *testing.T) {
 	authSrv.Handler().ServeHTTP(authRec, authReq)
 	if authRec.Code != http.StatusSeeOther || authRec.Header().Get("Location") != "/login" {
 		t.Fatalf("expected 303 redirect to /login without auth, got code=%d loc=%q", authRec.Code, authRec.Header().Get("Location"))
+	}
+}
+
+func TestUIFeedbackPolishContracts(t *testing.T) {
+	ctx := context.Background()
+	srv, metaDB, _, vaultDir := newTestServer(t, "")
+	h := srv.Handler()
+
+	site, err := metaDB.UpsertSite(ctx, meta.Site{
+		ID:      meta.NewID(),
+		SiteKey: "baoyu.example",
+		Host:    "baoyu.example",
+		Title:   "宝玉的分享",
+		BaseURL: "https://baoyu.example",
+		Mode:    "tracked",
+	})
+	if err != nil {
+		t.Fatalf("upsert site: %v", err)
+	}
+	relDir := vault.ArticleRelDir("tracked", site.SiteKey, "2026-12-25T10:00:00Z", "feedhash1", "Feedback Article")
+	detail := "部分配图下载失败（失败 1 / 共 3 张），正文已完整归档，可尝试重新抓取"
+	am := vault.ArticleMeta{
+		ID:            meta.NewID(),
+		ShortID:       "fedb012345",
+		SiteKey:       site.SiteKey,
+		SiteHost:      site.Host,
+		SiteTitle:     site.Title,
+		SiteMode:      site.Mode,
+		OriginalURL:   "https://baoyu.example/posts/feedback",
+		CanonicalURL:  "https://baoyu.example/posts/feedback",
+		URLHash:       "feedhash1",
+		Title:         "Feedback Article",
+		Author:        "宝玉",
+		ArchiveStatus: "partial",
+		ArchiveDetail: detail,
+		CaptureEngine: "static",
+		IngestSource:  "manual",
+		OriginStatus:  "alive",
+		CreatedAt:     meta.NowRFC3339(),
+		UpdatedAt:     meta.NowRFC3339(),
+	}
+	if _, err := vault.WriteArticleAtomic(vaultDir, "ui-polish-stage", relDir, am, "# Feedback Article\n\nBody text.", "<p>Body text.</p>"); err != nil {
+		t.Fatalf("write article: %v", err)
+	}
+	art, err := metaDB.UpsertArticle(ctx, meta.Article{
+		ID:            am.ID,
+		ShortID:       am.ShortID,
+		SiteID:        site.ID,
+		OriginalURL:   am.OriginalURL,
+		CanonicalURL:  am.CanonicalURL,
+		URLHash:       am.URLHash,
+		Title:         am.Title,
+		Author:        am.Author,
+		Excerpt:       "Excerpt text",
+		PublishedAt:   "2026-12-25T10:00:00Z",
+		WordCount:     500,
+		TriageStatus:  "normal",
+		ArchiveStatus: "partial",
+		ArchiveDetail: detail,
+		CaptureEngine: "static",
+		IngestSource:  "manual",
+		OriginStatus:  "alive",
+		StorageTier:   "hot",
+		VaultRelPath:  relDir,
+		ArchivedAt:    am.CreatedAt,
+		CreatedAt:     am.CreatedAt,
+		UpdatedAt:     am.UpdatedAt,
+	})
+	if err != nil {
+		t.Fatalf("upsert article: %v", err)
+	}
+	sched := queue.NewScheduler(metaDB)
+	if _, err := sched.Enqueue(ctx, "capture_static", am.OriginalURL, site.ID, art.ID, queue.PriorityManual); err != nil {
+		t.Fatalf("enqueue job: %v", err)
+	}
+
+	// 1. Reader page checks (#5, #6, #7, #10, #12).
+	recArt := httptest.NewRecorder()
+	h.ServeHTTP(recArt, httptest.NewRequest(http.MethodGet, "/articles/"+art.PublicID(), nil))
+	if recArt.Code != http.StatusOK {
+		t.Fatalf("GET article failed: %d", recArt.Code)
+	}
+	artHTML := recArt.Body.String()
+	for _, forbidden := range []string{`id="reading-progress"`, `reader-title-link`, `reader-title-ext`, `↗`, `原站可访问`} {
+		if strings.Contains(artHTML, forbidden) {
+			t.Errorf("article page must not contain %q", forbidden)
+		}
+	}
+	for _, required := range []string{
+		`id="reader-topbar-context"`,
+		`href="/sites/` + site.PublicID() + `"`,
+		`>宝玉的分享</a>`,
+		`>作者：宝玉</a>`,
+		`data-tooltip="统一 Markdown 排版`,
+		`data-tooltip="在隔离沙盒中保留清洗后的原始 HTML`,
+		`data-tooltip="部分缺图：` + detail + `"`,
+		`id="ui-popover-tooltip"`,
+	} {
+		if !strings.Contains(artHTML, required) {
+			t.Errorf("article page missing expected snippet %q", required)
+		}
+	}
+
+	// 2. List page checks (#10, #11).
+	recList := httptest.NewRecorder()
+	h.ServeHTTP(recList, httptest.NewRequest(http.MethodGet, "/?view=all", nil))
+	if recList.Code != http.StatusOK {
+		t.Fatalf("GET list failed: %d", recList.Code)
+	}
+	listHTML := recList.Body.String()
+	if !strings.Contains(listHTML, `class="meta-link article-site-link" href="/sites/`+site.PublicID()+`"`) {
+		t.Errorf("list page missing clickable site home link")
+	}
+	if !strings.Contains(listHTML, `>宝玉的分享</a>`) {
+		t.Errorf("list page should render site display name instead of raw host")
+	}
+	if !strings.Contains(listHTML, `data-tooltip="部分缺图：`+detail+`"`) {
+		t.Errorf("list page missing status popover tooltip with persisted detail")
+	}
+
+	// 3. Jobs page checks (#13).
+	recJobs := httptest.NewRecorder()
+	h.ServeHTTP(recJobs, httptest.NewRequest(http.MethodGet, "/jobs", nil))
+	if recJobs.Code != http.StatusOK {
+		t.Fatalf("GET jobs failed: %d", recJobs.Code)
+	}
+	jobsHTML := recJobs.Body.String()
+	if !strings.Contains(jobsHTML, `<option value="baoyu.example" >宝玉的分享 (1)</option>`) && !strings.Contains(jobsHTML, `>宝玉的分享 (1)</option>`) {
+		t.Errorf("jobs page host dropdown should display site title '宝玉的分享 (1)'")
+	}
+	if !strings.Contains(jobsHTML, `title="baoyu.example">宝玉的分享</span>`) {
+		t.Errorf("jobs page host card should display site title '宝玉的分享'")
+	}
+}
+
+func TestLocalizeImagesEndpointsAndReaderUI(t *testing.T) {
+	ctx := context.Background()
+	srv, metaDB, _, vaultDir := newTestServer(t, "")
+	h := srv.Handler()
+
+	site, err := metaDB.UpsertSite(ctx, meta.Site{
+		ID:      meta.NewID(),
+		SiteKey: "extimg.example",
+		Host:    "extimg.example",
+		Title:   "ExtImg Site",
+		BaseURL: "https://extimg.example",
+		Mode:    "tracked",
+	})
+	if err != nil {
+		t.Fatalf("upsert site: %v", err)
+	}
+	extURL := "https://cdn.extimg.example/pic.png"
+	relDir := vault.ArticleRelDir("tracked", site.SiteKey, "2026-12-25T10:00:00Z", "extimgh1", "ExtImg Article")
+	am := vault.ArticleMeta{
+		ID:            meta.NewID(),
+		ShortID:       "eimg012345",
+		SiteKey:       site.SiteKey,
+		SiteHost:      site.Host,
+		SiteTitle:     site.Title,
+		SiteMode:      site.Mode,
+		OriginalURL:   "https://extimg.example/post",
+		CanonicalURL:  "https://extimg.example/post",
+		URLHash:       "extimgh1",
+		Title:         "ExtImg Article",
+		WordCount:     300,
+		ArchiveStatus: "partial",
+		ArchiveDetail: "部分配图下载失败（失败 1 / 共 1 张）",
+		CaptureEngine: "static",
+		IngestSource:  "manual",
+		OriginStatus:  "alive",
+		CreatedAt:     meta.NowRFC3339(),
+		UpdatedAt:     meta.NowRFC3339(),
+	}
+	if _, err := vault.WriteArticleAtomic(vaultDir, "eimg-stage", relDir, am, "# ExtImg Article\n\n![pic]("+extURL+")\n", `<p><img src="`+extURL+`"></p>`); err != nil {
+		t.Fatalf("write article: %v", err)
+	}
+	art, err := metaDB.UpsertArticle(ctx, meta.Article{
+		ID:            am.ID,
+		ShortID:       am.ShortID,
+		SiteID:        site.ID,
+		OriginalURL:   am.OriginalURL,
+		CanonicalURL:  am.CanonicalURL,
+		URLHash:       am.URLHash,
+		Title:         am.Title,
+		WordCount:     am.WordCount,
+		TriageStatus:  "normal",
+		ArchiveStatus: am.ArchiveStatus,
+		ArchiveDetail: am.ArchiveDetail,
+		CaptureEngine: "static",
+		IngestSource:  "manual",
+		OriginStatus:  "alive",
+		StorageTier:   "hot",
+		VaultRelPath:  relDir,
+		CreatedAt:     am.CreatedAt,
+		UpdatedAt:     am.UpdatedAt,
+	})
+	if err != nil {
+		t.Fatalf("upsert article: %v", err)
+	}
+
+	// Reader page renders no-referrer external image and localize button.
+	getRec := httptest.NewRecorder()
+	h.ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, "/articles/"+art.PublicID(), nil))
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET article failed: %d", getRec.Code)
+	}
+	body := getRec.Body.String()
+	for _, want := range []string{
+		`referrerpolicy="no-referrer"`,
+		`data-ext-img="1"`,
+		`js-localize-images-btn`,
+		`id="localize-result-banner"`,
+		`/articles/` + art.PublicID() + `/localize-images`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("reader page missing %q", want)
+		}
+	}
+
+	// Cross-origin UI POST is rejected with 403.
+	corsReq := httptest.NewRequest(http.MethodPost, "/articles/"+art.PublicID()+"/localize-images", nil)
+	corsReq.Header.Set("Origin", "https://evil.example")
+	corsRec := httptest.NewRecorder()
+	h.ServeHTTP(corsRec, corsReq)
+	if corsRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin localize POST, got %d", corsRec.Code)
+	}
+
+	// UI POST with Accept: application/json returns structured JSON (SSRF/network fails safely).
+	uiReq := httptest.NewRequest(http.MethodPost, "/articles/"+art.PublicID()+"/localize-images", nil)
+	uiReq.Header.Set("Accept", "application/json")
+	uiRec := httptest.NewRecorder()
+	h.ServeHTTP(uiRec, uiReq)
+	if uiRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 JSON from UI localize POST, got %d body=%s", uiRec.Code, uiRec.Body.String())
+	}
+	var uiResp struct {
+		OK            bool `json:"ok"`
+		TotalExternal int  `json:"total_external"`
+		FailedCount   int  `json:"failed_count"`
+	}
+	if err := json.Unmarshal(uiRec.Body.Bytes(), &uiResp); err != nil {
+		t.Fatalf("decode ui json: %v", err)
+	}
+	if !uiResp.OK || uiResp.TotalExternal != 1 || uiResp.FailedCount != 1 {
+		t.Fatalf("unexpected ui localize response: %+v", uiResp)
+	}
+
+	// API POST returns structured JSON.
+	apiRec := httptest.NewRecorder()
+	h.ServeHTTP(apiRec, httptest.NewRequest(http.MethodPost, "/api/v1/articles/"+art.PublicID()+"/localize-images", nil))
+	if apiRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from API localize POST, got %d body=%s", apiRec.Code, apiRec.Body.String())
 	}
 }

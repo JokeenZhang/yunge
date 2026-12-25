@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/oklog/ulid/v2"
@@ -167,6 +168,7 @@ type Article struct {
 	ID                  string   `json:"id"`
 	ShortID             string   `json:"short_id,omitempty"`
 	SiteID              string   `json:"site_id"`
+	SiteShortID         string   `json:"site_short_id,omitempty"`
 	SiteKey             string   `json:"site_key,omitempty"`
 	SiteHost            string   `json:"site_host,omitempty"`
 	SiteTitle           string   `json:"site_title,omitempty"`
@@ -186,6 +188,7 @@ type Article struct {
 	UserNote            string   `json:"user_note"`
 	SiYuanBlockID       string   `json:"siyuan_block_id,omitempty"`
 	ArchiveStatus       string   `json:"archive_status"`
+	ArchiveDetail       string   `json:"archive_detail,omitempty"`
 	CaptureEngine       string   `json:"capture_engine"`
 	IngestSource        string   `json:"ingest_source"`
 	OriginStatus        string   `json:"origin_status"`
@@ -220,6 +223,22 @@ func (a Article) PublicID() string {
 		return a.ShortID
 	}
 	return a.ID
+}
+
+// SitePublicID returns the parent site's canonical short_id for links, falling back to SiteID.
+func (a Article) SitePublicID() string {
+	if a.SiteShortID != "" {
+		return a.SiteShortID
+	}
+	return a.SiteID
+}
+
+// SiteDisplayName returns the parent site's display title, falling back to SiteHost.
+func (a Article) SiteDisplayName() string {
+	if t := strings.TrimSpace(a.SiteTitle); t != "" {
+		return t
+	}
+	return a.SiteHost
 }
 
 // IsValidSiYuanBlockID checks that id is empty or a safe SiYuan block/document ID.

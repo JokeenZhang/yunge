@@ -1304,6 +1304,7 @@ func (h *Handler) ArticlePage(w http.ResponseWriter, r *http.Request) {
 		"NoteHTML":             noteHTML,
 		"TOC":                  renderRes.TOC,
 		"InternalLinkCount":    renderRes.InternalLinkCount,
+		"ExternalImageCount":   renderRes.ExternalImageCount,
 		"CleanURL":             "/vault/clean/" + art.ID + "/a/b/clean.html",
 		"Collections":          allCols,
 		"SiteWatchEnabled":     siteWatchEnabled,
@@ -1350,6 +1351,73 @@ func (h *Handler) RecaptureSubmit(w http.ResponseWriter, r *http.Request) {
 		h.runner.NotifyManualJob()
 	}
 	http.Redirect(w, r, "/articles/"+art.PublicID()+"?msg="+urlQueryEscape(label), http.StatusSeeOther)
+}
+
+// LocalizeImagesSubmit handles POST /articles/{id}/localize-images from the reader UI.
+func (h *Handler) LocalizeImagesSubmit(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	wantsJSON := strings.Contains(r.Header.Get("Accept"), "application/json") || r.Header.Get("X-Requested-With") == "fetch"
+	if h.pipeline == nil {
+		if wantsJSON {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "本地化服务暂不可用"})
+			return
+		}
+		http.Error(w, "pipeline unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	res, err := h.pipeline.LocalizeExternalImages(r.Context(), id)
+	if errors.Is(err, meta.ErrNotFound) {
+		if wantsJSON {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "文章不存在"})
+			return
+		}
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		h.logger.Error("ui localize article images failed", "article_id", id, "err", err)
+		if wantsJSON {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "本地化外链图片失败，请稍后重试"})
+			return
+		}
+		http.Redirect(w, r, "/articles/"+url.PathEscape(id)+"?msg="+urlQueryEscape("本地化外链图片失败，请稍后重试"), http.StatusSeeOther)
+		return
+	}
+
+	var msg string
+	switch {
+	case res.TotalExternal == 0:
+		msg = "本文已无需要本地化的外链图片"
+	case res.FailedCount == 0:
+		msg = fmt.Sprintf("已将 %d 张外链图片全部保存到本地", res.LocalizedCount)
+	case res.LocalizedCount > 0:
+		msg = fmt.Sprintf("已本地化 %d 张图片，仍有 %d 张失败", res.LocalizedCount, res.FailedCount)
+	default:
+		msg = fmt.Sprintf("共 %d 张外链图片本地化失败", res.FailedCount)
+	}
+	if wantsJSON {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":              true,
+			"article_id":      res.Article.ID,
+			"total_external":  res.TotalExternal,
+			"localized_count": res.LocalizedCount,
+			"failed_count":    res.FailedCount,
+			"failures":        res.Failures,
+			"archive_status":  res.Article.ArchiveStatus,
+			"archive_detail":  res.Article.ArchiveDetail,
+			"promoted_to_hot": res.PromotedToHot,
+			"message":         msg,
+		})
+		return
+	}
+	http.Redirect(w, r, "/articles/"+res.Article.PublicID()+"?msg="+urlQueryEscape(msg), http.StatusSeeOther)
 }
 
 // CheckOriginSubmit handles POST /articles/{id}/check-origin from the reader page.
@@ -1553,12 +1621,41 @@ func (h *Handler) JobsPage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	hostLabels := make(map[string]string)
+	if allSites, sErr := h.metaDB.ListSites(ctx, ""); sErr != nil {
+		h.logger.Warn("jobs page list sites for host labels failed", "err", sErr)
+	} else {
+		// Seed previous_hosts first so active primary hosts always take precedence.
+		for _, s := range allSites {
+			label := strings.TrimSpace(s.Title)
+			if label == "" {
+				continue
+			}
+			for _, prev := range s.PreviousHosts {
+				pk := strings.ToLower(strings.TrimSpace(prev))
+				if pk != "" {
+					if _, exists := hostLabels[pk]; !exists {
+						hostLabels[pk] = label
+					}
+				}
+			}
+		}
+		for _, s := range allSites {
+			label := strings.TrimSpace(s.Title)
+			hk := strings.ToLower(strings.TrimSpace(s.Host))
+			if hk != "" && label != "" {
+				hostLabels[hk] = label
+			}
+		}
+	}
+
 	h.exec(w, "jobs.html", map[string]any{
-		"Title":            "抓取队列 · 芸阁",
-		"Sidebar":          sidebar,
-		"Jobs":             page.Items,
-		"ArticlePublicIDs": articlePublicIDs,
-		"Counts":           page.Counts,
+		"Title":              "抓取队列 · 芸阁",
+		"Sidebar":            sidebar,
+		"Jobs":               page.Items,
+		"ArticlePublicIDs":   articlePublicIDs,
+		"HostLabels":         hostLabels,
+		"Counts":             page.Counts,
 		"Hosts":           page.Hosts,
 		"ActiveHosts":     activeHosts,
 		"CompletedHosts":  completedHosts,

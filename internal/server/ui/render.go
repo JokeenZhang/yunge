@@ -49,9 +49,10 @@ type RenderOptions struct {
 
 // RenderResult carries rendered HTML, extracted TOC, and link rewrite metadata.
 type RenderResult struct {
-	HTML              template.HTML
-	TOC               []TOCEntry
-	InternalLinkCount int
+	HTML               template.HTML
+	TOC                []TOCEntry
+	InternalLinkCount  int
+	ExternalImageCount int
 }
 
 // TOCEntry represents a heading extracted from rendered article HTML.
@@ -382,7 +383,7 @@ func RenderMarkdownWithOptions(rawMD string, opts RenderOptions) (RenderResult, 
 		return RenderResult{}, err
 	}
 
-	processed, toc, internalCount, err := postProcessRenderedHTML(buf.String(), opts)
+	processed, toc, internalCount, extImgCount, err := postProcessRenderedHTMLWithStats(buf.String(), opts)
 	if err != nil {
 		return RenderResult{}, err
 	}
@@ -390,9 +391,10 @@ func RenderMarkdownWithOptions(rawMD string, opts RenderOptions) (RenderResult, 
 	processed = restoreMathBlocks(processed, mathBlocks)
 
 	return RenderResult{
-		HTML:              template.HTML(processed),
-		TOC:               toc,
-		InternalLinkCount: internalCount,
+		HTML:               template.HTML(processed),
+		TOC:                toc,
+		InternalLinkCount:  internalCount,
+		ExternalImageCount: extImgCount,
 	}, nil
 }
 
@@ -491,6 +493,11 @@ func restoreMathBlocks(rendered string, blocks []mathPlaceholder) string {
 }
 
 func postProcessRenderedHTML(rawHTML string, opts RenderOptions) (string, []TOCEntry, int, error) {
+	out, toc, internalCount, _, err := postProcessRenderedHTMLWithStats(rawHTML, opts)
+	return out, toc, internalCount, err
+}
+
+func postProcessRenderedHTMLWithStats(rawHTML string, opts RenderOptions) (string, []TOCEntry, int, int, error) {
 	bodyCtx := &html.Node{
 		Type:     html.ElementNode,
 		DataAtom: atom.Body,
@@ -498,7 +505,7 @@ func postProcessRenderedHTML(rawHTML string, opts RenderOptions) (string, []TOCE
 	}
 	nodes, err := html.ParseFragment(strings.NewReader(rawHTML), bodyCtx)
 	if err != nil {
-		return "", nil, 0, err
+		return "", nil, 0, 0, err
 	}
 	root := &html.Node{Type: html.ElementNode, DataAtom: atom.Body, Data: "body"}
 	for _, n := range nodes {
@@ -554,6 +561,7 @@ func postProcessRenderedHTML(rawHTML string, opts RenderOptions) (string, []TOCE
 	var hashLinks []*html.Node
 	var toc []TOCEntry
 	secCounter := 0
+	extImgCount := 0
 
 	registerExact := func(key, targetID string) {
 		k := strings.ToLower(strings.TrimSpace(key))
@@ -663,6 +671,13 @@ func postProcessRenderedHTML(rawHTML string, opts RenderOptions) (string, []TOCE
 
 			case "img":
 				setAttr(c, "loading", "lazy")
+				imgSrc := strings.TrimSpace(getAttr(c, "src"))
+				lowerSrc := strings.ToLower(imgSrc)
+				if strings.HasPrefix(lowerSrc, "http://") || strings.HasPrefix(lowerSrc, "https://") {
+					setAttr(c, "referrerpolicy", "no-referrer")
+					setAttr(c, "data-ext-img", "1")
+					extImgCount++
+				}
 
 			case "a":
 				walk(c, false)
@@ -836,10 +851,10 @@ func postProcessRenderedHTML(rawHTML string, opts RenderOptions) (string, []TOCE
 	var out bytes.Buffer
 	for c := root.FirstChild; c != nil; c = c.NextSibling {
 		if err := html.Render(&out, c); err != nil {
-			return "", nil, 0, err
+			return "", nil, 0, 0, err
 		}
 	}
-	return out.String(), toc, internalCount, nil
+	return out.String(), toc, internalCount, extImgCount, nil
 }
 
 func transformCallout(bq *html.Node) (string, bool) {

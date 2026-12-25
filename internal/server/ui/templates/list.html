@@ -81,18 +81,20 @@
 {{if .Items}}
 <div class="card article-collection" id="article-list-root" data-active-view="{{.ActiveView}}" style="padding:0;">
     {{range .Items}}
-    <div class="article-row" data-article-row="{{.Article.ID}}" data-filter-text="{{.Article.Title}} {{.Article.Excerpt}} {{.Article.SiteHost}} {{.Article.Author}}">
+    <div class="article-row" data-article-row="{{.Article.ID}}" data-filter-text="{{.Article.Title}} {{.Article.Excerpt}} {{.Article.SiteTitle}} {{.Article.SiteHost}} {{.Article.Author}}">
       <label class="row-select-wrap" title="勾选批量整理 (x)">
         <input type="checkbox" class="article-select-cb" value="{{.Article.ID}}" aria-label="选择 {{.Article.Title}}">
       </label>
-      <a class="article-link" href="/articles/{{.Article.PublicID}}">
+      <div class="article-main">
         {{if .CoverURL}}
         <div class="article-cover-wrap"><img class="article-cover" src="{{.CoverURL}}" alt="" loading="lazy"></div>
         {{end}}
         <div class="article-body">
           <div class="article-title">
-            <span class="badge badge-star js-star-badge" style="{{if not .Article.IsStarred}}display:none;{{end}}">★</span>
-            {{.Article.Title}}
+            <a class="article-link" href="/articles/{{.Article.PublicID}}">
+              <span class="badge badge-star js-star-badge" style="{{if not .Article.IsStarred}}display:none;{{end}}">★</span>
+              {{.Article.Title}}
+            </a>
           </div>
           {{if .Snippet}}
           <p class="article-excerpt snippet">{{.Snippet}}</p>
@@ -100,7 +102,7 @@
           <p class="article-excerpt">{{.Article.Excerpt}}</p>
           {{end}}
           <div class="meta-row">
-            <span>{{.Article.SiteHost}}</span>
+            <a class="meta-link article-site-link" href="/sites/{{.Article.SitePublicID}}" title="前往站点主页">{{.Article.SiteDisplayName}}</a>
             {{if eq $.SortBy "published"}}
               {{if .Article.PublishedAt}}
               <span title="发布 {{shortDate .Article.PublishedAt}} · 归档 {{if .Article.ArchivedAt}}{{shortDate .Article.ArchivedAt}}{{else}}{{shortDate .Article.CreatedAt}}{{end}}">发布 {{shortDate .Article.PublishedAt}}</span>
@@ -114,7 +116,7 @@
             {{template "article_meta_badges" .Article}}
           </div>
         </div>
-      </a>
+      </div>
       <div class="quick-actions">
         <button
           type="button"

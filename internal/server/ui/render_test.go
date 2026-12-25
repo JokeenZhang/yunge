@@ -452,3 +452,22 @@ func TestRenderMarkdownAnchorEdgeCases(t *testing.T) {
 		t.Fatalf("expected colliding note heading to fall back to note-sec-1, got:\n%s", nfc)
 	}
 }
+
+func TestRenderMarkdownExternalImagesAttributesAndCount(t *testing.T) {
+	md := strings.Join([]string{
+		"![外链一](https://cdn.example.com/a.png)",
+		"![外链二](http://img.example.org/b.jpg)",
+		"![本地](../../../../_blobs/aa/bb/local.webp)",
+	}, "\n")
+	res, err := RenderMarkdownWithOptions(md, RenderOptions{ArticleID: "art-ext-img"})
+	if err != nil {
+		t.Fatalf("render external images: %v", err)
+	}
+	if res.ExternalImageCount != 2 {
+		t.Fatalf("expected ExternalImageCount=2, got %d; html:\n%s", res.ExternalImageCount, res.HTML)
+	}
+	s := string(res.HTML)
+	if strings.Count(s, `referrerpolicy="no-referrer"`) != 2 || strings.Count(s, `data-ext-img="1"`) != 2 {
+		t.Fatalf("expected no-referrer and data-ext-img only on the 2 external images:\n%s", s)
+	}
+}
