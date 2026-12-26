@@ -406,7 +406,11 @@ func (h *Handler) SyncSite(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to load site")
 		return
 	}
-	job, err := h.scheduler.Enqueue(r.Context(), "discover_site", site.BaseURL, site.ID, "", queue.PrioritySiteHarvest)
+	entryURL := site.BaseURL
+	if saved := strings.TrimSpace(site.Config.DiscoveryEntryURL); saved != "" {
+		entryURL = saved
+	}
+	job, err := h.scheduler.Enqueue(r.Context(), "discover_site", entryURL, site.ID, "", queue.PrioritySiteHarvest)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to enqueue sync job")
 		return

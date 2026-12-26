@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -102,6 +103,115 @@ type Engine struct {
 	bgClosed  bool
 	bgActive  int
 	leaseHook func() (func(), bool)
+
+	batchMu    sync.Mutex
+	batchMeta  map[string]batchOriginMeta
+	batchOrder []string
+}
+
+type batchOriginMeta struct {
+	entryURL string
+	opts     DiscoverOptions
+}
+
+func toSiteDiscoveryOptions(opts DiscoverOptions) *meta.SiteDiscoveryOptions {
+	return &meta.SiteDiscoveryOptions{
+		RecursiveGitHubTree: opts.RecursiveGitHubTree,
+		EntryPageOnly:       opts.EntryPageOnly,
+		FollowPagination:    opts.FollowPagination,
+		MaxPages:            opts.MaxPages,
+		UseBrowserFallback:  opts.UseBrowserFallback,
+	}
+}
+
+func fromSiteDiscoveryOptions(o *meta.SiteDiscoveryOptions) DiscoverOptions {
+	if o == nil {
+		return DiscoverOptions{}
+	}
+	return DiscoverOptions{
+		RecursiveGitHubTree: o.RecursiveGitHubTree,
+		EntryPageOnly:       o.EntryPageOnly,
+		FollowPagination:    o.FollowPagination,
+		MaxPages:            o.MaxPages,
+		UseBrowserFallback:  o.UseBrowserFallback,
+	}
+}
+
+func (e *Engine) setBatchMeta(batchID, entryURL string, opts DiscoverOptions) {
+	e.batchMu.Lock()
+	defer e.batchMu.Unlock()
+	if e.batchMeta == nil {
+		e.batchMeta = make(map[string]batchOriginMeta)
+	}
+	if _, exists := e.batchMeta[batchID]; !exists {
+		if len(e.batchOrder) >= 64 {
+			oldest := e.batchOrder[0]
+			e.batchOrder = e.batchOrder[1:]
+			delete(e.batchMeta, oldest)
+		}
+		e.batchOrder = append(e.batchOrder, batchID)
+	}
+	e.batchMeta[batchID] = batchOriginMeta{entryURL: entryURL, opts: opts}
+}
+
+func (e *Engine) getBatchMeta(batchID string) (batchOriginMeta, bool) {
+	e.batchMu.Lock()
+	defer e.batchMu.Unlock()
+	bm, ok := e.batchMeta[batchID]
+	return bm, ok
+}
+
+type archiveQueueItem struct {
+	url   string
+	depth int
+}
+
+type archiveQueue struct {
+	targetHost string
+	visited    map[string]bool
+	queued     map[string]bool
+	catQ       []archiveQueueItem
+	pagerQ     []archiveQueueItem
+}
+
+func newArchiveQueue(targetHost string) *archiveQueue {
+	return &archiveQueue{
+		targetHost: targetHost,
+		visited:    make(map[string]bool),
+		queued:     make(map[string]bool),
+	}
+}
+
+func (q *archiveQueue) enqueue(raw string, depth int, priority bool) {
+	canon, h, err := capture.CanonicalizeURL(raw)
+	if err != nil || h != q.targetHost || q.visited[canon] || q.queued[canon] {
+		return
+	}
+	q.queued[canon] = true
+	item := archiveQueueItem{url: canon, depth: depth}
+	if priority {
+		q.catQ = append(q.catQ, item)
+	} else {
+		q.pagerQ = append(q.pagerQ, item)
+	}
+}
+
+func (q *archiveQueue) remaining() int {
+	return len(q.catQ) + len(q.pagerQ)
+}
+
+func (q *archiveQueue) next() (archiveQueueItem, bool) {
+	if len(q.catQ) > 0 {
+		cur := q.catQ[0]
+		q.catQ = q.catQ[1:]
+		return cur, true
+	}
+	if len(q.pagerQ) > 0 {
+		cur := q.pagerQ[0]
+		q.pagerQ = q.pagerQ[1:]
+		return cur, true
+	}
+	return archiveQueueItem{}, false
 }
 
 // DiscoverOptions controls optional discovery behaviors (all disabled by default).
@@ -193,23 +303,28 @@ func (e *Engine) SetHTTPClient(c *http.Client) {
 
 // CommitRequest configures Dry-Run filtering and site assignment before batch enqueueing.
 type CommitRequest struct {
-	SelectedPrefixes []string `json:"selected_prefixes"`
-	SelectedURLs     []string `json:"selected_urls"`
-	IncludeRegex     string   `json:"include_regex"`
-	ExcludeRegex     string   `json:"exclude_regex"`
-	GroupID          string   `json:"group_id"`
-	Title            string   `json:"title"`
-	ContentSelector  string   `json:"content_selector"`
-	RemoveSelectors  []string `json:"remove_selectors"`
-	RateLimitMS      int      `json:"rate_limit_ms,omitempty"`
-	SyncEnabled      bool     `json:"sync_enabled"`
+	SelectedPrefixes   []string `json:"selected_prefixes"`
+	SelectedURLs       []string `json:"selected_urls"`
+	IncludeRegex       string   `json:"include_regex"`
+	ExcludeRegex       string   `json:"exclude_regex"`
+	ClearEmptyRegex    bool     `json:"clear_empty_regex,omitempty"`
+	GroupID            string   `json:"group_id"`
+	Title              string   `json:"title"`
+	ContentSelector    string   `json:"content_selector"`
+	RemoveSelectors    []string `json:"remove_selectors"`
+	RateLimitMS        int      `json:"rate_limit_ms,omitempty"`
+	SyncEnabled        bool     `json:"sync_enabled"`
+	IncludeIncomplete  bool     `json:"include_incomplete,omitempty"`
+	ExpandYearPrefixes bool     `json:"expand_year_prefixes,omitempty"`
 }
 
 // CommitResult summarizes a committed discovery harvest batch.
 type CommitResult struct {
-	SiteID        string `json:"site_id"`
-	EnqueuedCount int    `json:"enqueued_count"`
-	SkippedCount  int    `json:"skipped_count"`
+	SiteID           string `json:"site_id"`
+	DiscoveredTotal  int    `json:"discovered_total"`
+	FilteredArchived int    `json:"filtered_archived"`
+	EnqueuedCount    int    `json:"enqueued_count"`
+	SkippedCount     int    `json:"skipped_count"`
 }
 
 // Discover probes entryURL with default options (recursive GitHub tree scan disabled).
@@ -279,9 +394,27 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 	)
 
 	batchID := meta.NewID()
+	e.setBatchMeta(batchID, canonEntry, opts)
 	seen := make(map[string]meta.DiscoveryCandidate)
+	archiveHashes := make(map[string]bool)
 	excludedCounts := make(map[string]int)
 	activeCount := 0
+	markArchive := func(rawURL string) {
+		canon, cHost, cErr := capture.CanonicalizeURL(rawURL)
+		if cErr != nil || cHost != host {
+			return
+		}
+		hash := capture.URLHash(canon)
+		archiveHashes[hash] = true
+		if prev, exists := seen[hash]; exists {
+			delete(seen, hash)
+			if prev.Decision == "pending" {
+				activeCount--
+			} else if prev.Decision == "excluded" && excludedCounts[prev.PathPrefix] > 0 {
+				excludedCounts[prev.PathPrefix]--
+			}
+		}
+	}
 	addCandidate := func(rawURL, via, lastMod string) {
 		canon, cHost, cErr := capture.CanonicalizeURL(rawURL)
 		if cErr != nil || cHost != host {
@@ -291,6 +424,9 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 			return
 		}
 		hash := capture.URLHash(canon)
+		if archiveHashes[hash] {
+			return
+		}
 		if _, dup := seen[hash]; dup {
 			return
 		}
@@ -364,7 +500,7 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 	} else if opts.EntryPageOnly || opts.FollowPagination {
 		// Entry-page or deep-pagination mode: traverse entry page, pagination links, and archive indexes.
 		var entryTitle, entryHTML string
-		entryTitle, entryHTML, primaryFetchErr = e.discoverEntryPageMeta(fetchCtx, site.ID, canonEntry, baseOrigin, host, site.Title, opts, maxPages, addCandidate)
+		entryTitle, entryHTML, primaryFetchErr = e.discoverEntryPageMeta(fetchCtx, site.ID, canonEntry, baseOrigin, host, site.Title, opts, maxPages, addCandidate, markArchive)
 		if site.ID == "" {
 			if entryTitle != "" && site.Title == host {
 				pendingTitle = entryTitle
@@ -454,7 +590,7 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 			if entryErr == nil {
 				rawSeeds = append([]string{canonEntry}, rawSeeds...)
 			}
-			fbTitle, fbHTML, fbURL := e.crawlArchives(fetchCtx, rawSeeds, host, opts.UseBrowserFallback, maxPages, addCandidate)
+			fbTitle, fbHTML, fbURL := e.crawlArchives(fetchCtx, rawSeeds, host, opts.UseBrowserFallback, maxPages, addCandidate, markArchive)
 			if entryErr != nil && fbHTML != "" {
 				if fbTitle != "" && site.Title == host {
 					if site.ID != "" {
@@ -552,6 +688,134 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 	return e.metaDB.GetDiscoveryBatch(ctx, batchID, true)
 }
 
+var yearPrefixRE = regexp.MustCompile(`^/\d{4}/$`)
+
+func (e *Engine) syncSiteJSON(ctx context.Context, site meta.Site) {
+	gName, gIcon := "", ""
+	if site.GroupID != "" {
+		g, gErr := e.metaDB.GetSiteGroup(ctx, site.GroupID)
+		if gErr != nil {
+			e.logger.Warn("load site group before syncing site.json failed", "site_id", site.ID, "group_id", site.GroupID, "err", gErr)
+			return
+		}
+		gName, gIcon = g.Name, g.Icon
+	}
+	if err := vault.SyncSiteMeta(e.vaultDir, site, gName, gIcon); err != nil {
+		e.logger.Warn("sync site.json failed", "site_id", site.ID, "err", err)
+	}
+}
+
+func (e *Engine) persistSiteSyncSummary(ctx context.Context, siteID string, summary meta.SiteSyncSummary) {
+	if siteID == "" {
+		return
+	}
+	latest, err := e.metaDB.GetSite(ctx, siteID)
+	if err != nil {
+		e.logger.Warn("reload site before saving sync summary failed", "site_id", siteID, "err", err)
+		return
+	}
+	cfg := latest.Config
+	cfg.LastSyncSummary = &summary
+	updated, uErr := e.metaDB.UpdateSite(ctx, latest.ID, meta.SitePatch{Config: &cfg})
+	if uErr != nil {
+		e.logger.Warn("persist site sync summary failed", "site_id", siteID, "err", uErr)
+		return
+	}
+	e.syncSiteJSON(ctx, updated)
+}
+
+func normalizeUniqueSorted(items []string) []string {
+	seen := make(map[string]bool, len(items))
+	out := make([]string, 0, len(items))
+	for _, s := range items {
+		trimmed := strings.TrimSpace(s)
+		if trimmed == "" || seen[trimmed] {
+			continue
+		}
+		seen[trimmed] = true
+		out = append(out, trimmed)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// SyncSite re-runs discovery for a tracked site using its persisted discovery configuration,
+// filters out already-archived articles, enqueues only newly discovered URLs, and records
+// a sync summary regardless of whether automatic SyncEnabled is turned on.
+func (e *Engine) SyncSite(ctx context.Context, targetURL, siteID string) (int, error) {
+	var site meta.Site
+	if strings.TrimSpace(siteID) != "" {
+		s, err := e.metaDB.GetSite(ctx, siteID)
+		if err != nil {
+			e.logger.Warn("site sync load site failed", "site_id", siteID, "err", err)
+			return 0, fmt.Errorf("load site for sync: %w", err)
+		}
+		site = s
+	}
+
+	entryURL := strings.TrimSpace(targetURL)
+	if site.ID != "" {
+		savedEntry := strings.TrimSpace(site.Config.DiscoveryEntryURL)
+		if savedEntry != "" && (entryURL == "" || strings.TrimRight(entryURL, "/") == strings.TrimRight(site.BaseURL, "/")) {
+			entryURL = savedEntry
+		} else if entryURL == "" {
+			entryURL = site.BaseURL
+		}
+	}
+	opts := fromSiteDiscoveryOptions(site.Config.DiscoveryOptions)
+
+	view, err := e.DiscoverWithOptions(ctx, entryURL, opts)
+	if err != nil {
+		e.persistSiteSyncSummary(ctx, site.ID, meta.SiteSyncSummary{
+			At:    meta.NowRFC3339(),
+			Error: err.Error(),
+		})
+		return 0, err
+	}
+
+	// Re-read the latest site row after network probing so concurrent edits to sync_enabled,
+	// group_id, or selected_prefixes made during discovery are never clobbered.
+	commitSite := site
+	targetSiteID := site.ID
+	if targetSiteID == "" {
+		targetSiteID = view.Site.ID
+	}
+	if targetSiteID != "" {
+		latest, gErr := e.metaDB.GetSite(ctx, targetSiteID)
+		if gErr != nil {
+			e.logger.Warn("reload site before sync commit failed; falling back to snapshot", "site_id", targetSiteID, "err", gErr)
+		} else {
+			commitSite = latest
+		}
+	}
+
+	res, err := e.Commit(ctx, view.BatchID, CommitRequest{
+		SelectedPrefixes:   commitSite.Config.SelectedPrefixes,
+		GroupID:            commitSite.GroupID,
+		SyncEnabled:        commitSite.SyncEnabled,
+		IncludeIncomplete:  false,
+		ExpandYearPrefixes: true,
+	})
+	if err != nil {
+		e.persistSiteSyncSummary(ctx, site.ID, meta.SiteSyncSummary{
+			At:              meta.NowRFC3339(),
+			DiscoveredTotal: view.Total,
+			Error:           err.Error(),
+		})
+		return 0, err
+	}
+
+	e.logger.Info("site sync finished",
+		"site_id", res.SiteID,
+		"entry_url", logging.RedactURL(entryURL),
+		"discovered", res.DiscoveredTotal,
+		"filtered_archived", res.FilteredArchived,
+		"enqueued", res.EnqueuedCount,
+		"skipped", res.SkippedCount,
+	)
+	return res.EnqueuedCount, nil
+}
+
 // Commit marks selected candidates from a Dry-Run batch, updates site config/group as tracked,
 // syncs site.json, and enqueues capture_static jobs at PrioritySiteHarvest (80).
 func (e *Engine) Commit(ctx context.Context, batchID string, req CommitRequest) (CommitResult, error) {
@@ -562,7 +826,7 @@ func (e *Engine) Commit(ctx context.Context, batchID string, req CommitRequest) 
 
 	var incRE, excRE *regexp.Regexp
 	incPattern := strings.TrimSpace(req.IncludeRegex)
-	if incPattern == "" && len(view.Site.Config.IncludePatterns) > 0 {
+	if !req.ClearEmptyRegex && incPattern == "" && len(view.Site.Config.IncludePatterns) > 0 {
 		incPattern = strings.TrimSpace(view.Site.Config.IncludePatterns[0])
 	}
 	if incPattern != "" {
@@ -572,7 +836,7 @@ func (e *Engine) Commit(ctx context.Context, batchID string, req CommitRequest) 
 		}
 	}
 	excPattern := strings.TrimSpace(req.ExcludeRegex)
-	if excPattern == "" && len(view.Site.Config.ExcludePatterns) > 0 {
+	if !req.ClearEmptyRegex && excPattern == "" && len(view.Site.Config.ExcludePatterns) > 0 {
 		excPattern = strings.TrimSpace(view.Site.Config.ExcludePatterns[0])
 	}
 	if excPattern != "" {
@@ -582,9 +846,43 @@ func (e *Engine) Commit(ctx context.Context, batchID string, req CommitRequest) 
 		}
 	}
 
+	// Resolve persisted discovery entry URL & options from in-memory metadata or discovery_tasks.
+	origin, hasOrigin := e.getBatchMeta(batchID)
+	if !hasOrigin {
+		if task, tErr := e.metaDB.GetDiscoveryTaskByBatchID(ctx, batchID); tErr == nil {
+			var decodedOpts DiscoverOptions
+			if strings.TrimSpace(task.OptionsJSON) != "" {
+				if uErr := json.Unmarshal([]byte(task.OptionsJSON), &decodedOpts); uErr != nil {
+					e.logger.Warn("decode discovery task options failed during commit", "batch_id", batchID, "err", uErr)
+				}
+			}
+			origin = batchOriginMeta{entryURL: task.EntryURL, opts: decodedOpts}
+			hasOrigin = true
+		}
+	}
+
 	// Promote site to tracked with updated blogger metadata & extraction rules.
 	mode := "tracked"
 	cfg := view.Site.Config
+	if hasOrigin && strings.TrimSpace(origin.entryURL) != "" {
+		cfg.DiscoveryEntryURL = strings.TrimSpace(origin.entryURL)
+		cfg.DiscoveryOptions = toSiteDiscoveryOptions(origin.opts)
+	}
+	if len(req.SelectedPrefixes) > 0 {
+		fullyArchived := make(map[string]bool)
+		for _, cl := range view.Clusters {
+			if cl.ActionableCount == 0 && cl.ArchivedCount > 0 {
+				fullyArchived[cl.PathPrefix] = true
+			}
+		}
+		merged := append([]string(nil), req.SelectedPrefixes...)
+		for _, prev := range view.Site.Config.SelectedPrefixes {
+			if fullyArchived[prev] {
+				merged = append(merged, prev)
+			}
+		}
+		cfg.SelectedPrefixes = normalizeUniqueSorted(merged)
+	}
 	if strings.TrimSpace(req.ContentSelector) != "" {
 		cfg.ContentSelector = strings.TrimSpace(req.ContentSelector)
 	} else if def := capture.DefaultContentSelector(view.Site.Host); def != "" && cfg.ContentSelector == "" {
@@ -593,11 +891,24 @@ func (e *Engine) Commit(ctx context.Context, batchID string, req CommitRequest) 
 	if req.RemoveSelectors != nil {
 		cfg.RemoveSelectors = req.RemoveSelectors
 	}
-	if strings.TrimSpace(req.IncludeRegex) != "" {
-		cfg.IncludePatterns = []string{strings.TrimSpace(req.IncludeRegex)}
-	}
-	if strings.TrimSpace(req.ExcludeRegex) != "" {
-		cfg.ExcludePatterns = []string{strings.TrimSpace(req.ExcludeRegex)}
+	if req.ClearEmptyRegex {
+		if incPattern != "" {
+			cfg.IncludePatterns = []string{incPattern}
+		} else {
+			cfg.IncludePatterns = nil
+		}
+		if excPattern != "" {
+			cfg.ExcludePatterns = []string{excPattern}
+		} else {
+			cfg.ExcludePatterns = nil
+		}
+	} else {
+		if strings.TrimSpace(req.IncludeRegex) != "" {
+			cfg.IncludePatterns = []string{strings.TrimSpace(req.IncludeRegex)}
+		}
+		if strings.TrimSpace(req.ExcludeRegex) != "" {
+			cfg.ExcludePatterns = []string{strings.TrimSpace(req.ExcludeRegex)}
+		}
 	}
 	if err := meta.ValidateSiteRateLimitMS(req.RateLimitMS); err != nil {
 		return CommitResult{}, err
@@ -622,19 +933,15 @@ func (e *Engine) Commit(ctx context.Context, batchID string, req CommitRequest) 
 	if err != nil {
 		return CommitResult{}, fmt.Errorf("update site for harvest: %w", err)
 	}
-	gName, gIcon := "", ""
-	if updatedSite.GroupID != "" {
-		if g, gErr := e.metaDB.GetSiteGroup(ctx, updatedSite.GroupID); gErr == nil {
-			gName, gIcon = g.Name, g.Icon
-		}
-	}
-	if err := vault.SyncSiteMeta(e.vaultDir, updatedSite, gName, gIcon); err != nil {
-		e.logger.Warn("sync site.json during discovery commit failed", "site_id", updatedSite.ID, "err", err)
-	}
+	e.syncSiteJSON(ctx, updatedSite)
 
 	prefixSet := make(map[string]bool, len(req.SelectedPrefixes))
+	matchAnyYearPrefix := false
 	for _, p := range req.SelectedPrefixes {
 		prefixSet[p] = true
+		if req.ExpandYearPrefixes && yearPrefixRE.MatchString(p) {
+			matchAnyYearPrefix = true
+		}
 	}
 	urlSet := make(map[string]bool, len(req.SelectedURLs))
 	for _, u := range req.SelectedURLs {
@@ -643,10 +950,16 @@ func (e *Engine) Commit(ctx context.Context, batchID string, req CommitRequest) 
 
 	var res CommitResult
 	res.SiteID = updatedSite.ID
+	res.DiscoveredTotal = view.Total
 	var enqueueItems []queue.EnqueueItem
 	var enqueuedIDs, excludedIDs []int64
 	for _, c := range view.Candidates {
-		if c.Decision == "already_archived" || c.Decision == "enqueued" {
+		if c.Decision == "enqueued" {
+			res.SkippedCount++
+			continue
+		}
+		if c.Decision == "already_archived" && !(req.IncludeIncomplete && c.IsIncomplete) {
+			res.FilteredArchived++
 			res.SkippedCount++
 			continue
 		}
@@ -654,9 +967,9 @@ func (e *Engine) Commit(ctx context.Context, batchID string, req CommitRequest) 
 		if len(urlSet) > 0 {
 			matched = urlSet[c.URL] || urlSet[c.CanonicalURL]
 		} else if len(prefixSet) > 0 {
-			matched = prefixSet[c.PathPrefix]
+			matched = prefixSet[c.PathPrefix] || (matchAnyYearPrefix && yearPrefixRE.MatchString(c.PathPrefix))
 		} else {
-			matched = c.Decision == "pending"
+			matched = c.Decision == "pending" || (req.IncludeIncomplete && c.IsIncomplete)
 		}
 		if matched && incRE != nil && !incRE.MatchString(c.CanonicalURL) {
 			matched = false
@@ -665,7 +978,9 @@ func (e *Engine) Commit(ctx context.Context, batchID string, req CommitRequest) 
 			matched = false
 		}
 		if !matched {
-			excludedIDs = append(excludedIDs, c.ID)
+			if c.Decision != "already_archived" {
+				excludedIDs = append(excludedIDs, c.ID)
+			}
 			res.SkippedCount++
 			continue
 		}
@@ -693,6 +1008,14 @@ func (e *Engine) Commit(ctx context.Context, batchID string, req CommitRequest) 
 	}
 	res.EnqueuedCount = inserted
 	res.SkippedCount += len(enqueuedIDs) - inserted
+
+	e.persistSiteSyncSummary(ctx, updatedSite.ID, meta.SiteSyncSummary{
+		At:               meta.NowRFC3339(),
+		DiscoveredTotal:  res.DiscoveredTotal,
+		FilteredArchived: res.FilteredArchived,
+		EnqueuedCount:    res.EnqueuedCount,
+		SkippedCount:     res.SkippedCount,
+	})
 	return res, nil
 }
 
@@ -937,45 +1260,37 @@ func (e *Engine) discoverFeed(ctx context.Context, feedURL string, add func(stri
 	return true
 }
 
-func (e *Engine) crawlArchives(ctx context.Context, seeds []string, targetHost string, useBrowserFallback bool, maxPages int, add func(string, string, string)) (string, string, string) {
-	type queueItem struct {
-		url   string
-		depth int
-	}
+func (e *Engine) crawlArchives(ctx context.Context, seeds []string, targetHost string, useBrowserFallback bool, maxPages int, add func(string, string, string), markArchive func(string)) (string, string, string) {
 	if maxPages <= 0 {
 		maxPages = maxPaginationVisits
 	}
-	visited := make(map[string]bool)
-	queued := make(map[string]bool)
-	q := make([]queueItem, 0, len(seeds))
+	aq := newArchiveQueue(targetHost)
 	for _, s := range seeds {
-		canon, h, err := capture.CanonicalizeURL(s)
-		if err != nil || h != targetHost {
-			continue
-		}
-		if !queued[canon] {
-			queued[canon] = true
-			q = append(q, queueItem{url: canon, depth: 0})
-		}
+		aq.enqueue(s, 0, true)
 	}
 	succeeded := 0
 	attempts := 0
 	maxAttempts := maxPages * 2
 	var firstTitle, firstHTML, firstURL string
-	for len(q) > 0 && succeeded < maxPages && attempts < maxAttempts {
+	for aq.remaining() > 0 && succeeded < maxPages && attempts < maxAttempts {
 		if ctx.Err() != nil {
 			return firstTitle, firstHTML, firstURL
 		}
-		cur := q[0]
-		q = q[1:]
-		if cur.depth > maxArchiveDepth || visited[cur.url] {
+		cur, ok := aq.next()
+		if !ok {
+			break
+		}
+		if cur.depth > maxArchiveDepth || aq.visited[cur.url] {
 			continue
 		}
 		if attempts > 0 && !e.sleepPolite(ctx) {
 			return firstTitle, firstHTML, firstURL
 		}
-		visited[cur.url] = true
+		aq.visited[cur.url] = true
 		attempts++
+		if markArchive != nil {
+			markArchive(cur.url)
+		}
 
 		htmlStr, _, err := e.fetchHTMLWithFallback(ctx, cur.url, useBrowserFallback)
 		if err != nil {
@@ -1015,20 +1330,25 @@ func (e *Engine) crawlArchives(ctx context.Context, seeds []string, targetHost s
 				return
 			}
 			if isPaginationOrArchiveLink(a, abs) {
-				if cur.depth+1 <= maxArchiveDepth && !visited[nextCanon] && !queued[nextCanon] {
-					queued[nextCanon] = true
-					q = append(q, queueItem{url: nextCanon, depth: cur.depth + 1})
+				if markArchive != nil {
+					markArchive(nextCanon)
+				}
+				if cur.depth+1 <= maxArchiveDepth {
+					aq.enqueue(nextCanon, cur.depth+1, isPriorityArchivePath(abs))
 				}
 				return
 			}
 			if isPurePaginationURL(abs) {
+				if markArchive != nil {
+					markArchive(nextCanon)
+				}
 				return
 			}
 			add(nextCanon, "archive_crawl", "")
 		})
 	}
-	if len(q) > 0 && succeeded < maxPages && attempts >= maxAttempts {
-		e.logger.Warn("archive crawl stopped at attempt cap", "host", targetHost, "succeeded", succeeded, "attempts", attempts, "remaining", len(q))
+	if aq.remaining() > 0 && succeeded < maxPages && attempts >= maxAttempts {
+		e.logger.Warn("archive crawl stopped at attempt cap", "host", targetHost, "succeeded", succeeded, "attempts", attempts, "remaining", aq.remaining())
 	}
 	return firstTitle, firstHTML, firstURL
 }
@@ -1255,33 +1575,23 @@ func extractSiteTitle(pageHTML, entryURL string) string {
 	return title
 }
 
-func (e *Engine) discoverEntryPageMeta(ctx context.Context, siteID, entryURL, baseOrigin, targetHost, currentTitle string, opts DiscoverOptions, maxPages int, add func(string, string, string)) (string, string, error) {
-	type queueItem struct {
-		url   string
-		depth int
-	}
+func (e *Engine) discoverEntryPageMeta(ctx context.Context, siteID, entryURL, baseOrigin, targetHost, currentTitle string, opts DiscoverOptions, maxPages int, add func(string, string, string), markArchive func(string)) (string, string, error) {
 	if maxPages <= 0 {
 		maxPages = maxPaginationVisits
 	}
-	visited := make(map[string]bool)
-	queued := make(map[string]bool)
-	q := []queueItem{}
-	enqueue := func(raw string, depth int) {
-		canon, h, err := capture.CanonicalizeURL(raw)
-		if err != nil || h != targetHost || visited[canon] || queued[canon] {
-			return
-		}
-		queued[canon] = true
-		q = append(q, queueItem{url: canon, depth: depth})
-	}
-	enqueue(entryURL, 0)
+	aq := newArchiveQueue(targetHost)
+	aq.enqueue(entryURL, 0, true)
 	// Seed ruanyifeng.com's canonical archive index only on exact domain or subdomain match.
 	lowerHost := strings.ToLower(targetHost)
 	if opts.FollowPagination && (lowerHost == "ruanyifeng.com" || strings.HasSuffix(lowerHost, ".ruanyifeng.com")) {
 		if u, err := url.Parse(entryURL); err == nil {
 			p := strings.TrimRight(strings.ToLower(u.Path), "/")
 			if p == "" || p == "/blog" {
-				enqueue(baseOrigin+"/blog/archives.html", 1)
+				archiveSeed := baseOrigin + "/blog/archives.html"
+				if markArchive != nil {
+					markArchive(archiveSeed)
+				}
+				aq.enqueue(archiveSeed, 1, true)
 			}
 		}
 	}
@@ -1290,23 +1600,28 @@ func (e *Engine) discoverEntryPageMeta(ctx context.Context, siteID, entryURL, ba
 	attempts := 0
 	maxAttempts := maxPages * 2
 	var firstTitle, firstHTML string
-	for len(q) > 0 && succeeded < maxPages && attempts < maxAttempts {
+	for aq.remaining() > 0 && succeeded < maxPages && attempts < maxAttempts {
 		if ctx.Err() != nil {
 			break
 		}
-		cur := q[0]
-		q = q[1:]
+		cur, ok := aq.next()
+		if !ok {
+			break
+		}
 		if !opts.FollowPagination && cur.depth > maxArchiveDepth {
 			continue
 		}
-		if visited[cur.url] {
+		if aq.visited[cur.url] {
 			continue
 		}
 		if attempts > 0 && !e.sleepPolite(ctx) {
 			break
 		}
-		visited[cur.url] = true
+		aq.visited[cur.url] = true
 		attempts++
+		if cur.depth > 0 && markArchive != nil {
+			markArchive(cur.url)
+		}
 
 		htmlStr, _, err := e.fetchHTMLWithFallback(ctx, cur.url, opts.UseBrowserFallback)
 		if err != nil {
@@ -1360,7 +1675,10 @@ func (e *Engine) discoverEntryPageMeta(ctx context.Context, siteID, entryURL, ba
 					return
 				}
 				if isPaginationOrArchiveLink(a, abs) {
-					enqueue(nextCanon, cur.depth+1)
+					if markArchive != nil {
+						markArchive(nextCanon)
+					}
+					aq.enqueue(nextCanon, cur.depth+1, isPriorityArchivePath(abs))
 				}
 			})
 		}
@@ -1398,13 +1716,16 @@ func (e *Engine) discoverEntryPageMeta(ctx context.Context, siteID, entryURL, ba
 				return
 			}
 			if isPaginationOrArchiveLink(a, abs) || isPurePaginationURL(abs) {
+				if markArchive != nil {
+					markArchive(nextCanon)
+				}
 				return
 			}
 			add(nextCanon, "archive_crawl", "")
 		})
 	}
-	if len(q) > 0 && succeeded < maxPages && attempts >= maxAttempts {
-		e.logger.Warn("entry page discovery stopped at attempt cap", "host", targetHost, "succeeded", succeeded, "attempts", attempts, "remaining", len(q))
+	if aq.remaining() > 0 && succeeded < maxPages && attempts >= maxAttempts {
+		e.logger.Warn("entry page discovery stopped at attempt cap", "host", targetHost, "succeeded", succeeded, "attempts", attempts, "remaining", aq.remaining())
 	}
 	return firstTitle, firstHTML, nil
 }
@@ -1412,6 +1733,7 @@ func (e *Engine) discoverEntryPageMeta(ctx context.Context, siteID, entryURL, ba
 var (
 	pagePathRE           = regexp.MustCompile(`(?i)/(?:page|p)/\d+(?:/|$)`)
 	archiveIndexRE       = regexp.MustCompile(`(?i)(?:^/(?:blog|posts|articles)/?$|/blog/archives(?:\.html)?/?$|/archives?/?$|/blog/\d{4}/(?:\d{2}/)?(?:index\.html)?$|/archives/\d{4}/(?:\d{2}/)?$)`)
+	priorityArchiveIdxRE = regexp.MustCompile(`(?i)(?:^/blog/archives(?:\.html)?/?$|^/archives?/?$)`)
 	monthlyArchiveRE     = regexp.MustCompile(`(?i)^/\d{4}/\d{2}/?$`)
 	pagerLabelWordRE     = regexp.MustCompile(`(?i)\b(?:older(?:\s+(?:posts?|entries|articles?))?|next(?:\s+page)?|prev(?:ious)?(?:\s+(?:posts?|entries|page))?)\b`)
 	pagerContainerSel    = ".pagination, .pager, .page-numbers, .nav-links, .nav-previous, .archive-nav, .module-archives"
@@ -1428,6 +1750,13 @@ var (
 		"archives":   true,
 	}
 )
+
+func isPriorityArchivePath(abs *url.URL) bool {
+	if isCategoryArchivePath(abs) {
+		return true
+	}
+	return abs.Query().Get("p") == "" && priorityArchiveIdxRE.MatchString(abs.Path)
+}
 
 func isCategoryArchivePath(abs *url.URL) bool {
 	if abs.RawQuery != "" || abs.Path == "/" || !strings.HasSuffix(abs.Path, "/") || path.Ext(abs.Path) != "" {

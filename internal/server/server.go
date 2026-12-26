@@ -82,6 +82,9 @@ func New(
 	if !authEnabled {
 		logger.Warn("YUNGE_API_TOKEN is unset; running WITHOUT authentication (local development only)")
 	}
+	if runner != nil && disc != nil {
+		runner.SetDiscoverFunc(disc.SyncSite)
+	}
 
 	gs := globalsearch.New(metaDB, searchDB, logger)
 	apiH := api.NewHandler(metaDB, searchDB, scheduler, runner, pipeline, disc, vaultDir, logger)
@@ -265,6 +268,7 @@ func New(
 	mux.Handle("GET /go/{id}", s.requireUIAuth(http.HandlerFunc(uiH.GoArticleRedirect)))
 	mux.Handle("GET /search", s.requireUIAuth(http.HandlerFunc(uiH.GlobalSearchPage)))
 	mux.Handle("POST /capture", s.requireUIAuth(http.HandlerFunc(uiH.CaptureSubmit)))
+	mux.Handle("GET /articles/list-items", s.requireUIAuth(http.HandlerFunc(uiH.ReaderListItemsJSON)))
 	mux.Handle("GET /articles/{id}", s.requireUIAuth(http.HandlerFunc(uiH.ArticlePage)))
 	mux.Handle("POST /articles/{id}/update", s.requireUIAuth(http.HandlerFunc(uiH.ArticleUpdate)))
 	mux.Handle("POST /articles/{id}/note-preview", s.requireUIAuth(http.HandlerFunc(uiH.NotePreviewSubmit)))

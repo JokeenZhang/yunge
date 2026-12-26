@@ -45,6 +45,7 @@ type DiscoveryCandidate struct {
 	DiscoveredVia string `json:"discovered_via"`
 	LastMod       string `json:"lastmod,omitempty"`
 	Decision      string `json:"decision"`
+	IsIncomplete  bool   `json:"is_incomplete,omitempty"`
 	CreatedAt     string `json:"created_at"`
 }
 
@@ -54,6 +55,7 @@ type PrefixCluster struct {
 	TotalCount        int      `json:"total_count"`
 	PendingCount      int      `json:"pending_count"`
 	ArchivedCount     int      `json:"archived_count"`
+	IncompleteCount   int      `json:"incomplete_count"`
 	ExcludedCount     int      `json:"excluded_count"`
 	EnqueuedCount     int      `json:"enqueued_count"`
 	ActionableCount   int      `json:"actionable_count"`
@@ -64,15 +66,16 @@ type PrefixCluster struct {
 
 // DiscoveryBatchView aggregates a discovery batch for Dry-Run preview and selection.
 type DiscoveryBatchView struct {
-	BatchID       string               `json:"batch_id"`
-	Site          Site                 `json:"site"`
-	Total         int                  `json:"total"`
-	PendingTotal  int                  `json:"pending_total"`
-	ArchivedTotal int                  `json:"archived_total"`
-	ExcludedTotal int                  `json:"excluded_total"`
-	EnqueuedTotal int                  `json:"enqueued_total"`
-	Clusters      []PrefixCluster      `json:"clusters"`
-	Candidates    []DiscoveryCandidate `json:"candidates,omitempty"`
+	BatchID         string               `json:"batch_id"`
+	Site            Site                 `json:"site"`
+	Total           int                  `json:"total"`
+	PendingTotal    int                  `json:"pending_total"`
+	ArchivedTotal   int                  `json:"archived_total"`
+	IncompleteTotal int                  `json:"incomplete_total"`
+	ExcludedTotal   int                  `json:"excluded_total"`
+	EnqueuedTotal   int                  `json:"enqueued_total"`
+	Clusters        []PrefixCluster      `json:"clusters"`
+	Candidates      []DiscoveryCandidate `json:"candidates,omitempty"`
 }
 
 // InsertDiscoveryCandidates inserts deduplicated candidates for a discovery batch
@@ -201,10 +204,67 @@ func (d *DB) GetDiscoveryBatch(ctx context.Context, batchID string, includeCandi
 		return DiscoveryBatchView{}, err
 	}
 
+	// Identify already_archived candidates whose stored articles are incomplete (partial/needs_manual/failed)
+	// and not manually marked low_value, so opt-in re-capture can include them.
+	archivedHashSet := make(map[string]struct{})
+	archivedHashes := make([]string, 0)
+	for _, c := range candidates {
+		if c.Decision != "already_archived" {
+			continue
+		}
+		if _, dup := archivedHashSet[c.URLHash]; dup {
+			continue
+		}
+		archivedHashSet[c.URLHash] = struct{}{}
+		archivedHashes = append(archivedHashes, c.URLHash)
+	}
+	incompleteSet := make(map[string]bool)
+	const chunk = 200
+	for i := 0; i < len(archivedHashes); i += chunk {
+		end := i + chunk
+		if end > len(archivedHashes) {
+			end = len(archivedHashes)
+		}
+		sub := archivedHashes[i:end]
+		ph := strings.Repeat("?,", len(sub))
+		ph = ph[:len(ph)-1]
+		args := make([]any, len(sub))
+		for j, h := range sub {
+			args[j] = h
+		}
+		aRows, qErr := d.read.QueryContext(
+			ctx,
+			`SELECT url_hash, archive_status, triage_status, triage_source
+			 FROM articles
+			 WHERE url_hash IN (`+ph+`)`,
+			args...,
+		)
+		if qErr != nil {
+			return DiscoveryBatchView{}, fmt.Errorf("check incomplete archived articles: %w", qErr)
+		}
+		for aRows.Next() {
+			var h, archiveStatus, triageStatus, triageSource string
+			if sErr := aRows.Scan(&h, &archiveStatus, &triageStatus, &triageSource); sErr != nil {
+				_ = aRows.Close()
+				return DiscoveryBatchView{}, fmt.Errorf("scan incomplete archived article: %w", sErr)
+			}
+			isIncomplete := (archiveStatus == "partial" || archiveStatus == "needs_manual" || archiveStatus == "failed") &&
+				!(triageStatus == "low_value" && triageSource == "manual")
+			if isIncomplete {
+				incompleteSet[h] = true
+			}
+		}
+		_ = aRows.Close()
+		if rErr := aRows.Err(); rErr != nil {
+			return DiscoveryBatchView{}, fmt.Errorf("iterate incomplete archived articles: %w", rErr)
+		}
+	}
+
 	clusterMap := make(map[string]*PrefixCluster)
 	var order []string
-	var pendingTotal, archivedTotal, excludedTotal, enqueuedTotal int
-	for _, c := range candidates {
+	var pendingTotal, archivedTotal, incompleteTotal, excludedTotal, enqueuedTotal int
+	for i := range candidates {
+		c := &candidates[i]
 		cl, ok := clusterMap[c.PathPrefix]
 		if !ok {
 			cl = &PrefixCluster{
@@ -222,6 +282,11 @@ func (d *DB) GetDiscoveryBatch(ctx context.Context, batchID string, includeCandi
 		case "already_archived":
 			cl.ArchivedCount++
 			archivedTotal++
+			if incompleteSet[c.URLHash] {
+				c.IsIncomplete = true
+				cl.IncompleteCount++
+				incompleteTotal++
+			}
 		case "excluded":
 			cl.ExcludedCount++
 			excludedTotal++
@@ -244,14 +309,15 @@ func (d *DB) GetDiscoveryBatch(ctx context.Context, batchID string, includeCandi
 	}
 
 	view := DiscoveryBatchView{
-		BatchID:       batchID,
-		Site:          site,
-		Total:         len(candidates),
-		PendingTotal:  pendingTotal,
-		ArchivedTotal: archivedTotal,
-		ExcludedTotal: excludedTotal,
-		EnqueuedTotal: enqueuedTotal,
-		Clusters:      clusters,
+		BatchID:         batchID,
+		Site:            site,
+		Total:           len(candidates),
+		PendingTotal:    pendingTotal,
+		ArchivedTotal:   archivedTotal,
+		IncompleteTotal: incompleteTotal,
+		ExcludedTotal:   excludedTotal,
+		EnqueuedTotal:   enqueuedTotal,
+		Clusters:        clusters,
 	}
 	if includeCandidates {
 		view.Candidates = candidates
@@ -484,6 +550,33 @@ func (d *DB) GetDiscoveryTask(ctx context.Context, id string) (DiscoveryTask, er
 	}
 	if err != nil {
 		return t, fmt.Errorf("get discovery task: %w", err)
+	}
+	return t, nil
+}
+
+// GetDiscoveryTaskByBatchID fetches the most recent discovery task associated with batchID.
+func (d *DB) GetDiscoveryTaskByBatchID(ctx context.Context, batchID string) (DiscoveryTask, error) {
+	var t DiscoveryTask
+	err := d.read.QueryRowContext(
+		ctx,
+		`SELECT id, entry_url, host, options_json, status,
+		        batch_id, site_title, total_count, pending_count, archived_count,
+		        error_msg, created_at, updated_at, finished_at
+		 FROM discovery_tasks
+		 WHERE batch_id = ?
+		 ORDER BY created_at DESC
+		 LIMIT 1`,
+		batchID,
+	).Scan(
+		&t.ID, &t.EntryURL, &t.Host, &t.OptionsJSON, &t.Status,
+		&t.BatchID, &t.SiteTitle, &t.TotalCount, &t.PendingCount, &t.ArchivedCount,
+		&t.ErrorMsg, &t.CreatedAt, &t.UpdatedAt, &t.FinishedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return t, ErrNotFound
+	}
+	if err != nil {
+		return t, fmt.Errorf("get discovery task by batch_id: %w", err)
 	}
 	return t, nil
 }

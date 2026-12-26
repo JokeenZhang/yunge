@@ -704,4 +704,13 @@ func TestMultiUserSetupLoginRBACAndIsolation(t *testing.T) {
 	if err := mgr2.sysDB.ReadPool().QueryRowContext(ctx, `SELECT max_concurrent_sites FROM user_queue_prefs WHERE user_id = ?`, migResp.User.ID).Scan(&syncedK); err != nil || syncedK != 5 {
 		t.Fatalf("expected owner user_queue_prefs synced to 5 after backup import, got %d err=%v", syncedK, err)
 	}
+
+	// Verify /articles/list-items route is registered and auth-gated symmetrically in multi-user mode.
+	liReq := httptest.NewRequest(http.MethodGet, "/articles/list-items?cursor=bad", nil)
+	liReq.AddCookie(ownerCookie)
+	liRec := httptest.NewRecorder()
+	h2.ServeHTTP(liRec, liReq)
+	if liRec.Code != http.StatusBadRequest || !strings.Contains(liRec.Body.String(), "invalid cursor") {
+		t.Fatalf("expected 400 invalid cursor from multi-user /articles/list-items, got %d %s", liRec.Code, liRec.Body.String())
+	}
 }

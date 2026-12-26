@@ -301,9 +301,15 @@ func (p *Pipeline) processAndStore(
 		artID = existing.ID
 	}
 
+	backfilledPublishedAt := existing.ID != "" && existing.PublishedAt == "" && ext.PublishedAt != "" && issue == nil
 	relDir := vault.ArticleRelDir(site.Mode, site.SiteKey, ext.PublishedAt, urlHash, ext.Title)
+	oldHotRelDirToClean := ""
 	if existing.VaultRelPath != "" && existing.StorageTier != "cold" {
-		relDir = existing.VaultRelPath
+		if backfilledPublishedAt && strings.Contains(existing.VaultRelPath, "/_undated/") && !strings.Contains(relDir, "/_undated/") && relDir != existing.VaultRelPath {
+			oldHotRelDirToClean = existing.VaultRelPath
+		} else {
+			relDir = existing.VaultRelPath
+		}
 	}
 
 	if stageID == "" {
@@ -312,7 +318,7 @@ func (p *Pipeline) processAndStore(
 
 	// Detect substantive content changes against existing archived version.
 	var oldSnap *vault.RevisionSnapshot
-	var oldColdRevs []vault.RevisionSnapshot
+	var migratedRevs []vault.RevisionSnapshot
 	var oldRevRefs []meta.ArticleRevisionBlobRef
 	revisionCreated := false
 	if existing.ID != "" && existing.VaultRelPath != "" {
@@ -327,24 +333,16 @@ func (p *Pipeline) processAndStore(
 				}
 				existing.OriginStatus = "alive"
 				existing.OriginLastCheckedAt = now
-				// If a previously archived article was fetched from the migrated new host, still continue to update origin flags.
+				// If a previously archived article was fetched from the migrated new host, or backfilled
+				// missing published_at, continue so DB metadata and vault directory are updated.
 				switchedToNewHost := site.MigratedAt != "" && len(site.PreviousHosts) > 0 && strings.EqualFold(host, site.Host) && !strings.EqualFold(existing.SourceHost, site.Host)
-				if !switchedToNewHost {
+				if !switchedToNewHost && !backfilledPublishedAt {
 					return CaptureResult{
 						Article:    existing,
 						HTTPStatus: status,
 						Unchanged:  true,
 					}, nil
 				}
-			}
-			// Always migrate existing cold revisions whenever promoting a cold article back to hot storage,
-			// even if the body/title did not change (e.g. partial/needs_manual cold recapture).
-			if existing.StorageTier == "cold" || vault.IsColdPath(existing.VaultRelPath) {
-				revs, lErr := vault.ListRevisionSnapshots(p.vaultDir, existing.VaultRelPath)
-				if lErr != nil {
-					return CaptureResult{HTTPStatus: status, QualityIssue: issue}, fmt.Errorf("load cold revisions before recapture: %w", lErr)
-				}
-				oldColdRevs = revs
 			}
 			if oldBodySHA != newBodySHA || !sameTitle {
 				oldClean, cErr := vault.ReadArticleFile(p.vaultDir, existing.VaultRelPath, "clean.html")
@@ -391,6 +389,15 @@ func (p *Pipeline) processAndStore(
 			}
 		} else if mdErr != nil {
 			p.logger.Warn("read existing article.md for revision check failed", "article_id", existing.ID, "err", mdErr)
+		}
+		// Load existing revisions unconditionally (outside article.md check) when promoting a cold
+		// article or migrating a hot _undated directory so _revisions/ are never lost on partial files.
+		if existing.StorageTier == "cold" || vault.IsColdPath(existing.VaultRelPath) || oldHotRelDirToClean != "" {
+			revs, lErr := vault.ListRevisionSnapshots(p.vaultDir, existing.VaultRelPath)
+			if lErr != nil {
+				return CaptureResult{HTTPStatus: status, QualityIssue: issue}, fmt.Errorf("load existing revisions before recapture: %w", lErr)
+			}
+			migratedRevs = revs
 		}
 	}
 
@@ -576,7 +583,7 @@ func (p *Pipeline) processAndStore(
 
 	// Preserve existing cold revisions when promoting a cold article back to hot storage.
 	// Fail closed before flipping DB storage_tier to hot so cold history is never orphaned.
-	for _, crev := range oldColdRevs {
+	for _, crev := range migratedRevs {
 		if _, wErr := vault.WriteRevisionSnapshot(p.vaultDir, relDir, crev); wErr != nil {
 			return CaptureResult{HTTPStatus: status, QualityIssue: issue}, fmt.Errorf("migrate cold revision snapshot rev=%d: %w", crev.RevNo, wErr)
 		}
@@ -631,6 +638,25 @@ func (p *Pipeline) processAndStore(
 	})
 	if err != nil {
 		return CaptureResult{HTTPStatus: status, QualityIssue: issue}, fmt.Errorf("commit article to meta db: %w", err)
+	}
+
+	// Clean up the old _undated hot directory only after UpsertArticle commits the new dated path.
+	if oldHotRelDirToClean != "" && saved.VaultRelPath != oldHotRelDirToClean {
+		if dErr := vault.DeleteArticleDir(p.vaultDir, oldHotRelDirToClean); dErr != nil {
+			p.logger.Warn("cleanup migrated undated article dir failed",
+				"article_id", saved.ID,
+				"old_path", oldHotRelDirToClean,
+				"err", dErr,
+			)
+		}
+	}
+	if backfilledPublishedAt {
+		p.logger.Info("article published_at backfilled on recapture",
+			"article_id", saved.ID,
+			"published_at", saved.PublishedAt,
+			"old_vault_rel_path", existing.VaultRelPath,
+			"new_vault_rel_path", saved.VaultRelPath,
+		)
 	}
 
 	if len(autoAddTags) > 0 || len(autoAddColIDs) > 0 {

@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -17,6 +19,7 @@ import (
 	"github.com/JohannesKaufmann/html-to-markdown/v2/plugin/strikethrough"
 	"github.com/JohannesKaufmann/html-to-markdown/v2/plugin/table"
 	"github.com/PuerkitoBio/goquery"
+	"github.com/markusmobius/go-htmldate"
 	"github.com/markusmobius/go-trafilatura"
 	"golang.org/x/net/html"
 	"gopkg.in/yaml.v3"
@@ -134,8 +137,11 @@ func ExtractAndLocalize(
 		}
 	}
 	if selector != "" {
-		node := doc.Find(selector).First()
-		if node.Length() > 0 {
+		matched := doc.Find(selector).First()
+		if matched.Length() > 0 {
+			// Clone before removing noise selectors so metadata (e.g. <abbr class="published">
+			// inside .asset-footer) stays intact in doc for date/author extraction.
+			node := matched.Clone()
 			for _, rem := range removeSelectors {
 				rem = strings.TrimSpace(rem)
 				if rem != "" {
@@ -211,6 +217,18 @@ func ExtractAndLocalize(
 		if fb := extractDateFallback(doc.Selection); fb != "" && !strings.HasSuffix(fb, "T00:00:00Z") && len(fb) >= 10 && fb[:10] == result.PublishedAt[:10] {
 			result.PublishedAt = fb
 		}
+	}
+	if result.PublishedAt == "" {
+		result.PublishedAt = extractDateWithHTMLDate(doc, true)
+	}
+	if result.PublishedAt == "" {
+		result.PublishedAt = extractLabeledChineseDate(doc.Selection)
+	}
+	if result.PublishedAt == "" {
+		result.PublishedAt = extractDateWithHTMLDate(doc, false)
+	}
+	if result.PublishedAt == "" {
+		result.PublishedAt = extractDateFromURL(finalURL)
 	}
 	if result.Title == "" {
 		result.Title = finalURL
@@ -617,11 +635,94 @@ func extractExcerptFallback(doc *goquery.Selection) string {
 	return strings.TrimSpace(doc.Find(`meta[name="description"]`).AttrOr("content", ""))
 }
 
+// Pass a placeholder non-dated URL so go-htmldate skips both extractUrlDate and
+// link[rel="canonical"], keeping URL extraction strictly at the final Tier 5 fallback.
+func extractDateWithHTMLDate(doc *goquery.Document, skipExtensive bool) string {
+	if doc == nil || len(doc.Nodes) == 0 {
+		return ""
+	}
+	res, err := htmldate.FromDocument(doc.Nodes[0], htmldate.Options{
+		URL:                 "https://yunge.invalid/",
+		ExtractTime:         true,
+		UseOriginalDate:     true,
+		DeferUrlExtractor:   true,
+		SkipExtensiveSearch: skipExtensive,
+		MaxDate:             time.Now().UTC().AddDate(1, 0, 0),
+	})
+	if err != nil || res.IsZero() {
+		return ""
+	}
+	return res.DateTime.UTC().Format(time.RFC3339)
+}
+
+var (
+	urlYMDRE = regexp.MustCompile(`/(199\d|20\d{2})/(0[1-9]|1[0-2])/(0[1-9]|[12]\d|3[01])(?:/|$)`)
+	urlYMRE  = regexp.MustCompile(`/(199\d|20\d{2})/(0[1-9]|1[0-2])/[^/]+`)
+)
+
+func extractDateFromURL(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Path == "" {
+		return ""
+	}
+	maxYear := time.Now().UTC().Year() + 1
+	if m := urlYMDRE.FindStringSubmatch(u.Path); len(m) == 4 {
+		y, _ := strconv.Atoi(m[1])
+		mo, _ := strconv.Atoi(m[2])
+		d, _ := strconv.Atoi(m[3])
+		if y >= 1995 && y <= maxYear {
+			t := time.Date(y, time.Month(mo), d, 0, 0, 0, 0, time.UTC)
+			if t.Year() == y && int(t.Month()) == mo && t.Day() == d {
+				return t.Format(time.RFC3339)
+			}
+		}
+		// Reject invalid Y/M/D dates (e.g. /2024/02/31/) instead of falling back to /YYYY/MM/.
+		return ""
+	}
+	if m := urlYMRE.FindStringSubmatch(u.Path); len(m) == 3 {
+		y, _ := strconv.Atoi(m[1])
+		mo, _ := strconv.Atoi(m[2])
+		if y >= 1995 && y <= maxYear {
+			return time.Date(y, time.Month(mo), 1, 0, 0, 0, 0, time.UTC).Format(time.RFC3339)
+		}
+	}
+	return ""
+}
+
+var (
+	labeledChineseDateRE = regexp.MustCompile(`(?:日期|发布于|发表于|发布时间|发表时间|写作日期)\s*[：:]?\s*(\d{4}年\d{1,2}月\d{1,2}日(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?)`)
+	singleDigitHourRE    = regexp.MustCompile(`(\s+)(\d):(\d{2})`)
+)
+
+func extractLabeledChineseDate(doc *goquery.Selection) string {
+	found := ""
+	doc.Find("p, span, li, time, abbr, dd, small, div").EachWithBreak(func(_ int, s *goquery.Selection) bool {
+		if s.Is(".comments, #comments, #related_entries") || s.ParentsFiltered(".comments, #comments, #related_entries").Length() > 0 {
+			return true
+		}
+		text := strings.Join(strings.Fields(s.Text()), " ")
+		if text == "" || utf8.RuneCountInString(text) > 80 {
+			return true
+		}
+		if m := labeledChineseDateRE.FindStringSubmatch(text); len(m) == 2 {
+			if norm := normalizeDate(m[1]); norm != "" {
+				found = norm
+				return false
+			}
+		}
+		return true
+	})
+	return found
+}
+
 func extractDateFallback(doc *goquery.Selection) string {
 	for _, sel := range []string{
 		`meta[property="article:published_time"]`,
 		`meta[name="pubdate"]`,
 		`meta[name="publishdate"]`,
+		`meta[name="dcterms.date"]`,
+		`meta[name="DC.date.issued"]`,
+		`meta[itemprop="datePublished"]`,
 	} {
 		if v := strings.TrimSpace(doc.Find(sel).AttrOr("content", "")); v != "" {
 			if norm := normalizeDate(v); norm != "" {
@@ -629,25 +730,73 @@ func extractDateFallback(doc *goquery.Selection) string {
 			}
 		}
 	}
-	if v := strings.TrimSpace(doc.Find("time[datetime]").First().AttrOr("datetime", "")); v != "" {
-		if norm := normalizeDate(v); norm != "" {
-			return norm
+	attrChecks := []struct {
+		selector string
+		attr     string
+	}{
+		{"time[datetime]", "datetime"},
+		{`[itemprop="datePublished"][datetime]`, "datetime"},
+		{`[itemprop="datePublished"][content]`, "content"},
+		{"abbr.published[title]", "title"},
+		{".published[title]", "title"},
+	}
+	for _, ac := range attrChecks {
+		if v := strings.TrimSpace(doc.Find(ac.selector).First().AttrOr(ac.attr, "")); v != "" {
+			if norm := normalizeDate(v); norm != "" {
+				return norm
+			}
+		}
+	}
+	for _, sel := range []string{
+		"abbr.published",
+		"time.published",
+		".asset-meta .published",
+		".entry-date",
+	} {
+		if raw := strings.TrimSpace(doc.Find(sel).First().Text()); raw != "" {
+			if norm := normalizeDate(stripDateLabelPrefix(raw)); norm != "" {
+				return norm
+			}
 		}
 	}
 	return ""
 }
 
+func stripDateLabelPrefix(raw string) string {
+	s := strings.TrimSpace(raw)
+	for _, prefix := range []string{"日期：", "日期:", "发布于：", "发布于:", "发布于", "发布时间：", "发布时间:"} {
+		if strings.HasPrefix(s, prefix) {
+			return strings.TrimSpace(strings.TrimPrefix(s, prefix))
+		}
+	}
+	return s
+}
+
 func normalizeDate(raw string) string {
+	normalized := singleDigitHourRE.ReplaceAllString(strings.TrimSpace(raw), "${1}0${2}:${3}")
 	layouts := []string{
 		time.RFC3339Nano,
 		time.RFC3339,
 		"2006-01-02T15:04Z07:00",
 		"2006-01-02T15:04",
 		"2006-01-02 15:04:05",
+		"2006-01-02 15:04",
 		"2006-01-02",
+		"2006/01/02 15:04:05",
+		"2006/01/02 15:04",
+		"2006/01/02",
+		"2006-1-2",
+		"2006/1/2",
+		"2006年1月2日 15:04:05",
+		"2006年1月2日 15:04",
+		"2006年1月2日",
 	}
+	maxYear := time.Now().UTC().Year() + 1
 	for _, l := range layouts {
-		if t, err := time.Parse(l, raw); err == nil {
+		if t, err := time.Parse(l, normalized); err == nil {
+			if t.Year() < 1995 || t.Year() > maxYear {
+				return ""
+			}
 			return t.UTC().Format(time.RFC3339)
 		}
 	}

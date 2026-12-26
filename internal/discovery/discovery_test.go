@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	"github.com/yunge-org/yunge/internal/capture"
 	"github.com/yunge-org/yunge/internal/db/meta"
 	"github.com/yunge-org/yunge/internal/queue"
+	"github.com/yunge-org/yunge/internal/vault"
 )
 
 func TestDiscoverSitemapGzipAndCommit(t *testing.T) {
@@ -1019,5 +1021,418 @@ func TestStaleRunningDiscoveryTaskRecoveredOnStartup(t *testing.T) {
 	reloaded, err := metaDB.GetDiscoveryTask(ctx, stale.ID)
 	if err != nil || reloaded.Status != "failed" || !strings.Contains(reloaded.ErrorMsg, "重启") {
 		t.Fatalf("expected stale running task marked failed on startup, got %+v err=%v", reloaded, err)
+	}
+}
+
+func TestDiscoverEvictsDualLinkedCategoryAndPrioritizesCategoriesOverMonths(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		switch r.URL.Path {
+		case "/blog/", "/blog":
+			// /blog/weekly/ is linked in normal body outside .module-categories, alongside a chain of monthly archives.
+			_, _ = w.Write([]byte(`<html><head><title>Blog</title></head><body>
+				<p><a href="/blog/weekly/">周刊专栏</a></p>
+				<p><a href="/blog/2026/12/">2026年12月</a></p>
+				<p><a href="/blog/archives.html">Archives</a></p>
+			</body></html>`))
+		case "/blog/archives.html":
+			_, _ = w.Write([]byte(`<html><head><title>Archives</title></head><body>
+				<div class="module-categories module">
+					<h2>分类</h2>
+					<ul>
+						<li><a href="/blog/algorithm/">算法</a></li>
+						<li><a href="/blog/weekly/">周刊</a></li>
+					</ul>
+				</div>
+				<div class="module-archives module">
+					<ul>
+						<li><a href="/blog/2026/11/">2026年11月</a></li>
+					</ul>
+				</div>
+			</body></html>`))
+		case "/blog/algorithm/":
+			_, _ = w.Write([]byte(`<html><body><a href="/blog/2024/01/algo-1.html">Algo 1</a></body></html>`))
+		case "/blog/weekly/":
+			_, _ = w.Write([]byte(`<html><body><a href="/blog/2022/05/weekly-200.html">Weekly 200</a></body></html>`))
+		case "/blog/2026/12/":
+			_, _ = w.Write([]byte(`<html><body><a href="/blog/2026/10/">« 上月</a><a href="/blog/2026/12/dec.html">Dec</a></body></html>`))
+		case "/blog/2026/11/":
+			_, _ = w.Write([]byte(`<html><body><a href="/blog/2026/09/">« 上月</a><a href="/blog/2026/11/nov.html">Nov</a></body></html>`))
+		case "/blog/2026/10/":
+			_, _ = w.Write([]byte(`<html><body><a href="/blog/2026/10/oct.html">Oct</a></body></html>`))
+		case "/blog/2026/09/":
+			_, _ = w.Write([]byte(`<html><body><a href="/blog/2026/09/sep.html">Sep</a></body></html>`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	metaDB, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+
+	eng := NewEngine(metaDB, nil, queue.NewScheduler(metaDB), filepath.Join(dir, "vault"), "YungeTest/1.0", nil)
+	eng.SetHTTPClient(srv.Client())
+	eng.SetPageDelay(0)
+
+	// Cap maxPages=4 so only /blog/, /blog/archives.html, /blog/algorithm/, and /blog/weekly/ can be crawled.
+	// If monthly links were prioritized over categories, /blog/weekly/ would be starved.
+	view, err := eng.DiscoverWithOptions(context.Background(), srv.URL+"/blog/", DiscoverOptions{
+		FollowPagination: true,
+		MaxPages:         4,
+	})
+	if err != nil {
+		t.Fatalf("discover failed: %v", err)
+	}
+	got := make(map[string]bool, len(view.Candidates))
+	for _, c := range view.Candidates {
+		got[c.URL] = true
+	}
+	if !got[srv.URL+"/blog/2022/05/weekly-200.html"] {
+		t.Fatalf("expected /blog/weekly/ article discovered within maxPages=4, got=%v", view.Candidates)
+	}
+	if !got[srv.URL+"/blog/2024/01/algo-1.html"] {
+		t.Fatalf("expected /blog/algorithm/ article discovered within maxPages=4, got=%v", view.Candidates)
+	}
+	if got[srv.URL+"/blog/weekly/"] {
+		t.Fatalf("expected dual-linked /blog/weekly/ evicted from candidates, got=%v", view.Candidates)
+	}
+}
+
+func TestSyncSiteWorksWithoutSyncEnabledPersistsConfigAndMatchesYearPrefixes(t *testing.T) {
+	ctx := context.Background()
+	include2026 := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		switch r.URL.Path {
+		case "/blog/", "/blog":
+			extra := ""
+			if include2026 {
+				extra = `<a href="/blog/2026/01/new-post.html">New 2026</a>`
+			}
+			_, _ = w.Write([]byte(`<html><head><title>Year Blog</title></head><body>
+				<a href="/2025/06/old-post.html">Old 2025</a>
+				` + extra + `
+				<a href="/2026/01/year-new.html">Year New</a>
+			</body></html>`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	vaultDir := filepath.Join(dir, "vault")
+	metaDB, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+
+	sched := queue.NewScheduler(metaDB)
+	eng := NewEngine(metaDB, nil, sched, vaultDir, "YungeTest/1.0", nil)
+	eng.SetHTTPClient(srv.Client())
+	eng.SetPageDelay(0)
+
+	entry := srv.URL + "/blog/"
+	view, err := eng.DiscoverWithOptions(ctx, entry, DiscoverOptions{
+		EntryPageOnly: true,
+		MaxPages:      12,
+	})
+	if err != nil {
+		t.Fatalf("initial discover: %v", err)
+	}
+	// Manual Commit with SelectedPrefixes: ["/2025/"] and ExpandYearPrefixes=false must NOT enqueue /2026/.
+	if _, err := eng.Commit(ctx, view.BatchID, CommitRequest{
+		SelectedPrefixes: []string{"/2025/"},
+		SyncEnabled:      false,
+	}); err != nil {
+		t.Fatalf("initial commit: %v", err)
+	}
+	var initialJobs int
+	if err := metaDB.ReadPool().QueryRowContext(ctx, `SELECT COUNT(*) FROM crawl_jobs WHERE target_url LIKE '%/2026/%'`).Scan(&initialJobs); err != nil || initialJobs != 0 {
+		t.Fatalf("expected manual commit NOT to expand year prefix /2025/ to /2026/, got count=%d err=%v", initialJobs, err)
+	}
+
+	site, err := metaDB.GetSite(ctx, view.Site.ID)
+	if err != nil {
+		t.Fatalf("reload site: %v", err)
+	}
+	if site.SyncEnabled {
+		t.Fatalf("expected SyncEnabled preserved as false")
+	}
+	if site.Config.DiscoveryEntryURL != entry {
+		t.Fatalf("expected saved DiscoveryEntryURL=%q, got %q", entry, site.Config.DiscoveryEntryURL)
+	}
+	if site.Config.DiscoveryOptions == nil || !site.Config.DiscoveryOptions.EntryPageOnly || site.Config.DiscoveryOptions.MaxPages != 12 {
+		t.Fatalf("unexpected saved DiscoveryOptions: %+v", site.Config.DiscoveryOptions)
+	}
+	if len(site.Config.SelectedPrefixes) != 1 || site.Config.SelectedPrefixes[0] != "/2025/" {
+		t.Fatalf("unexpected saved SelectedPrefixes: %+v", site.Config.SelectedPrefixes)
+	}
+
+	// Simulate /2025/06/old-post.html already archived in DB.
+	oldURL := srv.URL + "/2025/06/old-post.html"
+	if _, err := metaDB.UpsertArticle(ctx, meta.Article{
+		ID:            meta.NewID(),
+		SiteID:        site.ID,
+		OriginalURL:   oldURL,
+		CanonicalURL:  oldURL,
+		URLHash:       capture.URLHash(oldURL),
+		Title:         "Old 2025",
+		ArchiveStatus: "archived",
+		CreatedAt:     meta.NowRFC3339(),
+		UpdatedAt:     meta.NowRFC3339(),
+	}); err != nil {
+		t.Fatalf("seed archived article: %v", err)
+	}
+
+	// Clear queued jobs from initial commit by simulating a fresh sync against /2026/new.
+	if _, err := metaDB.WritePool().ExecContext(ctx, `DELETE FROM crawl_jobs`); err != nil {
+		t.Fatalf("clear crawl_jobs: %v", err)
+	}
+	include2026 = true
+	// SyncSite with site.BaseURL should transparently reuse saved DiscoveryEntryURL (/blog/),
+	// run even when SyncEnabled=false, match /2026/ via saved year prefix /2025/, and skip /2025/06/old-post.html.
+	enqueued, err := eng.SyncSite(ctx, site.BaseURL, site.ID)
+	if err != nil {
+		t.Fatalf("SyncSite failed: %v", err)
+	}
+	if enqueued != 1 {
+		t.Fatalf("expected SyncSite to enqueue 1 new /2026/ article (skipping archived /2025/ and unselected /blog/), got %d", enqueued)
+	}
+	var targetURL string
+	if err := metaDB.ReadPool().QueryRowContext(ctx, `SELECT target_url FROM crawl_jobs LIMIT 1`).Scan(&targetURL); err != nil {
+		t.Fatalf("read enqueued job: %v", err)
+	}
+	if targetURL != srv.URL+"/2026/01/year-new.html" {
+		t.Fatalf("unexpected enqueued URL: %q", targetURL)
+	}
+	reloaded, err := metaDB.GetSite(ctx, site.ID)
+	if err != nil {
+		t.Fatalf("reload site after sync: %v", err)
+	}
+	if reloaded.SyncEnabled {
+		t.Fatalf("expected SyncSite to keep SyncEnabled=false")
+	}
+	if reloaded.Config.LastSyncSummary == nil || reloaded.Config.LastSyncSummary.EnqueuedCount != 1 || reloaded.Config.LastSyncSummary.FilteredArchived != 1 {
+		t.Fatalf("unexpected LastSyncSummary: %+v", reloaded.Config.LastSyncSummary)
+	}
+}
+
+func TestCommitIncludeIncompleteRecapturesOnlyIncompleteNonManualLowValue(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	metaDB, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+	sched := queue.NewScheduler(metaDB)
+	eng := NewEngine(metaDB, nil, sched, filepath.Join(dir, "vault"), "YungeTest/1.0", nil)
+
+	site, err := metaDB.UpsertSite(ctx, meta.Site{
+		ID:      meta.NewID(),
+		SiteKey: "inc.example.com",
+		Host:    "inc.example.com",
+		Title:   "Incomplete Filter Test",
+		BaseURL: "https://inc.example.com",
+		Mode:    "tracked",
+	})
+	if err != nil {
+		t.Fatalf("upsert site: %v", err)
+	}
+
+	seedArt := func(rawURL, archiveStatus, triageStatus, triageSource string) {
+		if _, err := metaDB.UpsertArticle(ctx, meta.Article{
+			ID:            meta.NewID(),
+			SiteID:        site.ID,
+			OriginalURL:   rawURL,
+			CanonicalURL:  rawURL,
+			URLHash:       capture.URLHash(rawURL),
+			Title:         rawURL,
+			ArchiveStatus: archiveStatus,
+			TriageStatus:  triageStatus,
+			TriageSource:  triageSource,
+			CreatedAt:     meta.NowRFC3339(),
+			UpdatedAt:     meta.NowRFC3339(),
+		}); err != nil {
+			t.Fatalf("seed article %s: %v", rawURL, err)
+		}
+	}
+	uArchived := "https://inc.example.com/posts/ok"
+	uPartial := "https://inc.example.com/posts/partial"
+	uManual := "https://inc.example.com/posts/needs-manual"
+	uLowVal := "https://inc.example.com/posts/manual-low"
+	uBrandNew := "https://inc.example.com/posts/new"
+
+	seedArt(uArchived, "archived", "normal", "")
+	seedArt(uPartial, "partial", "normal", "")
+	seedArt(uManual, "needs_manual", "normal", "")
+	seedArt(uLowVal, "needs_manual", "low_value", "manual")
+
+	makeCandidates := func() []meta.DiscoveryCandidate {
+		urls := []string{uArchived, uPartial, uManual, uLowVal, uBrandNew}
+		out := make([]meta.DiscoveryCandidate, 0, len(urls))
+		for _, u := range urls {
+			out = append(out, meta.DiscoveryCandidate{
+				URL:           u,
+				CanonicalURL:  u,
+				URLHash:       capture.URLHash(u),
+				PathPrefix:    "/posts/",
+				DiscoveredVia: "sitemap",
+				Decision:      "pending",
+			})
+		}
+		return out
+	}
+
+	// Batch 1: default Commit (IncludeIncomplete=false) skips all 4 existing articles.
+	if err := metaDB.InsertDiscoveryCandidates(ctx, "inc-b1", site.ID, makeCandidates()); err != nil {
+		t.Fatalf("insert b1: %v", err)
+	}
+	view1, err := metaDB.GetDiscoveryBatch(ctx, "inc-b1", false)
+	if err != nil {
+		t.Fatalf("get b1: %v", err)
+	}
+	if view1.ArchivedTotal != 4 || view1.IncompleteTotal != 2 || view1.PendingTotal != 1 {
+		t.Fatalf("unexpected b1 stats: archived=%d incomplete=%d pending=%d", view1.ArchivedTotal, view1.IncompleteTotal, view1.PendingTotal)
+	}
+	res1, err := eng.Commit(ctx, "inc-b1", CommitRequest{SelectedPrefixes: []string{"/posts/"}, IncludeIncomplete: false})
+	if err != nil {
+		t.Fatalf("commit b1: %v", err)
+	}
+	if res1.EnqueuedCount != 1 || res1.FilteredArchived != 4 {
+		t.Fatalf("unexpected b1 commit result: %+v", res1)
+	}
+
+	// Clear jobs and test Batch 2: IncludeIncomplete=true re-enqueues partial + needs_manual + new (3 total).
+	if _, err := metaDB.WritePool().ExecContext(ctx, `DELETE FROM crawl_jobs`); err != nil {
+		t.Fatalf("clear jobs: %v", err)
+	}
+	if err := metaDB.InsertDiscoveryCandidates(ctx, "inc-b2", site.ID, makeCandidates()); err != nil {
+		t.Fatalf("insert b2: %v", err)
+	}
+	res2, err := eng.Commit(ctx, "inc-b2", CommitRequest{SelectedPrefixes: []string{"/posts/"}, IncludeIncomplete: true})
+	if err != nil {
+		t.Fatalf("commit b2: %v", err)
+	}
+	if res2.EnqueuedCount != 3 || res2.FilteredArchived != 2 {
+		t.Fatalf("unexpected b2 commit result: %+v", res2)
+	}
+}
+
+func TestCommitPreservesArchivedPrefixesClearsEmptyRegexAndSyncErrorAndMigrate(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	vaultDir := filepath.Join(dir, "vault")
+	metaDB, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+	sched := queue.NewScheduler(metaDB)
+	eng := NewEngine(metaDB, nil, sched, vaultDir, "YungeTest/1.0", nil)
+
+	site, err := metaDB.UpsertSite(ctx, meta.Site{
+		ID:      meta.NewID(),
+		SiteKey: "preserve.example.com",
+		Host:    "preserve.example.com",
+		Title:   "Preserve Test",
+		BaseURL: "https://preserve.example.com",
+		Mode:    "tracked",
+		Config: meta.SiteConfig{
+			DiscoveryEntryURL: "https://preserve.example.com/blog/",
+			DiscoveryOptions:  &meta.SiteDiscoveryOptions{FollowPagination: true, MaxPages: 30},
+			SelectedPrefixes:  []string{"/notes/", "/posts/"},
+			IncludePatterns:   []string{"/only-keep/"},
+			ExcludePatterns:   []string{"/skip-me/"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("upsert site: %v", err)
+	}
+	// Seed /posts/1 as already archived so /posts/ is fully archived in the batch.
+	archivedURL := "https://preserve.example.com/posts/1"
+	if _, err := metaDB.UpsertArticle(ctx, meta.Article{
+		ID:            meta.NewID(),
+		SiteID:        site.ID,
+		OriginalURL:   archivedURL,
+		CanonicalURL:  archivedURL,
+		URLHash:       capture.URLHash(archivedURL),
+		Title:         "Archived Post 1",
+		ArchiveStatus: "archived",
+		CreatedAt:     meta.NowRFC3339(),
+		UpdatedAt:     meta.NowRFC3339(),
+	}); err != nil {
+		t.Fatalf("seed archived post: %v", err)
+	}
+	if err := metaDB.InsertDiscoveryCandidates(ctx, "preserve-b1", site.ID, []meta.DiscoveryCandidate{
+		{URL: archivedURL, CanonicalURL: archivedURL, URLHash: capture.URLHash(archivedURL), PathPrefix: "/posts/", DiscoveredVia: "sitemap", Decision: "pending"},
+		{URL: "https://preserve.example.com/notes/1", CanonicalURL: "https://preserve.example.com/notes/1", URLHash: capture.URLHash("https://preserve.example.com/notes/1"), PathPrefix: "/notes/", DiscoveredVia: "sitemap", Decision: "pending"},
+	}); err != nil {
+		t.Fatalf("insert candidates: %v", err)
+	}
+
+	// Commit only /notes/ with ClearEmptyRegex=true and empty regex fields.
+	res, err := eng.Commit(ctx, "preserve-b1", CommitRequest{
+		SelectedPrefixes: []string{"/notes/"},
+		ClearEmptyRegex:  true,
+		IncludeRegex:     "",
+		ExcludeRegex:     "",
+	})
+	if err != nil {
+		t.Fatalf("commit preserve-b1: %v", err)
+	}
+	if res.EnqueuedCount != 1 {
+		t.Fatalf("expected /notes/1 enqueued after clearing old include_regex, got %+v", res)
+	}
+	reloaded, err := metaDB.GetSite(ctx, site.ID)
+	if err != nil {
+		t.Fatalf("reload site: %v", err)
+	}
+	if len(reloaded.Config.SelectedPrefixes) != 2 || reloaded.Config.SelectedPrefixes[0] != "/notes/" || reloaded.Config.SelectedPrefixes[1] != "/posts/" {
+		t.Fatalf("expected fully-archived /posts/ preserved in SelectedPrefixes, got %+v", reloaded.Config.SelectedPrefixes)
+	}
+	if len(reloaded.Config.IncludePatterns) != 0 || len(reloaded.Config.ExcludePatterns) != 0 {
+		t.Fatalf("expected ClearEmptyRegex to clear saved patterns, got inc=%v exc=%v", reloaded.Config.IncludePatterns, reloaded.Config.ExcludePatterns)
+	}
+
+	// SyncSite failure persists LastSyncSummary.Error to DB and site.json.
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer failSrv.Close()
+	eng.SetHTTPClient(failSrv.Client())
+	if _, err := eng.SyncSite(ctx, failSrv.URL+"/blog/", site.ID); err == nil {
+		t.Fatal("expected SyncSite to return error on HTTP 500")
+	}
+	afterErr, err := metaDB.GetSite(ctx, site.ID)
+	if err != nil || afterErr.Config.LastSyncSummary == nil || afterErr.Config.LastSyncSummary.Error == "" {
+		t.Fatalf("expected LastSyncSummary.Error persisted on SyncSite failure, got %+v err=%v", afterErr.Config.LastSyncSummary, err)
+	}
+	rawSiteJSON, err := os.ReadFile(filepath.Join(vaultDir, "sites", afterErr.SiteKey, "site.json"))
+	if err != nil {
+		t.Fatalf("read site.json: %v", err)
+	}
+	var diskSite vault.SiteMeta
+	if err := json.Unmarshal(rawSiteJSON, &diskSite); err != nil {
+		t.Fatalf("decode site.json: %v", err)
+	}
+	if diskSite.Config.LastSyncSummary == nil || diskSite.Config.LastSyncSummary.Error == "" {
+		t.Fatalf("expected site.json LastSyncSummary.Error persisted, got %+v", diskSite.Config.LastSyncSummary)
+	}
+
+	// MigrateSiteOrigin clears stale DiscoveryEntryURL, DiscoveryOptions, and SelectedPrefixes.
+	migrated, err := metaDB.MigrateSiteOrigin(ctx, site.ID, meta.SiteMigration{NewBaseURL: "https://new-origin.example.com"})
+	if err != nil {
+		t.Fatalf("migrate site origin: %v", err)
+	}
+	if migrated.Config.DiscoveryEntryURL != "" || migrated.Config.DiscoveryOptions != nil || len(migrated.Config.SelectedPrefixes) != 0 {
+		t.Fatalf("expected MigrateSiteOrigin to clear stale discovery config, got %+v", migrated.Config)
 	}
 }

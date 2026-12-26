@@ -8,10 +8,10 @@ require (
 	github.com/alecthomas/chroma/v2 v2.15.0
 	github.com/andybalholm/brotli v1.1.1
 	github.com/klauspost/compress v1.18.0
+	github.com/markusmobius/go-htmldate v1.8.1
 	github.com/markusmobius/go-trafilatura v1.10.0
 	github.com/oklog/ulid/v2 v2.1.0
 	github.com/yuin/goldmark v1.7.8
-	github.com/yuin/goldmark-highlighting/v2 v2.0.0-20230729083705-37449abec8cc
 	golang.org/x/image v0.26.0
 	golang.org/x/net v0.39.0
 	gopkg.in/yaml.v3 v3.0.1
@@ -35,7 +35,6 @@ require (
 	github.com/jalaali/go-jalaali v0.0.0-20210801064154-80525e88d958 // indirect
 	github.com/markusmobius/go-dateparser v1.2.2 // indirect
 	github.com/markusmobius/go-domdistiller v0.0.0-20230515154422-71af71939ff3 // indirect
-	github.com/markusmobius/go-htmldate v1.8.1 // indirect
 	github.com/mattn/go-colorable v0.1.13 // indirect
 	github.com/mattn/go-isatty v0.0.20 // indirect
 	github.com/ncruces/go-strftime v0.1.9 // indirect

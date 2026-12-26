@@ -1383,3 +1383,112 @@ func TestP4HighlightHubQueriesAndLibraryStats(t *testing.T) {
 		t.Fatalf("unexpected library stats: %+v", st)
 	}
 }
+
+func TestListArticlesReverseKeysetCursorBefore(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	site, err := db.UpsertSite(ctx, Site{
+		SiteKey: "rev.example.com",
+		Host:    "rev.example.com",
+		Title:   "Reverse Keyset Blog",
+		BaseURL: "https://rev.example.com",
+		Mode:    "tracked",
+	})
+	if err != nil {
+		t.Fatalf("upsert site: %v", err)
+	}
+
+	// Deterministic IDs with two articles sharing the exact same published_at to exercise tie-breaking.
+	seed := []struct {
+		id  string
+		pub string
+	}{
+		{id: "a1", pub: "2026-01-01T00:00:00Z"},
+		{id: "a2", pub: "2026-01-02T00:00:00Z"},
+		{id: "a3", pub: "2026-01-03T00:00:00Z"},
+		{id: "a4", pub: "2026-01-03T00:00:00Z"},
+		{id: "a5", pub: "2026-01-04T00:00:00Z"},
+		{id: "a6", pub: "2026-01-05T00:00:00Z"},
+	}
+	for _, s := range seed {
+		_, err := db.UpsertArticle(ctx, Article{
+			ID:            s.id,
+			SiteID:        site.ID,
+			OriginalURL:   "https://rev.example.com/" + s.id,
+			CanonicalURL:  "https://rev.example.com/" + s.id,
+			URLHash:       "rev_" + s.id,
+			Title:         "Title " + s.id,
+			ArchiveStatus: "archived",
+			PublishedAt:   s.pub,
+		})
+		if err != nil {
+			t.Fatalf("upsert article %s: %v", s.id, err)
+		}
+	}
+
+	// Full DESC order: a6, a5, a4, a3, a2, a1.
+	// Anchor at a3 (2026-01-03, id=a3), request 2 newer items => expects [a5, a4] in DESC order with HasPrev=true (a6 remains).
+	f := ArticleFilter{
+		SiteID:       site.ID,
+		SortBy:       "published",
+		CursorBefore: true,
+		CursorTime:   "2026-01-03T00:00:00Z",
+		CursorID:     "a3",
+		Limit:        2,
+	}
+	p1, err := db.ListArticles(ctx, f)
+	if err != nil {
+		t.Fatalf("list before a3: %v", err)
+	}
+	if !p1.HasPrev || p1.PrevCursor == "" {
+		t.Fatalf("expected HasPrev=true and PrevCursor set, got %+v", p1)
+	}
+	if len(p1.Items) != 2 || p1.Items[0].ID != "a5" || p1.Items[1].ID != "a4" {
+		t.Fatalf("expected [a5, a4], got %+v", []string{p1.Items[0].ID, p1.Items[1].ID})
+	}
+
+	// Follow PrevCursor => expects [a6] with HasPrev=false and empty PrevCursor.
+	ct, cid, err := DecodeCursor(p1.PrevCursor)
+	if err != nil {
+		t.Fatalf("decode PrevCursor: %v", err)
+	}
+	f2 := ArticleFilter{
+		SiteID:       site.ID,
+		SortBy:       "published",
+		CursorBefore: true,
+		CursorTime:   ct,
+		CursorID:     cid,
+		Limit:        2,
+	}
+	p2, err := db.ListArticles(ctx, f2)
+	if err != nil {
+		t.Fatalf("list before prev cursor: %v", err)
+	}
+	if p2.HasPrev || p2.PrevCursor != "" {
+		t.Fatalf("expected HasPrev=false at top boundary, got %+v", p2)
+	}
+	if len(p2.Items) != 1 || p2.Items[0].ID != "a6" {
+		t.Fatalf("expected [a6], got %+v", p2.Items)
+	}
+
+	// Anchor at newest article (a6) => empty result, HasPrev=false.
+	pTop, err := db.ListArticles(ctx, ArticleFilter{
+		SiteID:       site.ID,
+		SortBy:       "published",
+		CursorBefore: true,
+		CursorTime:   "2026-01-05T00:00:00Z",
+		CursorID:     "a6",
+		Limit:        5,
+	})
+	if err != nil {
+		t.Fatalf("list before a6: %v", err)
+	}
+	if pTop.HasPrev || pTop.PrevCursor != "" || len(pTop.Items) != 0 {
+		t.Fatalf("expected empty top boundary result, got %+v", pTop)
+	}
+}

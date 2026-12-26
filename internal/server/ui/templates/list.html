@@ -91,7 +91,7 @@
         {{end}}
         <div class="article-body">
           <div class="article-title">
-            <a class="article-link" href="/articles/{{.Article.PublicID}}">
+            <a class="article-link" href="/articles/{{.Article.PublicID}}{{if $.ReaderListContext}}?list={{$.ReaderListContext | urlquery}}{{end}}">
               <span class="badge badge-star js-star-badge" style="{{if not .Article.IsStarred}}display:none;{{end}}">★</span>
               {{.Article.Title}}
             </a>

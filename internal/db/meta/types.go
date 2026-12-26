@@ -21,15 +21,38 @@ func NowRFC3339() string {
 	return time.Now().UTC().Format(time.RFC3339Nano)
 }
 
+// SiteDiscoveryOptions persists a tracked site's discovery crawl options inside SiteConfig.
+type SiteDiscoveryOptions struct {
+	RecursiveGitHubTree bool `json:"recursive_github_tree,omitempty"`
+	EntryPageOnly       bool `json:"entry_page_only,omitempty"`
+	FollowPagination    bool `json:"follow_pagination,omitempty"`
+	MaxPages            int  `json:"max_pages,omitempty"`
+	UseBrowserFallback  bool `json:"use_browser_fallback,omitempty"`
+}
+
+// SiteSyncSummary records the outcome of the most recent site sync / discovery commit.
+type SiteSyncSummary struct {
+	At               string `json:"at,omitempty"`
+	DiscoveredTotal  int    `json:"discovered_total,omitempty"`
+	FilteredArchived int    `json:"filtered_archived,omitempty"`
+	EnqueuedCount    int    `json:"enqueued_count,omitempty"`
+	SkippedCount     int    `json:"skipped_count,omitempty"`
+	Error            string `json:"error,omitempty"`
+}
+
 // SiteConfig stores per-site extraction and politeness overrides inside sites.config_json.
 type SiteConfig struct {
-	ContentSelector string   `json:"content_selector,omitempty"`
-	RemoveSelectors []string `json:"remove_selectors,omitempty"`
-	IncludePatterns []string `json:"include_patterns,omitempty"`
-	ExcludePatterns []string `json:"exclude_patterns,omitempty"`
-	SitemapURL      string   `json:"sitemap_url,omitempty"`
-	RSSURL          string   `json:"rss_url,omitempty"`
-	RateLimitMS     int      `json:"rate_limit_ms,omitempty"`
+	ContentSelector   string                `json:"content_selector,omitempty"`
+	RemoveSelectors   []string              `json:"remove_selectors,omitempty"`
+	IncludePatterns   []string              `json:"include_patterns,omitempty"`
+	ExcludePatterns   []string              `json:"exclude_patterns,omitempty"`
+	SitemapURL        string                `json:"sitemap_url,omitempty"`
+	RSSURL            string                `json:"rss_url,omitempty"`
+	RateLimitMS       int                   `json:"rate_limit_ms,omitempty"`
+	DiscoveryEntryURL string                `json:"discovery_entry_url,omitempty"`
+	DiscoveryOptions  *SiteDiscoveryOptions `json:"discovery_options,omitempty"`
+	SelectedPrefixes  []string              `json:"selected_prefixes,omitempty"`
+	LastSyncSummary   *SiteSyncSummary      `json:"last_sync_summary,omitempty"`
 }
 
 // ParseSiteConfig decodes a raw JSON config string into SiteConfig.
@@ -287,6 +310,7 @@ type ArticleFilter struct {
 	QueryLike     string
 	CursorTime    string
 	CursorID      string
+	CursorBefore  bool
 	Page          int
 	Limit         int
 	SortBy        string
@@ -305,6 +329,7 @@ type SiteYearCount struct {
 type ArticleListPage struct {
 	Items      []Article `json:"items"`
 	NextCursor string    `json:"next_cursor,omitempty"`
+	PrevCursor string    `json:"prev_cursor,omitempty"`
 	HasMore    bool      `json:"has_more"`
 	HasPrev    bool      `json:"has_prev"`
 	Total      int       `json:"total"`

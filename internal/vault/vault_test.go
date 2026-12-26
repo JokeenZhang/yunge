@@ -950,3 +950,200 @@ func TestRebuildRestoresArchiveDetail(t *testing.T) {
 		t.Fatalf("expected rebuilt archive_detail=%q, got %q", detail, art.ArchiveDetail)
 	}
 }
+
+func TestRebuildIndexPrefersDatedOverStaleUndatedDuplicate(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	vaultDir := filepath.Join(dir, "vault")
+	if err := Init(vaultDir); err != nil {
+		t.Fatalf("init vault: %v", err)
+	}
+	const urlHash = "dupundated01"
+	artID := meta.NewID()
+	datedRel := ArticleRelDir("tracked", "example.com", "2020-03-14T02:00:00Z", urlHash, "Duplicate Article")
+	undatedRel := ArticleRelDir("tracked", "example.com", "", urlHash, "Duplicate Article")
+
+	datedAM := ArticleMeta{
+		ID:            artID,
+		ShortID:       "dup0000001",
+		SiteKey:       "example.com",
+		SiteHost:      "example.com",
+		SiteTitle:     "Example Blog",
+		SiteMode:      "tracked",
+		OriginalURL:   "https://example.com/blog/2020/03/dup.html",
+		CanonicalURL:  "https://example.com/blog/2020/03/dup.html",
+		URLHash:       urlHash,
+		Title:         "Duplicate Article",
+		PublishedAt:   "2020-03-14T02:00:00Z",
+		ArchiveStatus: "archived",
+		CaptureEngine: "static",
+		IngestSource:  "manual",
+		OriginStatus:  "alive",
+		CreatedAt:     "2026-12-20T00:00:00Z",
+		UpdatedAt:     "2026-12-25T00:00:00Z",
+	}
+	undatedAM := datedAM
+	undatedAM.PublishedAt = ""
+	undatedAM.UpdatedAt = "2026-12-26T00:00:00Z"
+
+	if _, err := WriteArticleAtomic(vaultDir, "dup-dated", datedRel, datedAM, "# Duplicate Article\n\nDated body.", "<p>Dated body.</p>"); err != nil {
+		t.Fatalf("write dated dir: %v", err)
+	}
+	if _, err := WriteArticleAtomic(vaultDir, "dup-undated", undatedRel, undatedAM, "# Duplicate Article\n\nUndated body.", "<p>Undated body.</p>"); err != nil {
+		t.Fatalf("write undated dir: %v", err)
+	}
+
+	rbMeta, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = rbMeta.Close() }()
+	rbSearch, err := search.Open(filepath.Join(dir, "search.sqlite"))
+	if err != nil {
+		t.Fatalf("open search db: %v", err)
+	}
+	defer func() { _ = rbSearch.Close() }()
+
+	stats, err := RebuildIndex(ctx, vaultDir, rbMeta, rbSearch, nil)
+	if err != nil {
+		t.Fatalf("rebuild index: %v", err)
+	}
+	if stats.Articles != 1 {
+		t.Fatalf("expected stats.Articles=1 after deduplicating hot dirs, got %d", stats.Articles)
+	}
+	art, err := rbMeta.GetArticleByURLHash(ctx, urlHash)
+	if err != nil {
+		t.Fatalf("get rebuilt article: %v", err)
+	}
+	if art.VaultRelPath != datedRel {
+		t.Fatalf("expected dated vault_rel_path %q preserved over stale _undated dir, got %q", datedRel, art.VaultRelPath)
+	}
+	if art.PublishedAt != "2020-03-14T02:00:00Z" {
+		t.Fatalf("expected published_at preserved, got %q", art.PublishedAt)
+	}
+}
+
+func TestRebuildIndexTwoPassHotReplaceDropsStaleMetadataAndRestoresDiscoveryConfig(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	vaultDir := filepath.Join(dir, "vault")
+	if err := Init(vaultDir); err != nil {
+		t.Fatalf("init vault: %v", err)
+	}
+
+	// 1. SiteConfig discovery fields round-trip through site.json -> RebuildIndex.
+	siteCfg := meta.SiteConfig{
+		ContentSelector:   ".post-body",
+		DiscoveryEntryURL: "https://two-pass.example.com/blog/",
+		DiscoveryOptions: &meta.SiteDiscoveryOptions{
+			FollowPagination: true,
+			MaxPages:         55,
+		},
+		SelectedPrefixes: []string{"/blog/"},
+		LastSyncSummary: &meta.SiteSyncSummary{
+			At:               "2026-12-26T10:00:00Z",
+			DiscoveredTotal:  12,
+			FilteredArchived: 9,
+			EnqueuedCount:    3,
+		},
+	}
+	if err := SyncSiteMeta(vaultDir, meta.Site{
+		ID:        meta.NewID(),
+		ShortID:   "tp00000001",
+		SiteKey:   "two-pass.example.com",
+		Host:      "two-pass.example.com",
+		Title:     "Two Pass Site",
+		BaseURL:   "https://two-pass.example.com",
+		Mode:      "tracked",
+		Config:    siteCfg,
+		CreatedAt: "2026-12-01T00:00:00Z",
+		UpdatedAt: "2026-12-26T10:00:00Z",
+	}, "", ""); err != nil {
+		t.Fatalf("sync site.json: %v", err)
+	}
+
+	// 2. Duplicate hot dirs where LATER-walked 2021/ beats earlier-walked 2020/.
+	const urlHash = "twopasshash1"
+	artID := meta.NewID()
+	olderRel := ArticleRelDir("tracked", "two-pass.example.com", "2020-01-01T00:00:00Z", urlHash, "Same Article")
+	newerRel := ArticleRelDir("tracked", "two-pass.example.com", "2021-06-01T00:00:00Z", urlHash, "Same Article")
+
+	olderAM := ArticleMeta{
+		ID:              artID,
+		ShortID:         "tph0000001",
+		SiteKey:         "two-pass.example.com",
+		SiteHost:        "two-pass.example.com",
+		SiteTitle:       "Two Pass Site",
+		SiteMode:        "tracked",
+		OriginalURL:     "https://two-pass.example.com/blog/same",
+		CanonicalURL:    "https://two-pass.example.com/blog/same",
+		URLHash:         urlHash,
+		Title:           "Same Article Old",
+		PublishedAt:     "2020-01-01T00:00:00Z",
+		Tags:            []string{"stale-tag"},
+		Collections:     []string{"StaleCol"},
+		Highlights:      []meta.ArticleHighlight{{ID: "hl-stale", Quote: "old quote", Color: "yellow"}},
+		AdCleanDisabled: true,
+		ArchiveStatus:   "archived",
+		CaptureEngine:   "static",
+		IngestSource:    "manual",
+		OriginStatus:    "alive",
+		CreatedAt:       "2026-12-01T00:00:00Z",
+		UpdatedAt:       "2026-12-10T00:00:00Z",
+	}
+	newerAM := olderAM
+	newerAM.Title = "Same Article New"
+	newerAM.PublishedAt = "2021-06-01T00:00:00Z"
+	newerAM.Tags = nil
+	newerAM.Collections = nil
+	newerAM.Highlights = nil
+	newerAM.AdCleanDisabled = false
+	newerAM.UpdatedAt = "2026-12-25T00:00:00Z"
+
+	if _, err := WriteArticleAtomic(vaultDir, "tp-old", olderRel, olderAM, "# Old\n\nold body", "<p>old</p>"); err != nil {
+		t.Fatalf("write older dir: %v", err)
+	}
+	if _, err := WriteArticleAtomic(vaultDir, "tp-new", newerRel, newerAM, "# New\n\nnew body", "<p>new</p>"); err != nil {
+		t.Fatalf("write newer dir: %v", err)
+	}
+
+	rbMeta, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = rbMeta.Close() }()
+	rbSearch, err := search.Open(filepath.Join(dir, "search.sqlite"))
+	if err != nil {
+		t.Fatalf("open search db: %v", err)
+	}
+	defer func() { _ = rbSearch.Close() }()
+
+	stats, err := RebuildIndex(ctx, vaultDir, rbMeta, rbSearch, nil)
+	if err != nil {
+		t.Fatalf("rebuild index: %v", err)
+	}
+	if stats.Articles != 1 {
+		t.Fatalf("expected stats.Articles=1, got %d", stats.Articles)
+	}
+	gotSite, err := rbMeta.GetSiteByKey(ctx, "two-pass.example.com")
+	if err != nil {
+		t.Fatalf("get rebuilt site: %v", err)
+	}
+	if gotSite.Config.DiscoveryEntryURL != "https://two-pass.example.com/blog/" ||
+		gotSite.Config.DiscoveryOptions == nil || !gotSite.Config.DiscoveryOptions.FollowPagination || gotSite.Config.DiscoveryOptions.MaxPages != 55 ||
+		len(gotSite.Config.SelectedPrefixes) != 1 || gotSite.Config.SelectedPrefixes[0] != "/blog/" ||
+		gotSite.Config.LastSyncSummary == nil || gotSite.Config.LastSyncSummary.EnqueuedCount != 3 {
+		t.Fatalf("rebuilt SiteConfig discovery fields mismatch: %+v", gotSite.Config)
+	}
+
+	art, err := rbMeta.GetArticleByURLHash(ctx, urlHash)
+	if err != nil {
+		t.Fatalf("get rebuilt article: %v", err)
+	}
+	if art.VaultRelPath != newerRel || art.Title != "Same Article New" {
+		t.Fatalf("expected newer dir winner, got path=%q title=%q", art.VaultRelPath, art.Title)
+	}
+	if !art.AdCleanEnabled || len(art.Tags) != 0 || len(art.Highlights) != 0 || len(art.CollectionIDs) != 0 {
+		t.Fatalf("stale metadata leaked from losing hot dir: ad_clean=%v tags=%v hl=%v cols=%v", art.AdCleanEnabled, art.Tags, art.Highlights, art.CollectionIDs)
+	}
+}

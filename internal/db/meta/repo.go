@@ -431,6 +431,11 @@ func (d *DB) MigrateSiteOrigin(ctx context.Context, siteID string, req SiteMigra
 	prevHosts = filtered
 
 	cfg := ParseSiteConfig(curCfgJSON)
+	if rawBase != curBaseURL || !strings.EqualFold(curHost, newHost) {
+		cfg.DiscoveryEntryURL = ""
+		cfg.DiscoveryOptions = nil
+		cfg.SelectedPrefixes = nil
+	}
 	if req.ContentSelector != nil {
 		cfg.ContentSelector = strings.TrimSpace(*req.ContentSelector)
 	}
@@ -1430,30 +1435,10 @@ func (d *DB) ListArticles(ctx context.Context, f ArticleFilter) (ArticleListPage
 
 		var items []Article
 		for rows.Next() {
-			var a Article
-			var starredInt, ftsInt, watchInt, adCleanInt, newOriginInt int
-			var sortTime string
-			if err := rows.Scan(
-				&a.ID, &a.ShortID, &a.SiteID, &a.SiteKey, &a.SiteHost, &a.SiteTitle, &a.SiteShortID,
-				&a.OriginalURL, &a.CanonicalURL, &a.URLHash, &a.Title, &a.Author, &a.Excerpt,
-				&a.PublishedAt, &a.WordCount, &starredInt, &a.ReadStatus,
-				&a.TriageStatus, &a.TriageReason, &a.TriageSource,
-				&a.UserNote, &a.SiYuanBlockID,
-				&a.ArchiveStatus, &a.ArchiveDetail, &a.CaptureEngine, &a.IngestSource, &a.OriginStatus,
-				&a.OriginLastCheckedAt, &a.StorageTier, &a.VaultRelPath,
-				&a.ContentSHA256, &a.TotalSizeBytes, &ftsInt,
-				&a.RevisionCount, &a.LastChangedAt,
-				&watchInt, &a.WatchETag, &a.WatchLastModified, &a.WatchLastCheckedAt,
-				&adCleanInt, &a.SourceHost, &newOriginInt,
-				&a.ArchivedAt, &a.CreatedAt, &a.UpdatedAt, &sortTime,
-			); err != nil {
+			a, _, err := scanArticleRowWithSortTime(rows)
+			if err != nil {
 				return ArticleListPage{}, fmt.Errorf("scan article: %w", err)
 			}
-			a.IsStarred = starredInt != 0
-			a.FTSIndexed = ftsInt != 0
-			a.WatchEnabled = watchInt != 0
-			a.AdCleanEnabled = adCleanInt != 0
-			a.IsNewOrigin = newOriginInt != 0
 			items = append(items, a)
 		}
 		if err := rows.Err(); err != nil {
@@ -1467,6 +1452,64 @@ func (d *DB) ListArticles(ctx context.Context, f ArticleFilter) (ArticleListPage
 		page.TotalPages = totalPages
 		page.HasPrev = pageNum > 1
 		page.HasMore = totalPages > 0 && pageNum < totalPages
+		return page, nil
+	}
+
+	if f.CursorBefore && f.CursorTime != "" && f.CursorID != "" {
+		where = append(where, fmt.Sprintf("(%s > ? OR (%s = ? AND a.id > ?))", sortExpr, sortExpr))
+		args = append(args, f.CursorTime, f.CursorTime, f.CursorID)
+
+		var sb strings.Builder
+		fmt.Fprintf(&sb, `SELECT%s, %s AS sort_time FROM articles a JOIN sites s ON s.id = a.site_id`, articleSelectColumns, sortExpr)
+		if len(where) > 0 {
+			sb.WriteString(" WHERE ")
+			sb.WriteString(strings.Join(where, " AND "))
+		}
+		sb.WriteString(" ORDER BY sort_time ASC, a.id ASC LIMIT ?")
+		args = append(args, f.Limit+1)
+
+		rows, err := d.read.QueryContext(ctx, sb.String(), args...)
+		if err != nil {
+			return ArticleListPage{}, fmt.Errorf("list articles before: %w", err)
+		}
+		defer rows.Close()
+
+		var items []Article
+		var sortTimes []string
+		for rows.Next() {
+			a, sortTime, err := scanArticleRowWithSortTime(rows)
+			if err != nil {
+				return ArticleListPage{}, fmt.Errorf("scan article: %w", err)
+			}
+			items = append(items, a)
+			sortTimes = append(sortTimes, sortTime)
+		}
+		if err := rows.Err(); err != nil {
+			return ArticleListPage{}, err
+		}
+
+		if len(items) > f.Limit {
+			page.HasPrev = true
+			items = items[:f.Limit]
+			sortTimes = sortTimes[:f.Limit]
+		}
+		// Reverse back to standard DESC display order.
+		for i, j := 0, len(items)-1; i < j; i, j = i+1, j-1 {
+			items[i], items[j] = items[j], items[i]
+			sortTimes[i], sortTimes[j] = sortTimes[j], sortTimes[i]
+		}
+		if page.HasPrev && len(items) > 0 {
+			first := items[0]
+			firstST := sortTimes[0]
+			if firstST == "" {
+				firstST = ArticleSortTime(first, f)
+			}
+			page.PrevCursor = EncodeCursor(firstST, first.ID)
+		}
+		if err := d.hydrateHighlightCounts(ctx, items); err != nil {
+			return ArticleListPage{}, err
+		}
+		page.Items = items
 		return page, nil
 	}
 
@@ -1491,35 +1534,14 @@ func (d *DB) ListArticles(ctx context.Context, f ArticleFilter) (ArticleListPage
 	defer rows.Close()
 
 	var items []Article
-	var lastSortTime string
+	var sortTimes []string
 	for rows.Next() {
-		var a Article
-		var starredInt, ftsInt, watchInt, adCleanInt, newOriginInt int
-		var sortTime string
-		err := rows.Scan(
-			&a.ID, &a.ShortID, &a.SiteID, &a.SiteKey, &a.SiteHost, &a.SiteTitle, &a.SiteShortID,
-			&a.OriginalURL, &a.CanonicalURL, &a.URLHash, &a.Title, &a.Author, &a.Excerpt,
-			&a.PublishedAt, &a.WordCount, &starredInt, &a.ReadStatus,
-			&a.TriageStatus, &a.TriageReason, &a.TriageSource,
-			&a.UserNote, &a.SiYuanBlockID,
-			&a.ArchiveStatus, &a.ArchiveDetail, &a.CaptureEngine, &a.IngestSource, &a.OriginStatus,
-			&a.OriginLastCheckedAt, &a.StorageTier, &a.VaultRelPath,
-			&a.ContentSHA256, &a.TotalSizeBytes, &ftsInt,
-			&a.RevisionCount, &a.LastChangedAt,
-			&watchInt, &a.WatchETag, &a.WatchLastModified, &a.WatchLastCheckedAt,
-			&adCleanInt, &a.SourceHost, &newOriginInt,
-			&a.ArchivedAt, &a.CreatedAt, &a.UpdatedAt, &sortTime,
-		)
+		a, sortTime, err := scanArticleRowWithSortTime(rows)
 		if err != nil {
 			return ArticleListPage{}, fmt.Errorf("scan article: %w", err)
 		}
-		a.IsStarred = starredInt != 0
-		a.FTSIndexed = ftsInt != 0
-		a.WatchEnabled = watchInt != 0
-		a.AdCleanEnabled = adCleanInt != 0
-		a.IsNewOrigin = newOriginInt != 0
 		items = append(items, a)
-		lastSortTime = sortTime
+		sortTimes = append(sortTimes, sortTime)
 	}
 	if err := rows.Err(); err != nil {
 		return ArticleListPage{}, err
@@ -1528,33 +1550,70 @@ func (d *DB) ListArticles(ctx context.Context, f ArticleFilter) (ArticleListPage
 	if len(items) > f.Limit {
 		page.HasMore = true
 		items = items[:f.Limit]
-		// Recompute sort time of the actual last returned item.
+		sortTimes = sortTimes[:f.Limit]
+		// Use the exact SQL sort_time of the last returned item so cursors match ORDER BY semantics.
 		last := items[len(items)-1]
-		lastST := last.PublishedAt
-		switch f.ActivityMode {
-		case "changed":
-			lastST = firstNonEmptyStr(last.LastChangedAt, last.UpdatedAt, last.ArchivedAt, last.CreatedAt)
-		case "annotated":
-			lastST = firstNonEmptyStr(last.UpdatedAt, last.ArchivedAt, last.CreatedAt)
-		case "7d", "30d":
-			lastST = firstNonEmptyStr(last.LastChangedAt, last.ArchivedAt, last.CreatedAt)
-		default:
-			if f.SortBy == "archived" {
-				lastST = last.ArchivedAt
-			}
-		}
+		lastST := sortTimes[len(sortTimes)-1]
 		if lastST == "" {
-			lastST = last.CreatedAt
+			lastST = ArticleSortTime(last, f)
 		}
 		page.NextCursor = EncodeCursor(lastST, last.ID)
-	} else {
-		_ = lastSortTime
 	}
 	if err := d.hydrateHighlightCounts(ctx, items); err != nil {
 		return ArticleListPage{}, err
 	}
 	page.Items = items
 	return page, nil
+}
+
+func scanArticleRowWithSortTime(rows *sql.Rows) (Article, string, error) {
+	var a Article
+	var starredInt, ftsInt, watchInt, adCleanInt, newOriginInt int
+	var sortTime string
+	err := rows.Scan(
+		&a.ID, &a.ShortID, &a.SiteID, &a.SiteKey, &a.SiteHost, &a.SiteTitle, &a.SiteShortID,
+		&a.OriginalURL, &a.CanonicalURL, &a.URLHash, &a.Title, &a.Author, &a.Excerpt,
+		&a.PublishedAt, &a.WordCount, &starredInt, &a.ReadStatus,
+		&a.TriageStatus, &a.TriageReason, &a.TriageSource,
+		&a.UserNote, &a.SiYuanBlockID,
+		&a.ArchiveStatus, &a.ArchiveDetail, &a.CaptureEngine, &a.IngestSource, &a.OriginStatus,
+		&a.OriginLastCheckedAt, &a.StorageTier, &a.VaultRelPath,
+		&a.ContentSHA256, &a.TotalSizeBytes, &ftsInt,
+		&a.RevisionCount, &a.LastChangedAt,
+		&watchInt, &a.WatchETag, &a.WatchLastModified, &a.WatchLastCheckedAt,
+		&adCleanInt, &a.SourceHost, &newOriginInt,
+		&a.ArchivedAt, &a.CreatedAt, &a.UpdatedAt, &sortTime,
+	)
+	if err != nil {
+		return Article{}, "", err
+	}
+	a.IsStarred = starredInt != 0
+	a.FTSIndexed = ftsInt != 0
+	a.WatchEnabled = watchInt != 0
+	a.AdCleanEnabled = adCleanInt != 0
+	a.IsNewOrigin = newOriginInt != 0
+	return a, sortTime, nil
+}
+
+// ArticleSortTime returns the effective sort timestamp used by ListArticles cursors for the given filter.
+func ArticleSortTime(a Article, f ArticleFilter) string {
+	st := a.PublishedAt
+	switch f.ActivityMode {
+	case "changed":
+		st = firstNonEmptyStr(a.LastChangedAt, a.UpdatedAt, a.ArchivedAt, a.CreatedAt)
+	case "annotated":
+		st = firstNonEmptyStr(a.UpdatedAt, a.ArchivedAt, a.CreatedAt)
+	case "7d", "30d":
+		st = firstNonEmptyStr(a.LastChangedAt, a.ArchivedAt, a.CreatedAt)
+	default:
+		if f.SortBy == "archived" {
+			st = a.ArchivedAt
+		}
+	}
+	if st == "" {
+		st = a.CreatedAt
+	}
+	return st
 }
 
 func firstNonEmptyStr(vals ...string) string {

@@ -675,23 +675,7 @@ func (a QueueAdapter) Acquire(ctx context.Context, userID string) (queue.TenantH
 		return queue.TenantHandle{}, nil, err
 	}
 	discFn := func(dCtx context.Context, targetURL, siteID string) (int, error) {
-		view, dErr := ws.Discovery.Discover(dCtx, targetURL)
-		if dErr != nil {
-			return 0, dErr
-		}
-		if siteID != "" {
-			if s, sErr := ws.MetaDB.GetSite(dCtx, siteID); sErr == nil && s.SyncEnabled {
-				res, cErr := ws.Discovery.Commit(dCtx, view.BatchID, discovery.CommitRequest{
-					GroupID:     s.GroupID,
-					SyncEnabled: true,
-				})
-				if cErr != nil {
-					return 0, cErr
-				}
-				return res.EnqueuedCount, nil
-			}
-		}
-		return 0, nil
+		return ws.Discovery.SyncSite(dCtx, targetURL, siteID)
 	}
 	return queue.TenantHandle{
 		UserID:   ws.UserID,

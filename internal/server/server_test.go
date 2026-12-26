@@ -5,10 +5,12 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -3176,5 +3178,334 @@ func TestAsyncDiscoveryUIAPIAndSidebarStatus(t *testing.T) {
 	sumAfter, err := metaDB.GetDiscoveryTaskSummary(ctx)
 	if err != nil || sumAfter.Ready != 0 {
 		t.Fatalf("expected ready=0 after dismiss, got %+v err=%v", sumAfter, err)
+	}
+}
+
+func TestThreeColumnReaderLayoutAndListPagination(t *testing.T) {
+	ctx := context.Background()
+	srv, metaDB, _, vaultDir := newTestServer(t, "")
+	h := srv.Handler()
+
+	site, err := metaDB.UpsertSite(ctx, meta.Site{
+		ID:      meta.NewID(),
+		SiteKey: "three.example.com",
+		Host:    "three.example.com",
+		Title:   "Three Column Blog",
+		BaseURL: "https://three.example.com",
+		Mode:    "tracked",
+	})
+	if err != nil {
+		t.Fatalf("upsert site: %v", err)
+	}
+
+	var arts []meta.Article
+	for i := 1; i <= 5; i++ {
+		id := fmt.Sprintf("tc%d", i)
+		pub := fmt.Sprintf("2026-02-0%dT10:00:00Z", i)
+		relDir := vault.ArticleRelDir("tracked", site.SiteKey, pub, "tch"+id, fmt.Sprintf("Three Col Post %d", i))
+		am := vault.ArticleMeta{
+			ID:            id,
+			SiteKey:       site.SiteKey,
+			SiteHost:      site.Host,
+			SiteMode:      "tracked",
+			Title:         fmt.Sprintf("Three Col Post %d", i),
+			URLHash:       "tch" + id,
+			PublishedAt:   pub,
+			ArchiveStatus: "archived",
+		}
+		if _, err := vault.WriteArticleAtomic(vaultDir, "s-"+id, relDir, am, fmt.Sprintf("---\ntitle: Three Col Post %d\n---\n\n## Sec\n\nBody %d", i, i), "<p>body</p>"); err != nil {
+			t.Fatalf("write vault %s: %v", id, err)
+		}
+		art, err := metaDB.UpsertArticle(ctx, meta.Article{
+			ID:            id,
+			SiteID:        site.ID,
+			OriginalURL:   fmt.Sprintf("https://three.example.com/%d", i),
+			CanonicalURL:  fmt.Sprintf("https://three.example.com/%d", i),
+			URLHash:       "tch" + id,
+			Title:         fmt.Sprintf("Three Col Post %d", i),
+			PublishedAt:   pub,
+			ArchivedAt:    pub,
+			ArchiveStatus: "archived",
+			IsStarred:     i%2 == 1,
+			WordCount:     300 + i,
+			VaultRelPath:  relDir,
+		})
+		if err != nil {
+			t.Fatalf("upsert article %s: %v", id, err)
+		}
+		arts = append(arts, art)
+	}
+
+	// 1. Site list page appends ?list= context to article links.
+	siteRec := httptest.NewRecorder()
+	h.ServeHTTP(siteRec, httptest.NewRequest(http.MethodGet, "/sites/"+site.PublicID(), nil))
+	if siteRec.Code != http.StatusOK || !strings.Contains(siteRec.Body.String(), "?list=%2Fsites%2F"+url.QueryEscape(site.PublicID())) {
+		t.Fatalf("expected site home links to carry list context, status=%d", siteRec.Code)
+	}
+
+	// 2. Reader page renders 3-column layout, middle list, closed right drawer, and removes bottom .reader-nav.
+	mid := arts[2] // tc3
+	rdRec := httptest.NewRecorder()
+	h.ServeHTTP(rdRec, httptest.NewRequest(http.MethodGet, "/articles/"+mid.PublicID()+"?list="+url.QueryEscape("/sites/"+site.PublicID()), nil))
+	rdBody := rdRec.Body.String()
+	if rdRec.Code != http.StatusOK {
+		t.Fatalf("GET reader status=%d body=%s", rdRec.Code, rdBody)
+	}
+	for _, want := range []string{
+		`class="reader-layout"`,
+		`id="reader-list-pane"`,
+		`id="reader-list-resizer"`,
+		`yunge_reader_list_width`,
+		`yunge_reader_drawer_collapsed`,
+		`id="reader-drawer"`,
+		`aria-label="目录与笔记"`,
+		`data-reader-list-item="tc3"`,
+		`Three Column Blog`,
+	} {
+		if !strings.Contains(rdBody, want) {
+			t.Errorf("reader page missing %q", want)
+		}
+	}
+	for _, banned := range []string{`class="reader-nav"`, `data-nav-prev`, `data-nav-next`} {
+		if strings.Contains(rdBody, banned) {
+			t.Errorf("reader page should not contain removed %q", banned)
+		}
+	}
+
+	// 3. Starred context filter only includes starred articles (tc5, tc3, tc1).
+	starRec := httptest.NewRecorder()
+	h.ServeHTTP(starRec, httptest.NewRequest(http.MethodGet, "/articles/"+mid.PublicID()+"?list="+url.QueryEscape("/?view=starred"), nil))
+	starBody := starRec.Body.String()
+	if starRec.Code != http.StatusOK {
+		t.Fatalf("GET starred reader status=%d", starRec.Code)
+	}
+	if !strings.Contains(starBody, `data-reader-list-item="tc5"`) || !strings.Contains(starBody, `data-reader-list-item="tc1"`) {
+		t.Errorf("expected starred list to contain tc5 and tc1")
+	}
+	if strings.Contains(starBody, `data-reader-list-item="tc4"`) || strings.Contains(starBody, `data-reader-list-item="tc2"`) {
+		t.Errorf("expected starred list to exclude non-starred tc4/tc2")
+	}
+
+	// 4. ShortID 301 redirect preserves list and highlight query params.
+	redirRec := httptest.NewRecorder()
+	h.ServeHTTP(redirRec, httptest.NewRequest(http.MethodGet, "/articles/"+mid.ID+"?list="+url.QueryEscape("/?view=starred")+"&highlight=hl1", nil))
+	if redirRec.Code != http.StatusMovedPermanently {
+		t.Fatalf("expected 301 redirect from full ID, got %d", redirRec.Code)
+	}
+	redirLoc := redirRec.Header().Get("Location")
+	if !strings.Contains(redirLoc, "list=") || !strings.Contains(redirLoc, "highlight=hl1") {
+		t.Fatalf("expected redirect to preserve list and highlight params, got %q", redirLoc)
+	}
+
+	// 5. GET /articles/list-items supports dir=older, dir=newer, and rejects invalid/empty-time cursors with 400.
+	badRec := httptest.NewRecorder()
+	h.ServeHTTP(badRec, httptest.NewRequest(http.MethodGet, "/articles/list-items?cursor=not-valid&dir=older", nil))
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid cursor, got %d body=%s", badRec.Code, badRec.Body.String())
+	}
+	emptyTimeCursor := meta.EncodeCursor("", "tc3")
+	emptyTimeRec := httptest.NewRecorder()
+	h.ServeHTTP(emptyTimeRec, httptest.NewRequest(http.MethodGet, "/articles/list-items?cursor="+url.QueryEscape(emptyTimeCursor)+"&dir=newer", nil))
+	if emptyTimeRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty-time cursor, got %d body=%s", emptyTimeRec.Code, emptyTimeRec.Body.String())
+	}
+
+	anchor := meta.EncodeCursor("2026-02-03T10:00:00Z", "tc3")
+	olderRec := httptest.NewRecorder()
+	h.ServeHTTP(olderRec, httptest.NewRequest(http.MethodGet, "/articles/list-items?list="+url.QueryEscape("/sites/"+site.PublicID())+"&cursor="+url.QueryEscape(anchor)+"&dir=older&limit=1", nil))
+	if olderRec.Code != http.StatusOK {
+		t.Fatalf("list-items older status=%d body=%s", olderRec.Code, olderRec.Body.String())
+	}
+	var olderResp struct {
+		Items      []struct{ ID string } `json:"items"`
+		HasMore    bool                  `json:"has_more"`
+		NextCursor string                `json:"next_cursor"`
+	}
+	if err := json.Unmarshal(olderRec.Body.Bytes(), &olderResp); err != nil {
+		t.Fatalf("decode older json: %v", err)
+	}
+	if len(olderResp.Items) != 1 || olderResp.Items[0].ID != "tc2" || !olderResp.HasMore || olderResp.NextCursor == "" {
+		t.Fatalf("unexpected older response: %+v", olderResp)
+	}
+
+	newerRec := httptest.NewRecorder()
+	h.ServeHTTP(newerRec, httptest.NewRequest(http.MethodGet, "/articles/list-items?list="+url.QueryEscape("/sites/"+site.PublicID())+"&cursor="+url.QueryEscape(anchor)+"&dir=newer&limit=1", nil))
+	if newerRec.Code != http.StatusOK {
+		t.Fatalf("list-items newer status=%d body=%s", newerRec.Code, newerRec.Body.String())
+	}
+	var newerResp struct {
+		Items      []struct{ ID string } `json:"items"`
+		HasPrev    bool                  `json:"has_prev"`
+		PrevCursor string                `json:"prev_cursor"`
+	}
+	if err := json.Unmarshal(newerRec.Body.Bytes(), &newerResp); err != nil {
+		t.Fatalf("decode newer json: %v", err)
+	}
+	if len(newerResp.Items) != 1 || newerResp.Items[0].ID != "tc4" || !newerResp.HasPrev || newerResp.PrevCursor == "" {
+		t.Fatalf("unexpected newer response: %+v", newerResp)
+	}
+}
+
+func TestSiteRefetchButtonsPrefillAndSyncEnqueue(t *testing.T) {
+	ctx := context.Background()
+	srv, metaDB, _, _ := newTestServer(t, "")
+	h := srv.Handler()
+
+	site, err := metaDB.UpsertSite(ctx, meta.Site{
+		ID:      meta.NewID(),
+		SiteKey: "refetch.example.com",
+		Host:    "refetch.example.com",
+		Title:   "Refetch Blog",
+		BaseURL: "https://refetch.example.com",
+		Mode:    "tracked",
+		Config: meta.SiteConfig{
+			DiscoveryEntryURL: "https://refetch.example.com/blog/",
+			DiscoveryOptions: &meta.SiteDiscoveryOptions{
+				FollowPagination: true,
+				MaxPages:         60,
+			},
+			LastSyncSummary: &meta.SiteSyncSummary{
+				At:               "2026-12-26T10:00:00Z",
+				DiscoveredTotal:  25,
+				FilteredArchived: 20,
+				EnqueuedCount:    5,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("upsert site: %v", err)
+	}
+
+	// 1. GET /sites/{id} renders both 立即检查新文章 and 重新发现 link + sync summary.
+	siteRec := httptest.NewRecorder()
+	h.ServeHTTP(siteRec, httptest.NewRequest(http.MethodGet, "/sites/"+site.PublicID(), nil))
+	body := siteRec.Body.String()
+	if siteRec.Code != http.StatusOK {
+		t.Fatalf("GET /sites/{id} status=%d", siteRec.Code)
+	}
+	for _, want := range []string{
+		"立即检查新文章",
+		`/discover?site_id=` + site.PublicID(),
+		"重新发现",
+		"新入队 5 · 过滤已归档 20",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("site home missing %q", want)
+		}
+	}
+
+	// 2. GET /discover?site_id={id} prefills saved entry URL and discovery options.
+	discRec := httptest.NewRecorder()
+	h.ServeHTTP(discRec, httptest.NewRequest(http.MethodGet, "/discover?site_id="+site.PublicID(), nil))
+	discBody := discRec.Body.String()
+	if discRec.Code != http.StatusOK {
+		t.Fatalf("GET /discover?site_id=... status=%d", discRec.Code)
+	}
+	for _, want := range []string{
+		`value="https://refetch.example.com/blog/"`,
+		`value="60"`,
+	} {
+		if !strings.Contains(discBody, want) {
+			t.Fatalf("/discover?site_id= missing prefill %q", want)
+		}
+	}
+
+	// 3. POST /sites/{id}/sync enqueues discover_site with the saved DiscoveryEntryURL.
+	syncRec := httptest.NewRecorder()
+	h.ServeHTTP(syncRec, httptest.NewRequest(http.MethodPost, "/sites/"+site.PublicID()+"/sync", nil))
+	if syncRec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /sites/{id}/sync status=%d", syncRec.Code)
+	}
+	var targetURL string
+	if err := metaDB.ReadPool().QueryRowContext(ctx, `SELECT target_url FROM crawl_jobs WHERE job_type = 'discover_site' AND site_id = ? ORDER BY id DESC LIMIT 1`, site.ID).Scan(&targetURL); err != nil {
+		t.Fatalf("query enqueued discover_site job: %v", err)
+	}
+	if targetURL != "https://refetch.example.com/blog/" {
+		t.Fatalf("expected discover_site target_url to reuse saved DiscoveryEntryURL, got %q", targetURL)
+	}
+}
+
+func TestReaderListPaginationFTSAndRecentActivityContexts(t *testing.T) {
+	ctx := context.Background()
+	srv, metaDB, searchDB, _ := newTestServer(t, "")
+	h := srv.Handler()
+
+	site, err := metaDB.UpsertSite(ctx, meta.Site{
+		ID:      meta.NewID(),
+		SiteKey: "ctxpage.example.com",
+		Host:    "ctxpage.example.com",
+		Title:   "Context Paging Blog",
+		BaseURL: "https://ctxpage.example.com",
+		Mode:    "tracked",
+	})
+	if err != nil {
+		t.Fatalf("upsert site: %v", err)
+	}
+
+	now := time.Now().UTC()
+	var ids []string
+	var archTimes []string
+	for i := 1; i <= 5; i++ {
+		id := fmt.Sprintf("rp%d", i)
+		arch := now.Add(-time.Duration(6-i) * 24 * time.Hour).Format(time.RFC3339Nano)
+		if _, err := metaDB.UpsertArticle(ctx, meta.Article{
+			ID:            id,
+			SiteID:        site.ID,
+			OriginalURL:   fmt.Sprintf("https://ctxpage.example.com/p/%d", i),
+			CanonicalURL:  fmt.Sprintf("https://ctxpage.example.com/p/%d", i),
+			URLHash:       fmt.Sprintf("rphash%d", i),
+			Title:         fmt.Sprintf("RustAsync %d", i),
+			ArchiveStatus: "archived",
+			ArchivedAt:    arch,
+			CreatedAt:     arch,
+			UpdatedAt:     arch,
+		}); err != nil {
+			t.Fatalf("upsert article %s: %v", id, err)
+		}
+		if err := searchDB.Upsert(ctx, search.Document{
+			ArticleID: id,
+			SiteHost:  site.Host,
+			Title:     fmt.Sprintf("RustAsync %d", i),
+			BodyText:  "RustAsync paging regression body",
+		}); err != nil {
+			t.Fatalf("upsert fts %s: %v", id, err)
+		}
+		ids = append(ids, id)
+		archTimes = append(archTimes, arch)
+	}
+
+	anchor := meta.EncodeCursor(archTimes[2], ids[2])
+	for _, listCtx := range []string{"/?q=RustAsync", "/?view=recent_activity&activity=30d"} {
+		olderRec := httptest.NewRecorder()
+		h.ServeHTTP(olderRec, httptest.NewRequest(http.MethodGet, "/articles/list-items?list="+url.QueryEscape(listCtx)+"&cursor="+url.QueryEscape(anchor)+"&dir=older&limit=1", nil))
+		if olderRec.Code != http.StatusOK {
+			t.Fatalf("list-items older (%s) status=%d body=%s", listCtx, olderRec.Code, olderRec.Body.String())
+		}
+		var olderResp struct {
+			Items   []struct{ ID string } `json:"items"`
+			HasMore bool                  `json:"has_more"`
+		}
+		if err := json.Unmarshal(olderRec.Body.Bytes(), &olderResp); err != nil {
+			t.Fatalf("decode older (%s): %v", listCtx, err)
+		}
+		if len(olderResp.Items) != 1 || olderResp.Items[0].ID != "rp2" || !olderResp.HasMore {
+			t.Fatalf("unexpected older (%s) resp: %+v", listCtx, olderResp)
+		}
+
+		newerRec := httptest.NewRecorder()
+		h.ServeHTTP(newerRec, httptest.NewRequest(http.MethodGet, "/articles/list-items?list="+url.QueryEscape(listCtx)+"&cursor="+url.QueryEscape(anchor)+"&dir=newer&limit=1", nil))
+		if newerRec.Code != http.StatusOK {
+			t.Fatalf("list-items newer (%s) status=%d body=%s", listCtx, newerRec.Code, newerRec.Body.String())
+		}
+		var newerResp struct {
+			Items   []struct{ ID string } `json:"items"`
+			HasPrev bool                  `json:"has_prev"`
+		}
+		if err := json.Unmarshal(newerRec.Body.Bytes(), &newerResp); err != nil {
+			t.Fatalf("decode newer (%s): %v", listCtx, err)
+		}
+		if len(newerResp.Items) != 1 || newerResp.Items[0].ID != "rp4" || !newerResp.HasPrev {
+			t.Fatalf("unexpected newer (%s) resp: %+v", listCtx, newerResp)
+		}
 	}
 }

@@ -228,6 +228,7 @@ func TestUIPrefsSeparateWebAndDesktopNamespaces(t *testing.T) {
 		Web: WebUIPrefs{
 			Theme:                "dark",
 			SidebarWidth:         300,
+			ReaderListWidth:      340,
 			FontSize:             "lg",
 			ListView:             "card",
 			RewriteInternalLinks: &trueVal,
@@ -245,13 +246,13 @@ func TestUIPrefsSeparateWebAndDesktopNamespaces(t *testing.T) {
 	merged, err := ImportUIPrefs(ctx, db, vaultDir, UIPrefsBundle{
 		SchemaVersion: SchemaVersion,
 		Kind:          KindUIPrefs,
-		Web:           WebUIPrefs{Theme: "light", SidebarWidth: 999},
+		Web:           WebUIPrefs{Theme: "light", SidebarWidth: 999, ReaderListWidth: 999},
 		Desktop:       map[string]any{"shortcut_capture": "Cmd+Shift+Y"},
 	}, ModeMerge)
 	if err != nil {
 		t.Fatalf("merge ui prefs: %v", err)
 	}
-	if merged.Web.Theme != "light" || merged.Web.FontSize != "lg" || merged.Web.SidebarWidth != 480 {
+	if merged.Web.Theme != "light" || merged.Web.FontSize != "lg" || merged.Web.SidebarWidth != 480 || merged.Web.ReaderListWidth != 520 {
 		t.Fatalf("unexpected merged web prefs: %+v", merged.Web)
 	}
 	if merged.Desktop["window_width"] != float64(1440) || merged.Desktop["shortcut_capture"] != "Cmd+Shift+Y" {

@@ -19,13 +19,17 @@
           · 已归档 {{.Site.ArticleCount}} 篇
           {{if .Site.PreviousHosts}}· 曾用域名：{{joinCSV .Site.PreviousHosts}}{{end}}
           {{if .Site.LastDiscoveredAt}}· 上次发现 {{shortDate .Site.LastDiscoveredAt}}{{end}}
+          {{if .Site.Config.LastSyncSummary}}
+            {{if .Site.Config.LastSyncSummary.Error}}· 上次检查失败：{{.Site.Config.LastSyncSummary.Error}}{{else}}· 上次检查 {{shortDate .Site.Config.LastSyncSummary.At}}（新入队 {{.Site.Config.LastSyncSummary.EnqueuedCount}} · 过滤已归档 {{.Site.Config.LastSyncSummary.FilteredArchived}}）{{end}}
+          {{end}}
         </div>
       </div>
     </div>
     <div style="display:flex; gap:8px; flex-wrap:wrap;">
       <form method="post" action="/sites/{{.Site.PublicID}}/sync">
-        <button type="submit" class="btn btn-sm btn-primary">增量检查新文章</button>
+        <button type="submit" class="btn btn-sm btn-primary">立即检查新文章</button>
       </form>
+      <a class="btn btn-sm" href="/discover?site_id={{.Site.PublicID}}">重新发现</a>
       <a class="btn btn-sm" href="/api/v1/sites/{{.Site.PublicID}}/export?format=zip">导出整站 ZIP</a>
       <a class="btn btn-sm" href="/manage">规则管理</a>
     </div>
@@ -113,7 +117,7 @@
         {{end}}
         <div class="article-body">
           <div class="article-title">
-            <a class="article-link" href="/articles/{{.PublicID}}">
+            <a class="article-link" href="/articles/{{.PublicID}}{{if $.ReaderListContext}}?list={{$.ReaderListContext | urlquery}}{{end}}">
               <span class="badge badge-star js-star-badge" style="{{if not .IsStarred}}display:none;{{end}}">★</span>
               {{.Title}}
             </a>
@@ -147,7 +151,7 @@
   </div>
 </div>
 {{else}}
-<div class="card empty-state">该站点暂无匹配文章，可点击上方「增量检查新文章」开始归档。</div>
+<div class="card empty-state">该站点暂无匹配文章，可点击上方「立即检查新文章」开始归档。</div>
 {{end}}
 {{if gt .TotalPages 1}}
 <div class="pager">

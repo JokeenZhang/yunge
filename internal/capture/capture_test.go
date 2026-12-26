@@ -1345,3 +1345,375 @@ func TestCapturePersistsAndClearsArchiveDetail(t *testing.T) {
 		t.Fatalf("expected needs_manual with thin content detail, got status=%q detail=%q", resThin.Article.ArchiveStatus, resThin.Article.ArchiveDetail)
 	}
 }
+
+func TestExtractDateSelectorCloneHTMLDateAndUndatedMigration(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Movable Type fixture: <abbr class="published"> lives inside .asset-footer, which removeSelectors strips.
+	mtHTML := `<!doctype html><html><head><title>科技爱好者周刊（第 424 期）</title></head><body>
+		<div id="main-content">
+			<div class="asset-content">
+				<p>` + strings.Repeat("这是正文内容，用来确保提取器拿到完整段落并且不会触发薄内容拦截。", 8) + `</p>
+			</div>
+			<div class="asset-footer">
+				<p>日期：<abbr class="published" title="2026-12-18T08:15:30+08:00">2026年12月18日</abbr></p>
+			</div>
+			<div id="related_entries"><a href="/other.html">相关文章</a></div>
+		</div>
+	</body></html>`
+	pre, err := PreprocessHTML(mtHTML, "https://www.ruanyifeng.com/blog/2026/12/weekly-issue-424.html")
+	if err != nil {
+		t.Fatalf("preprocess mt html: %v", err)
+	}
+	mtCfg := meta.SiteConfig{
+		ContentSelector: "#main-content, .asset-content",
+		RemoveSelectors: []string{"#related_entries", ".asset-footer"},
+	}
+	ext, err := ExtractAndLocalize(ctx, pre, "https://www.ruanyifeng.com/blog/2026/12/weekly-issue-424.html", mtCfg, nil, nil, "YungeTest/1.0", nil)
+	if err != nil {
+		t.Fatalf("extract mt html: %v", err)
+	}
+	if ext.PublishedAt != "2026-12-18T00:15:30Z" {
+		t.Fatalf("expected exact UTC published_at 2026-12-18T00:15:30Z, got %q", ext.PublishedAt)
+	}
+	if strings.Contains(ext.CleanHTML, "asset-footer") || strings.Contains(ext.ArticleMD, "2026年12月18日") {
+		t.Fatalf("expected .asset-footer stripped from clean output, got clean=%s", ext.CleanHTML)
+	}
+
+	// 2. Deterministic labeled Chinese date fallback (runs before go-htmldate extensive search).
+	cnTextHTML := `<!doctype html><html><head><title>中文日期兜底</title></head><body>
+		<div class="post-body">
+			<p>发布于 2021年5月6日 8:05</p>
+			<p>` + strings.Repeat("正文内容足够长以通过提取质量检查，测试中文日期文本兜底提取。", 8) + `</p>
+		</div>
+	</body></html>`
+	preCN, err := PreprocessHTML(cnTextHTML, "https://example.com/posts/cn-date")
+	if err != nil {
+		t.Fatalf("preprocess cn html: %v", err)
+	}
+	extCN, err := ExtractAndLocalize(ctx, preCN, "https://example.com/posts/cn-date", meta.SiteConfig{ContentSelector: ".post-body"}, nil, nil, "YungeTest/1.0", nil)
+	if err != nil {
+		t.Fatalf("extract cn html: %v", err)
+	}
+	if extCN.PublishedAt != "2021-05-06T08:05:00Z" {
+		t.Fatalf("expected labeled Chinese date with single-digit hour 2021-05-06T08:05:00Z, got %q", extCN.PublishedAt)
+	}
+
+	// 2b. Fast go-htmldate pass (JSON-LD datePublished) must beat labeled Chinese prose.
+	jsonLDHTML := `<!doctype html><html><head><title>JSON-LD 优先</title><script type="application/ld+json">{"@context":"https://schema.org","@type":"Article","datePublished":"2023-07-19T00:00:00Z"}</script></head><body>
+		<div class="post-body">
+			<p>该标准发布于 2018年3月1日</p>
+			<p>` + strings.Repeat("正文内容足够长以通过提取质量检查，确保 JSON-LD 发布时间优先于正文短句。", 8) + `</p>
+		</div>
+	</body></html>`
+	preLD, err := PreprocessHTML(jsonLDHTML, "https://example.com/posts/jsonld-date")
+	if err != nil {
+		t.Fatalf("preprocess json-ld html: %v", err)
+	}
+	extLD, err := ExtractAndLocalize(ctx, preLD, "https://example.com/posts/jsonld-date", meta.SiteConfig{ContentSelector: ".post-body"}, nil, nil, "YungeTest/1.0", nil)
+	if err != nil {
+		t.Fatalf("extract json-ld html: %v", err)
+	}
+	if !strings.HasPrefix(extLD.PublishedAt, "2023-07-19") {
+		t.Fatalf("expected go-htmldate JSON-LD 2023-07-19*, got %q", extLD.PublishedAt)
+	}
+
+	// 3. URL /YYYY/MM/ fallback via extractDateFromURL when HTML carries no date at all.
+	noDateHTML := `<!doctype html><html><head><title>无日期页面</title></head><body>
+		<div class="post-body"><p>` + strings.Repeat("这篇文章没有任何 HTML 日期标记，只能依赖 URL 年月兜底识别。", 8) + `</p></div>
+	</body></html>`
+	preURL, err := PreprocessHTML(noDateHTML, "https://example.com/blog/2015/05/post.html")
+	if err != nil {
+		t.Fatalf("preprocess url fallback html: %v", err)
+	}
+	extURL, err := ExtractAndLocalize(ctx, preURL, "https://example.com/blog/2015/05/post.html", meta.SiteConfig{ContentSelector: ".post-body"}, nil, nil, "YungeTest/1.0", nil)
+	if err != nil {
+		t.Fatalf("extract url fallback html: %v", err)
+	}
+	if !strings.HasPrefix(extURL.PublishedAt, "2015-05-") {
+		t.Fatalf("expected extractDateFromURL fallback 2015-05-*, got %q", extURL.PublishedAt)
+	}
+	if got := extractDateFromURL("https://example.com/blog/2024/02/31/post.html"); got != "" {
+		t.Fatalf("expected invalid calendar day URL rejected, got %q", got)
+	}
+
+	// 4. Recapturing an existing archived _undated article whose body & title are unchanged
+	//    but now extracts published_at migrates the vault dir out of _undated/ without creating a revision.
+	withDate := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		footer := ""
+		if withDate {
+			footer = `<div class="asset-footer"><abbr class="published" title="2020-03-14T10:00:00+08:00">2020年3月14日</abbr></div>`
+		}
+		_, _ = w.Write([]byte(`<!doctype html><html><head><title>回填日期测试</title></head><body><div id="main-content"><div class="asset-content"><p>` + strings.Repeat("正文内容完全不变，只回填缺失的发布日期并迁移归档目录。", 8) + `</p></div>` + footer + `</div></body></html>`))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	vaultDir := filepath.Join(dir, "vault")
+	metaDB, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+	targetURL := srv.URL + "/blog/2020/03/backfill.html"
+	canonURL, host, _ := CanonicalizeURL(targetURL)
+	siteKey := SiteKeyForURL(canonURL)
+	site, err := metaDB.UpsertSite(ctx, meta.Site{
+		SiteKey: siteKey,
+		Host:    host,
+		Title:   "Backfill Blog",
+		BaseURL: srv.URL,
+		Mode:    "tracked",
+		Config: meta.SiteConfig{
+			ContentSelector: "#main-content, .asset-content",
+			RemoveSelectors: []string{".asset-footer"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("upsert site: %v", err)
+	}
+	// Seed an existing archived _undated article directly to simulate pre-fix state.
+	p := NewPipeline(vaultDir, metaDB, media.NewStore(vaultDir, metaDB, nil, nil), "", "YungeTest/1.0", nil)
+	p.SetHTTPClient(srv.Client())
+
+	// Extract once without date using Preprocessed HTML directly to avoid URL fallback during seed.
+	preSeed, _ := PreprocessHTML(`<!doctype html><html><head><title>回填日期测试</title></head><body><div id="main-content"><div class="asset-content"><p>`+strings.Repeat("正文内容完全不变，只回填缺失的发布日期并迁移归档目录。", 8)+`</p></div></div></body></html>`, "https://no-date.invalid/post")
+	extSeed, err := ExtractAndLocalize(ctx, preSeed, "https://no-date.invalid/post", site.Config, nil, nil, "YungeTest/1.0", nil)
+	if err != nil {
+		t.Fatalf("seed extract: %v", err)
+	}
+	urlHash := URLHash(canonURL)
+	undatedRel := vault.ArticleRelDir("tracked", site.SiteKey, "", urlHash, extSeed.Title)
+	if !strings.Contains(undatedRel, "/_undated/") {
+		t.Fatalf("expected _undated rel path, got %q", undatedRel)
+	}
+	artID := meta.NewID()
+	sha, err := vault.WriteArticleAtomic(vaultDir, "seed-undated", undatedRel, vault.ArticleMeta{
+		ID:            artID,
+		SiteKey:       site.SiteKey,
+		SiteHost:      site.Host,
+		SiteMode:      "tracked",
+		OriginalURL:   targetURL,
+		CanonicalURL:  canonURL,
+		URLHash:       urlHash,
+		Title:         extSeed.Title,
+		WordCount:     extSeed.WordCount,
+		ArchiveStatus: "archived",
+		CaptureEngine: "static",
+		IngestSource:  "manual",
+		OriginStatus:  "alive",
+		CreatedAt:     meta.NowRFC3339(),
+		UpdatedAt:     meta.NowRFC3339(),
+	}, extSeed.ArticleMD, extSeed.CleanHTML)
+	if err != nil {
+		t.Fatalf("seed vault write: %v", err)
+	}
+	if _, err := metaDB.UpsertArticle(ctx, meta.Article{
+		ID:            artID,
+		SiteID:        site.ID,
+		OriginalURL:   targetURL,
+		CanonicalURL:  canonURL,
+		URLHash:       urlHash,
+		Title:         extSeed.Title,
+		WordCount:     extSeed.WordCount,
+		ArchiveStatus: "archived",
+		CaptureEngine: "static",
+		IngestSource:  "manual",
+		OriginStatus:  "alive",
+		StorageTier:   "hot",
+		VaultRelPath:  undatedRel,
+		ContentSHA256: sha,
+		CreatedAt:     meta.NowRFC3339(),
+		UpdatedAt:     meta.NowRFC3339(),
+	}); err != nil {
+		t.Fatalf("seed upsert article: %v", err)
+	}
+
+	withDate = true
+	res, err := p.CaptureURL(ctx, targetURL, "manual", "backfill-1")
+	if err != nil {
+		t.Fatalf("recapture backfill failed: %v", err)
+	}
+	if res.Unchanged {
+		t.Fatalf("expected Unchanged=false when published_at is backfilled")
+	}
+	if res.RevisionCreated {
+		t.Fatalf("expected RevisionCreated=false when body and title are unchanged")
+	}
+	if res.Article.PublishedAt != "2020-03-14T02:00:00Z" {
+		t.Fatalf("expected backfilled published_at 2020-03-14T02:00:00Z, got %q", res.Article.PublishedAt)
+	}
+	if !strings.Contains(res.Article.VaultRelPath, "/2020/") || strings.Contains(res.Article.VaultRelPath, "/_undated/") {
+		t.Fatalf("expected vault_rel_path migrated to /2020/, got %q", res.Article.VaultRelPath)
+	}
+	if _, err := os.Stat(filepath.Join(vaultDir, filepath.FromSlash(undatedRel))); !os.IsNotExist(err) {
+		t.Fatalf("expected old _undated dir deleted, stat err=%v", err)
+	}
+	migratedMeta, err := vault.ReadArticleMeta(vaultDir, res.Article.VaultRelPath)
+	if err != nil || migratedMeta.PublishedAt != "2020-03-14T02:00:00Z" {
+		t.Fatalf("migrated meta.json published_at mismatch: %+v err=%v", migratedMeta, err)
+	}
+	migratedMD, err := vault.ReadArticleFile(vaultDir, res.Article.VaultRelPath, "article.md")
+	if err != nil || !strings.Contains(string(migratedMD), "published_at: \"2020-03-14T02:00:00Z\"") && !strings.Contains(string(migratedMD), "published_at: 2020-03-14T02:00:00Z") {
+		t.Fatalf("migrated article.md frontmatter missing published_at:\n%s (err=%v)", string(migratedMD), err)
+	}
+
+	// 5. Migrating an _undated dir with _revisions/ but missing article.md must still preserve snapshots.
+	targetURL2 := srv.URL + "/blog/2020/03/backfill-rev.html"
+	canonURL2, _, _ := CanonicalizeURL(targetURL2)
+	urlHash2 := URLHash(canonURL2)
+	undatedRel2 := vault.ArticleRelDir("tracked", site.SiteKey, "", urlHash2, "回填日期测试")
+	artID2 := meta.NewID()
+	if _, err := vault.WriteArticleAtomic(vaultDir, "seed-undated-rev", undatedRel2, vault.ArticleMeta{
+		ID:            artID2,
+		SiteKey:       site.SiteKey,
+		SiteHost:      site.Host,
+		SiteMode:      "tracked",
+		OriginalURL:   targetURL2,
+		CanonicalURL:  canonURL2,
+		URLHash:       urlHash2,
+		Title:         "回填日期测试",
+		WordCount:     extSeed.WordCount,
+		ArchiveStatus: "archived",
+		CaptureEngine: "static",
+		IngestSource:  "manual",
+		OriginStatus:  "alive",
+		CreatedAt:     meta.NowRFC3339(),
+		UpdatedAt:     meta.NowRFC3339(),
+	}, extSeed.ArticleMD, extSeed.CleanHTML); err != nil {
+		t.Fatalf("seed vault write 2: %v", err)
+	}
+	if _, err := vault.WriteRevisionSnapshot(vaultDir, undatedRel2, vault.RevisionSnapshot{
+		ID:            "revkeep1",
+		RevNo:         1,
+		Title:         "旧版快照",
+		WordCount:     10,
+		CaptureEngine: "static",
+		ArticleMD:     "---\ntitle: 旧版快照\n---\n\nold body\n",
+		CleanHTML:     "<p>old body</p>",
+	}); err != nil {
+		t.Fatalf("seed revision snapshot: %v", err)
+	}
+	if err := os.Remove(filepath.Join(vaultDir, filepath.FromSlash(undatedRel2), "article.md")); err != nil {
+		t.Fatalf("remove article.md to simulate missing file: %v", err)
+	}
+	if _, err := metaDB.UpsertArticle(ctx, meta.Article{
+		ID:            artID2,
+		SiteID:        site.ID,
+		OriginalURL:   targetURL2,
+		CanonicalURL:  canonURL2,
+		URLHash:       urlHash2,
+		Title:         "回填日期测试",
+		WordCount:     extSeed.WordCount,
+		ArchiveStatus: "archived",
+		CaptureEngine: "static",
+		IngestSource:  "manual",
+		OriginStatus:  "alive",
+		StorageTier:   "hot",
+		VaultRelPath:  undatedRel2,
+		CreatedAt:     meta.NowRFC3339(),
+		UpdatedAt:     meta.NowRFC3339(),
+	}); err != nil {
+		t.Fatalf("seed upsert article 2: %v", err)
+	}
+	res2, err := p.CaptureURL(ctx, targetURL2, "manual", "backfill-2")
+	if err != nil {
+		t.Fatalf("recapture backfill with missing article.md failed: %v", err)
+	}
+	snaps2, err := vault.ListRevisionSnapshots(vaultDir, res2.Article.VaultRelPath)
+	if err != nil || len(snaps2) != 1 || snaps2[0].ID != "revkeep1" {
+		t.Fatalf("expected revision snapshot preserved during _undated migration with missing article.md, got %+v err=%v", snaps2, err)
+	}
+
+	// 6. URL /YYYY/MM/DD/ must NOT preempt labeled Chinese date, and #comments self element is skipped.
+	cnVsURLHTML := `<!doctype html><html><head><title>中文时间优先</title></head><body>
+		<div id="comments">日期：2010年1月1日</div>
+		<div class="post-body">
+			<p>发布于 2024年5月10日 8:05</p>
+			<p>` + strings.Repeat("正文内容足够长以通过提取质量检查，验证 URL 不会抢跑中文发布时间。", 8) + `</p>
+		</div>
+	</body></html>`
+	preCNURL, err := PreprocessHTML(cnVsURLHTML, "https://example.com/blog/2024/05/10/post.html")
+	if err != nil {
+		t.Fatalf("preprocess cn vs url html: %v", err)
+	}
+	extCNURL, err := ExtractAndLocalize(ctx, preCNURL, "https://example.com/blog/2024/05/10/post.html", meta.SiteConfig{ContentSelector: ".post-body"}, nil, nil, "YungeTest/1.0", nil)
+	if err != nil {
+		t.Fatalf("extract cn vs url html: %v", err)
+	}
+	if extCNURL.PublishedAt != "2024-05-10T08:05:00Z" {
+		t.Fatalf("expected labeled Chinese datetime 2024-05-10T08:05:00Z over URL/comments, got %q", extCNURL.PublishedAt)
+	}
+
+	// 7. Recapturing an _undated article that hits thin_content (issue != nil) must NOT migrate out of _undated/.
+	thinServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<!doctype html><html><head><title>短页</title></head><body><div id="main-content"><div class="asset-content"><p>太短了</p></div></div></body></html>`))
+	}))
+	defer thinServer.Close()
+	thinURL := thinServer.URL + "/blog/2022/09/thin.html"
+	thinCanon, thinHost, _ := CanonicalizeURL(thinURL)
+	thinKey := SiteKeyForURL(thinCanon)
+	thinSite, err := metaDB.UpsertSite(ctx, meta.Site{
+		SiteKey: thinKey,
+		Host:    thinHost,
+		Title:   "Thin Site",
+		BaseURL: thinServer.URL,
+		Mode:    "tracked",
+		Config:  meta.SiteConfig{ContentSelector: "#main-content, .asset-content"},
+	})
+	if err != nil {
+		t.Fatalf("upsert thin site: %v", err)
+	}
+	thinHash := URLHash(thinCanon)
+	thinRel := vault.ArticleRelDir("tracked", thinSite.SiteKey, "", thinHash, "原无日期长文")
+	thinArtID := meta.NewID()
+	if _, err := vault.WriteArticleAtomic(vaultDir, "seed-thin-undated", thinRel, vault.ArticleMeta{
+		ID:            thinArtID,
+		SiteKey:       thinSite.SiteKey,
+		SiteHost:      thinSite.Host,
+		SiteMode:      "tracked",
+		OriginalURL:   thinURL,
+		CanonicalURL:  thinCanon,
+		URLHash:       thinHash,
+		Title:         "原无日期长文",
+		WordCount:     300,
+		ArchiveStatus: "archived",
+		CaptureEngine: "static",
+		IngestSource:  "manual",
+		OriginStatus:  "alive",
+		CreatedAt:     meta.NowRFC3339(),
+		UpdatedAt:     meta.NowRFC3339(),
+	}, extSeed.ArticleMD, extSeed.CleanHTML); err != nil {
+		t.Fatalf("seed thin undated vault: %v", err)
+	}
+	if _, err := metaDB.UpsertArticle(ctx, meta.Article{
+		ID:            thinArtID,
+		SiteID:        thinSite.ID,
+		OriginalURL:   thinURL,
+		CanonicalURL:  thinCanon,
+		URLHash:       thinHash,
+		Title:         "原无日期长文",
+		WordCount:     300,
+		ArchiveStatus: "archived",
+		CaptureEngine: "static",
+		IngestSource:  "manual",
+		OriginStatus:  "alive",
+		StorageTier:   "hot",
+		VaultRelPath:  thinRel,
+		CreatedAt:     meta.NowRFC3339(),
+		UpdatedAt:     meta.NowRFC3339(),
+	}); err != nil {
+		t.Fatalf("seed thin undated meta: %v", err)
+	}
+	p.SetHTTPClient(thinServer.Client())
+	thinRes, err := p.CaptureURL(ctx, thinURL, "manual", "thin-guard-1")
+	if err != nil {
+		t.Fatalf("recapture thin undated: %v", err)
+	}
+	if thinRes.Article.VaultRelPath != thinRel {
+		t.Fatalf("expected quality-gate failure NOT to migrate _undated dir, got %q want %q", thinRes.Article.VaultRelPath, thinRel)
+	}
+}

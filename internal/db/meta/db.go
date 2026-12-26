@@ -196,7 +196,7 @@ func DecodeCursor(raw string) (string, string, error) {
 		return "", "", fmt.Errorf("decode cursor: %w", err)
 	}
 	parts := strings.SplitN(string(b), "\x00", 2)
-	if len(parts) != 2 || parts[1] == "" {
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 		return "", "", fmt.Errorf("invalid cursor format")
 	}
 	return parts[0], parts[1], nil

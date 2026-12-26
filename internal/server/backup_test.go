@@ -76,7 +76,7 @@ func TestBackupWebDAVConfigAndUIPrefsSingleUser(t *testing.T) {
 	// PUT desktop + web prefs, then merge web theme only -> desktop preserved.
 	put1 := httptest.NewRequest(http.MethodPut, "/api/v1/preferences/ui", bytes.NewBufferString(`{
 		"mode":"overwrite",
-		"web":{"theme":"dark","sidebar_width":320,"font_size":"lg","list_view":"card"},
+		"web":{"theme":"dark","sidebar_width":320,"reader_list_width":360,"font_size":"lg","list_view":"card"},
 		"desktop":{"window_height":800}
 	}`))
 	r1 := httptest.NewRecorder()
@@ -97,7 +97,7 @@ func TestBackupWebDAVConfigAndUIPrefsSingleUser(t *testing.T) {
 	if err := json.Unmarshal(r2.Body.Bytes(), &prefs); err != nil {
 		t.Fatalf("decode ui prefs: %v", err)
 	}
-	if prefs.Web.Theme != "light" || prefs.Web.SidebarWidth != 320 || prefs.Desktop["window_height"] != float64(800) {
+	if prefs.Web.Theme != "light" || prefs.Web.SidebarWidth != 320 || prefs.Web.ReaderListWidth != 360 || prefs.Desktop["window_height"] != float64(800) {
 		t.Fatalf("unexpected merged ui prefs: %+v", prefs)
 	}
 

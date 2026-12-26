@@ -10,145 +10,247 @@
 ></div>
 <button type="button" id="focus-exit-btn" class="btn btn-sm btn-icon focus-exit-btn" title="退出全屏 (f / Esc)" aria-label="退出全屏">{{icon "exit-fullscreen"}}</button>
 
-{{if .Flash}}
-<div class="flash">{{.Flash}}</div>
-{{end}}
-
-<div class="topbar reader-topbar">
-  <div class="reader-topbar-left">
-    <a class="btn btn-sm btn-icon" id="reader-back-btn" href="{{.FallbackBackURL}}" data-back-fallback="{{.FallbackBackURL}}" title="返回" aria-label="返回">{{icon "arrow-left"}}</a>
-    <button type="button" id="reader-sidebar-toggle" class="btn btn-sm btn-icon" title="收起左侧导航 ([)" aria-label="收起或展开左侧导航" aria-pressed="false">{{icon "sidebar"}}</button>
-    <div class="seg-group">
-      <button type="button" id="mode-md-btn" class="btn btn-sm active" data-tooltip="统一 Markdown 排版，支持主题、字号、划词摘录与广告净化">纯净图文</button>
-      <button type="button" id="mode-clean-btn" class="btn btn-sm" data-tooltip="在隔离沙盒中保留清洗后的原始 HTML 结构，适合核对复杂表格与原排版">语义原貌</button>
-    </div>
-  </div>
-  <div class="reader-topbar-context" id="reader-topbar-context" aria-hidden="true">
-    <div class="reader-topbar-title">{{.Article.Title}}</div>
-    <div class="reader-topbar-meta">
-      <a class="meta-link" href="/sites/{{.Article.SitePublicID}}">{{.Article.SiteDisplayName}}</a>
-      {{if .Article.Author}}<span aria-hidden="true">·</span><a class="meta-link" href="/sites/{{.Article.SitePublicID}}">{{.Article.Author}}</a>{{end}}
-    </div>
-  </div>
-  <div class="reader-topbar-right">
-    <details class="dropdown reader-aa-dropdown">
-      <summary class="btn btn-sm btn-icon reader-aa-btn" title="排版与阅读选项" aria-label="排版与阅读选项">Aa</summary>
-      <div class="dropdown-menu reader-aa-menu">
-        <div class="aa-group">
-          <div class="aa-label">主题</div>
-          <div class="seg-group aa-seg" role="group" aria-label="阅读主题">
-            <button type="button" class="btn btn-sm" data-theme-set="light">素笺</button>
-            <button type="button" class="btn btn-sm" data-theme-set="sepia">芸纸</button>
-            <button type="button" class="btn btn-sm" data-theme-set="dark">松烟</button>
-            <button type="button" class="btn btn-sm" data-theme-set="auto">跟随系统</button>
-          </div>
+<div class="reader-layout">
+  <aside
+    class="reader-list-pane"
+    id="reader-list-pane"
+    data-list-context="{{.ReaderList.ContextQuery}}"
+    data-active-article-id="{{.Article.ID}}"
+    aria-label="文章列表"
+  >
+    <div class="reader-list-head">
+      <div class="reader-list-head-row">
+        <div class="reader-list-head-title">
+          <h2 class="reader-list-heading" title="{{.ReaderList.Heading}}">{{.ReaderList.Heading}}</h2>
+          <span class="reader-list-total" id="reader-list-total">共 {{.ReaderList.Total}} 篇</span>
         </div>
-        <div class="aa-group">
-          <div class="aa-label">字号</div>
-          <div class="seg-group aa-seg" role="group" aria-label="正文字号">
-            <button type="button" class="btn btn-sm" data-font-size="sm">小</button>
-            <button type="button" class="btn btn-sm" data-font-size="md">中</button>
-            <button type="button" class="btn btn-sm" data-font-size="lg">大</button>
-            <button type="button" class="btn btn-sm" data-font-size="xl">特大</button>
-          </div>
-        </div>
-        <div class="aa-group">
-          <div class="aa-label">字体</div>
-          <div class="seg-group aa-seg" role="group" aria-label="正文字体">
-            <button type="button" class="btn btn-sm" data-font-family="sans">无衬线</button>
-            <button type="button" class="btn btn-sm" data-font-family="serif">书卷衬线</button>
-          </div>
-        </div>
-        <div class="aa-group">
-          <div class="aa-label">版宽</div>
-          <div class="seg-group aa-seg" role="group" aria-label="阅读版宽">
-            <button type="button" class="btn btn-sm" data-reader-width="narrow">窄</button>
-            <button type="button" class="btn btn-sm" data-reader-width="standard">标准</button>
-            <button type="button" class="btn btn-sm" data-reader-width="wide">宽</button>
-            <button type="button" class="btn btn-sm" data-reader-width="full">铺满</button>
-          </div>
-        </div>
-        <div class="reader-opt-divider">
-          <label class="toggle-row">
-            <input type="checkbox" id="internal-links-toggle" checked>
-            <span>站内引用跳本地归档</span>
-          </label>
-          {{if gt .InternalLinkCount 0}}
-          <div class="muted" style="font-size:11.5px; margin-top:4px;">本篇已关联 {{.InternalLinkCount}} 处已归档文章</div>
-          {{else}}
-          <div class="muted" style="font-size:11.5px; margin-top:4px;">本篇暂无指向已归档文章的链接</div>
-          {{end}}
-        </div>
-        <div class="reader-opt-divider">
-          <label class="toggle-row">
-            <input type="checkbox" data-ajax-watch="{{.Article.ID}}" {{if .Article.WatchEnabled}}checked{{end}}>
-            <span>监听正文变更</span>
-          </label>
-          <div class="muted js-watch-hint" data-site-watch="{{if .SiteWatchEnabled}}1{{else}}0{{end}}" data-last-checked="{{if .Article.WatchLastCheckedAt}}{{shortDateTime .Article.WatchLastCheckedAt}}{{end}}" style="font-size:11.5px; margin-top:4px;">
-            {{if .Article.WatchEnabled}}已开启单篇监听{{else if .SiteWatchEnabled}}已继承所属站点监听{{else}}未开启自动巡检{{end}}{{if .Article.WatchLastCheckedAt}} · 上次检测 {{shortDateTime .Article.WatchLastCheckedAt}}{{end}}
-          </div>
+        <div class="reader-list-head-actions">
+          <a class="btn btn-sm btn-icon" href="{{.ReaderList.BackURL}}" title="返回完整列表" aria-label="返回完整列表">{{icon "external"}}</a>
+          <button type="button" class="btn btn-sm btn-icon reader-list-close-btn" id="reader-list-close" title="关闭文章列表" aria-label="关闭文章列表">{{icon "x"}}</button>
         </div>
       </div>
-    </details>
-
-    <button type="button" id="focus-mode-btn" class="btn btn-sm btn-icon" title="全屏阅读 (f)" aria-label="全屏阅读" aria-pressed="false"><span class="icon-off">{{icon "fullscreen"}}</span><span class="icon-on">{{icon "exit-fullscreen"}}</span></button>
-    {{if gt .Article.RevisionCount 0}}
-    <a class="btn btn-sm" href="/articles/{{.Article.PublicID}}/history" title="历史版本 ({{.Article.RevisionCount}})" aria-label="历史版本 ({{.Article.RevisionCount}})">{{icon "history"}}<span>{{.Article.RevisionCount}}</span></a>
-    {{end}}
-    <button
-      type="button"
-      class="btn btn-sm btn-icon {{if .Article.IsStarred}}active{{end}}"
-      data-ajax-star="{{.Article.ID}}"
-      data-starred="{{if .Article.IsStarred}}1{{else}}0{{end}}"
-      data-icon-toggle="1"
-      title="{{if .Article.IsStarred}}取消星标 (s){{else}}星标 (s){{end}}"
-      aria-label="{{if .Article.IsStarred}}取消星标{{else}}星标{{end}}"
-    ><span class="icon-off">{{icon "star"}}</span><span class="icon-on">{{icon "star-fill"}}</span></button>
-    <details class="dropdown">
-      <summary class="btn btn-sm btn-icon" title="更多操作" aria-label="更多操作">{{icon "more"}}</summary>
-      <div class="dropdown-menu">
-        <a class="dropdown-item" href="{{.Article.OriginalURL}}" target="_blank" rel="noopener noreferrer">打开原站</a>
-        <button type="button" class="dropdown-item" data-copy-text="{{.PublicArticleURL}}" data-copy-label="已复制短链">复制归档短链</button>
-        <button type="button" class="dropdown-item" data-copy-text="[{{.Article.Title}}]({{.PublicArticleURL}})" data-copy-label="已复制 Markdown 引用">复制 Markdown 引用</button>
-        <button type="button" class="dropdown-item" data-copy-text="[芸阁归档：{{.Article.Title}}]({{.PublicGoURL}})" data-copy-label="已复制思源外链">复制思源/Linkding 外链</button>
-        <a class="dropdown-item" href="/articles/{{.Article.PublicID}}/history">历史版本</a>
-        <a class="dropdown-item" href="/api/v1/articles/{{.Article.PublicID}}/export?format=zip">导出离线 ZIP</a>
-        <form method="post" action="/articles/{{.Article.PublicID}}/watch-check">
-          <button type="submit" class="dropdown-item">立即检测正文变更</button>
-        </form>
-        <form method="post" action="/articles/{{.Article.PublicID}}/check-origin">
-          <button type="submit" class="dropdown-item">检测原站存活</button>
-        </form>
-        {{if .AdCleanGlobalEnabled}}
-        <form method="post" action="/articles/{{.Article.PublicID}}/update">
-          <input type="hidden" name="action" value="toggle_ad_clean">
-          <button type="submit" class="dropdown-item">{{if .Article.AdCleanEnabled}}关闭本篇广告净化{{else}}开启本篇广告净化{{end}}</button>
-        </form>
-        {{end}}
-        <form method="post" action="/articles/{{.Article.PublicID}}/recapture">
-          <button type="submit" class="dropdown-item">重新抓取</button>
-        </form>
-        {{if or (gt .ExternalImageCount 0) (eq .Article.ArchiveStatus "partial")}}
-        <button type="button" class="dropdown-item js-localize-images-btn" data-localize-url="/articles/{{.Article.PublicID}}/localize-images">本地化外链图片</button>
-        {{end}}
-        {{if .RendererEnabled}}
-        <form method="post" action="/articles/{{.Article.PublicID}}/recapture">
-          <input type="hidden" name="engine" value="browser">
-          <button type="submit" class="dropdown-item">浏览器模式重抓</button>
-        </form>
-        {{end}}
-        <form method="post" action="/articles/{{.Article.PublicID}}/delete" data-confirm="删除后将同时移除本地离线文件与配图，且无法恢复。" data-confirm-title="永久删除这篇文章？" data-confirm-ok="永久删除" data-confirm-danger="1">
-          <input type="hidden" name="return_to" id="article-delete-return-to" value="{{.FallbackBackURL}}">
-          <button type="submit" class="dropdown-item danger">删除文章</button>
-        </form>
+      <div class="reader-list-filter-wrap">
+        <input
+          type="text"
+          id="reader-list-filter"
+          class="reader-list-filter"
+          placeholder="筛选已加载文章… (/)"
+          autocomplete="off"
+          spellcheck="false"
+          aria-label="筛选已加载文章"
+        >
       </div>
-    </details>
-  </div>
-</div>
+    </div>
+    <div class="reader-list-scroll" id="reader-list-scroll">
+      {{if .ReaderList.HasNewer}}
+      <button
+        type="button"
+        class="reader-list-more-btn"
+        id="reader-list-load-newer"
+        data-cursor="{{.ReaderList.NewerCursor}}"
+        data-dir="newer"
+      >加载更新的文章</button>
+      {{end}}
+      <div class="reader-list-items" id="reader-list-items" data-show-site="{{if .ReaderList.ShowSiteName}}1{{else}}0{{end}}">
+        {{range .ReaderList.Items}}
+        <a
+          class="reader-list-item{{if .IsActive}} active{{end}}"
+          href="{{.Href}}"
+          data-reader-list-item="{{.ID}}"
+          data-filter-text="{{.Title}} {{.SiteDisplayName}}"
+          {{if .IsActive}}aria-current="page"{{end}}
+        >
+          <div class="reader-list-item-title">
+            <span class="reader-list-star{{if .IsStarred}} is-starred{{end}}" aria-hidden="true">{{icon "star-fill"}}</span>
+            <span>{{.Title}}</span>
+          </div>
+          <div class="reader-list-item-meta">
+            {{if $.ReaderList.ShowSiteName}}<span class="reader-list-meta-site">{{.SiteDisplayName}}</span>{{end}}
+            {{if .DateLabel}}<span>{{.DateLabel}}</span>{{end}}
+            <span>{{.WordCount}} 字</span>
+            {{if .HasNote}}<span class="reader-list-meta-tag">笔记</span>{{end}}
+            {{if gt .HighlightCount 0}}<span class="reader-list-meta-tag">{{.HighlightCount}} 摘录</span>{{end}}
+            {{if eq .ArchiveStatus "partial"}}<span class="reader-list-meta-warn">{{.ArchiveLabel}}</span>{{else if or (eq .ArchiveStatus "needs_manual") (eq .ArchiveStatus "failed")}}<span class="reader-list-meta-danger">{{.ArchiveLabel}}</span>{{end}}
+            {{if or (eq .OriginStatus "dead_404") (eq .OriginStatus "dead_dns")}}<span class="reader-list-meta-rescue">{{.OriginLabel}}</span>{{end}}
+          </div>
+        </a>
+        {{end}}
+      </div>
+      <div class="reader-list-empty" id="reader-list-empty" hidden>没有匹配当前关键词的已加载文章</div>
+      {{if .ReaderList.HasOlder}}
+      <button
+        type="button"
+        class="reader-list-more-btn"
+        id="reader-list-load-older"
+        data-cursor="{{.ReaderList.OlderCursor}}"
+        data-dir="older"
+      >加载更多文章</button>
+      {{end}}
+    </div>
+    <div id="reader-list-resizer" class="reader-list-resizer" role="separator" aria-orientation="vertical" aria-label="拖动调整文章列表宽度" title="拖动调整宽度，双击恢复默认"></div>
+  </aside>
+  <div class="reader-list-backdrop" id="reader-list-backdrop" aria-hidden="true"></div>
 
-<div class="reader-grid">
-  <div>
-    <div id="mode-md-panel" class="reader-article">
+  <div class="reader-main" id="reader-main">
+    <div class="topbar reader-topbar">
+      <div class="reader-topbar-left">
+        <a class="btn btn-sm btn-icon" id="reader-back-btn" href="{{.FallbackBackURL}}" data-back-fallback="{{.FallbackBackURL}}" title="返回" aria-label="返回">{{icon "arrow-left"}}</a>
+        <button type="button" id="reader-sidebar-toggle" class="btn btn-sm btn-icon" title="收起左侧导航 ([)" aria-label="收起或展开左侧导航" aria-pressed="false">{{icon "sidebar"}}</button>
+        <button type="button" id="reader-list-toggle" class="btn btn-sm btn-icon" title="收起文章列表 (])" aria-label="收起或展开文章列表" aria-controls="reader-list-pane" aria-pressed="false">{{icon "list"}}</button>
+        <div class="seg-group">
+          <button type="button" id="mode-md-btn" class="btn btn-sm active" data-tooltip="统一 Markdown 排版，支持主题、字号、划词摘录与广告净化">纯净图文</button>
+          <button type="button" id="mode-clean-btn" class="btn btn-sm" data-tooltip="在隔离沙盒中保留清洗后的原始 HTML 结构，适合核对复杂表格与原排版">语义原貌</button>
+        </div>
+      </div>
+      <div class="reader-topbar-context" id="reader-topbar-context" aria-hidden="true">
+        <div class="reader-topbar-title">{{.Article.Title}}</div>
+        <div class="reader-topbar-meta">
+          <a class="meta-link" href="/sites/{{.Article.SitePublicID}}">{{.Article.SiteDisplayName}}</a>
+          {{if .Article.Author}}<span aria-hidden="true">·</span><a class="meta-link" href="/sites/{{.Article.SitePublicID}}">{{.Article.Author}}</a>{{end}}
+        </div>
+      </div>
+      <div class="reader-topbar-right">
+        <details class="dropdown reader-aa-dropdown">
+          <summary class="btn btn-sm btn-icon reader-aa-btn" title="排版与阅读选项" aria-label="排版与阅读选项">Aa</summary>
+          <div class="dropdown-menu reader-aa-menu">
+            <div class="aa-group">
+              <div class="aa-label">主题</div>
+              <div class="seg-group aa-seg" role="group" aria-label="阅读主题">
+                <button type="button" class="btn btn-sm" data-theme-set="light">素笺</button>
+                <button type="button" class="btn btn-sm" data-theme-set="sepia">芸纸</button>
+                <button type="button" class="btn btn-sm" data-theme-set="dark">松烟</button>
+                <button type="button" class="btn btn-sm" data-theme-set="auto">跟随系统</button>
+              </div>
+            </div>
+            <div class="aa-group">
+              <div class="aa-label">字号</div>
+              <div class="seg-group aa-seg" role="group" aria-label="正文字号">
+                <button type="button" class="btn btn-sm" data-font-size="sm">小</button>
+                <button type="button" class="btn btn-sm" data-font-size="md">中</button>
+                <button type="button" class="btn btn-sm" data-font-size="lg">大</button>
+                <button type="button" class="btn btn-sm" data-font-size="xl">特大</button>
+              </div>
+            </div>
+            <div class="aa-group">
+              <div class="aa-label">字体</div>
+              <div class="seg-group aa-seg" role="group" aria-label="正文字体">
+                <button type="button" class="btn btn-sm" data-font-family="sans">无衬线</button>
+                <button type="button" class="btn btn-sm" data-font-family="serif">书卷衬线</button>
+              </div>
+            </div>
+            <div class="aa-group">
+              <div class="aa-label">版宽</div>
+              <div class="seg-group aa-seg" role="group" aria-label="阅读版宽">
+                <button type="button" class="btn btn-sm" data-reader-width="narrow">窄</button>
+                <button type="button" class="btn btn-sm" data-reader-width="standard">标准</button>
+                <button type="button" class="btn btn-sm" data-reader-width="wide">宽</button>
+                <button type="button" class="btn btn-sm" data-reader-width="full">铺满</button>
+              </div>
+            </div>
+            <div class="reader-opt-divider">
+              <label class="toggle-row">
+                <input type="checkbox" id="internal-links-toggle" checked>
+                <span>站内引用跳本地归档</span>
+              </label>
+              {{if gt .InternalLinkCount 0}}
+              <div class="muted" style="font-size:11.5px; margin-top:4px;">本篇已关联 {{.InternalLinkCount}} 处已归档文章</div>
+              {{else}}
+              <div class="muted" style="font-size:11.5px; margin-top:4px;">本篇暂无指向已归档文章的链接</div>
+              {{end}}
+            </div>
+            <div class="reader-opt-divider">
+              <label class="toggle-row">
+                <input type="checkbox" data-ajax-watch="{{.Article.ID}}" {{if .Article.WatchEnabled}}checked{{end}}>
+                <span>监听正文变更</span>
+              </label>
+              <div class="muted js-watch-hint" data-site-watch="{{if .SiteWatchEnabled}}1{{else}}0{{end}}" data-last-checked="{{if .Article.WatchLastCheckedAt}}{{shortDateTime .Article.WatchLastCheckedAt}}{{end}}" style="font-size:11.5px; margin-top:4px;">
+                {{if .Article.WatchEnabled}}已开启单篇监听{{else if .SiteWatchEnabled}}已继承所属站点监听{{else}}未开启自动巡检{{end}}{{if .Article.WatchLastCheckedAt}} · 上次检测 {{shortDateTime .Article.WatchLastCheckedAt}}{{end}}
+              </div>
+            </div>
+          </div>
+        </details>
+
+        <button type="button" id="focus-mode-btn" class="btn btn-sm btn-icon" title="全屏阅读 (f)" aria-label="全屏阅读" aria-pressed="false"><span class="icon-off">{{icon "fullscreen"}}</span><span class="icon-on">{{icon "exit-fullscreen"}}</span></button>
+        {{if gt .Article.RevisionCount 0}}
+        <a class="btn btn-sm" href="/articles/{{.Article.PublicID}}/history" title="历史版本 ({{.Article.RevisionCount}})" aria-label="历史版本 ({{.Article.RevisionCount}})">{{icon "history"}}<span>{{.Article.RevisionCount}}</span></a>
+        {{end}}
+        <button
+          type="button"
+          class="btn btn-sm btn-icon {{if .Article.IsStarred}}active{{end}}"
+          data-ajax-star="{{.Article.ID}}"
+          data-starred="{{if .Article.IsStarred}}1{{else}}0{{end}}"
+          data-icon-toggle="1"
+          title="{{if .Article.IsStarred}}取消星标 (s){{else}}星标 (s){{end}}"
+          aria-label="{{if .Article.IsStarred}}取消星标{{else}}星标{{end}}"
+        ><span class="icon-off">{{icon "star"}}</span><span class="icon-on">{{icon "star-fill"}}</span></button>
+        <button
+          type="button"
+          id="reader-toc-btn"
+          class="btn btn-sm btn-icon"
+          data-open-drawer="toc"
+          aria-controls="reader-drawer"
+          aria-expanded="false"
+          title="目录 (o)"
+          aria-label="目录"
+        >{{icon "toc"}}</button>
+        <button
+          type="button"
+          id="reader-notes-btn"
+          class="btn btn-sm reader-notes-btn"
+          data-open-drawer="notes"
+          aria-controls="reader-drawer"
+          aria-expanded="false"
+          title="摘录与笔记"
+          aria-label="摘录与笔记"
+        >{{icon "note"}}<span class="reader-topbar-count{{if eq (len .Article.Highlights) 0}} is-empty{{end}}" id="hl-count-topbar-badge">{{len .Article.Highlights}}</span></button>
+        <details class="dropdown">
+          <summary class="btn btn-sm btn-icon" title="更多操作" aria-label="更多操作">{{icon "more"}}</summary>
+          <div class="dropdown-menu">
+            <a class="dropdown-item" href="{{.Article.OriginalURL}}" target="_blank" rel="noopener noreferrer">打开原站</a>
+            <button type="button" class="dropdown-item" data-copy-text="{{.PublicArticleURL}}" data-copy-label="已复制短链">复制归档短链</button>
+            <button type="button" class="dropdown-item" data-copy-text="[{{.Article.Title}}]({{.PublicArticleURL}})" data-copy-label="已复制 Markdown 引用">复制 Markdown 引用</button>
+            <button type="button" class="dropdown-item" data-copy-text="[芸阁归档：{{.Article.Title}}]({{.PublicGoURL}})" data-copy-label="已复制思源外链">复制思源/Linkding 外链</button>
+            <a class="dropdown-item" href="/articles/{{.Article.PublicID}}/history">历史版本</a>
+            <a class="dropdown-item" href="/api/v1/articles/{{.Article.PublicID}}/export?format=zip">导出离线 ZIP</a>
+            <form method="post" action="/articles/{{.Article.PublicID}}/watch-check">
+              <button type="submit" class="dropdown-item">立即检测正文变更</button>
+            </form>
+            <form method="post" action="/articles/{{.Article.PublicID}}/check-origin">
+              <button type="submit" class="dropdown-item">检测原站存活</button>
+            </form>
+            {{if .AdCleanGlobalEnabled}}
+            <form method="post" action="/articles/{{.Article.PublicID}}/update">
+              <input type="hidden" name="action" value="toggle_ad_clean">
+              <button type="submit" class="dropdown-item">{{if .Article.AdCleanEnabled}}关闭本篇广告净化{{else}}开启本篇广告净化{{end}}</button>
+            </form>
+            {{end}}
+            <form method="post" action="/articles/{{.Article.PublicID}}/recapture">
+              <button type="submit" class="dropdown-item">重新抓取</button>
+            </form>
+            {{if or (gt .ExternalImageCount 0) (eq .Article.ArchiveStatus "partial")}}
+            <button type="button" class="dropdown-item js-localize-images-btn" data-localize-url="/articles/{{.Article.PublicID}}/localize-images">本地化外链图片</button>
+            {{end}}
+            {{if .RendererEnabled}}
+            <form method="post" action="/articles/{{.Article.PublicID}}/recapture">
+              <input type="hidden" name="engine" value="browser">
+              <button type="submit" class="dropdown-item">浏览器模式重抓</button>
+            </form>
+            {{end}}
+            <form method="post" action="/articles/{{.Article.PublicID}}/delete" data-confirm="删除后将同时移除本地离线文件与配图，且无法恢复。" data-confirm-title="永久删除这篇文章？" data-confirm-ok="永久删除" data-confirm-danger="1">
+              <input type="hidden" name="return_to" id="article-delete-return-to" value="{{.FallbackBackURL}}">
+              <button type="submit" class="dropdown-item danger">删除文章</button>
+            </form>
+          </div>
+        </details>
+      </div>
+    </div>
+
+    <div class="reader-main-body">
+      {{if .Flash}}
+      <div class="flash">{{.Flash}}</div>
+      {{end}}
+
+      <div id="mode-md-panel" class="reader-article">
       <h1 class="reader-title">{{.Article.Title}}</h1>
       <div class="meta-row" style="margin-bottom:18px; padding-bottom:14px; border-bottom:1px solid var(--border);">
         <a class="meta-link" href="/sites/{{.Article.SitePublicID}}" title="前往站点主页">{{.Article.SiteDisplayName}}</a>
@@ -217,44 +319,34 @@
         title="语义原貌预览"
       ></iframe>
     </div>
-
-    {{if or .PrevArticle .NextArticle}}
-    <nav class="reader-nav">
-      <div>
-        {{if .PrevArticle}}
-        <a class="btn btn-sm" data-nav-prev href="/articles/{{.PrevArticle.PublicID}}" title="上一篇：{{.PrevArticle.Title}}">← {{.PrevArticle.Title}}</a>
-        {{end}}
-      </div>
-      <div style="display:flex; gap:8px; flex-wrap:wrap; justify-content:flex-end;">
-        {{if .NextArticle}}
-        <a class="btn btn-sm btn-primary" data-nav-next href="/articles/{{.NextArticle.PublicID}}" title="下一篇：{{.NextArticle.Title}}">{{.NextArticle.Title}} →</a>
-        {{end}}
-      </div>
-    </nav>
-    {{end}}
+    </div>
   </div>
 
-  <aside class="reader-side">
-    <div class="card reader-side-card">
-      <div class="reader-side-tabs" role="tablist" aria-label="辅助面板">
-        <button
-          type="button"
-          class="reader-side-tab {{if .TOC}}active{{end}}"
-          data-reader-tab="toc"
-          role="tab"
-          aria-selected="{{if .TOC}}true{{else}}false{{end}}"
-        >目录</button>
-        <button
-          type="button"
-          class="reader-side-tab {{if not .TOC}}active{{end}}"
-          data-reader-tab="notes"
-          role="tab"
-          aria-selected="{{if not .TOC}}true{{else}}false{{end}}"
-        >
-          <span>摘录与笔记</span>
-          <span class="nav-count" id="hl-count-badge">{{len .Article.Highlights}}</span>
-        </button>
-      </div>
+<div id="reader-drawer-backdrop" class="reader-drawer-backdrop" aria-hidden="true"></div>
+<aside id="reader-drawer" class="reader-drawer" aria-label="目录与笔记">
+  <div class="reader-drawer-head">
+    <div class="reader-side-tabs" role="tablist" aria-label="辅助面板">
+      <button
+        type="button"
+        class="reader-side-tab {{if .TOC}}active{{end}}"
+        data-reader-tab="toc"
+        role="tab"
+        aria-selected="{{if .TOC}}true{{else}}false{{end}}"
+      >目录</button>
+      <button
+        type="button"
+        class="reader-side-tab {{if not .TOC}}active{{end}}"
+        data-reader-tab="notes"
+        role="tab"
+        aria-selected="{{if not .TOC}}true{{else}}false{{end}}"
+      >
+        <span>摘录与笔记</span>
+        <span class="nav-count" id="hl-count-badge">{{len .Article.Highlights}}</span>
+      </button>
+    </div>
+    <button type="button" class="btn btn-sm btn-icon" id="reader-drawer-close" title="收起面板 (o)" aria-label="收起目录与笔记面板">{{icon "x"}}</button>
+  </div>
+  <div class="reader-drawer-body">
 
       <div class="reader-side-panel {{if .TOC}}active{{end}}" id="reader-tab-toc" role="tabpanel">
         {{if .TOC}}
@@ -345,8 +437,8 @@
           {{end}}
         </details>
       </div>
-    </div>
-  </aside>
+  </div>
+</aside>
 </div>
 
 <!-- Floating text selection popover for creating highlights and inline notes -->

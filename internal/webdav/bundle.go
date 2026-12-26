@@ -100,6 +100,7 @@ type UserDataBundle struct {
 type WebUIPrefs struct {
 	Theme                string `json:"theme,omitempty"`
 	SidebarWidth         int    `json:"sidebar_width,omitempty"`
+	ReaderListWidth      int    `json:"reader_list_width,omitempty"`
 	FontSize             string `json:"font_size,omitempty"`
 	FontFamily           string `json:"font_family,omitempty"`
 	ReaderWidth          string `json:"reader_width,omitempty"`
@@ -923,6 +924,16 @@ func SanitizeWebUIPrefs(p WebUIPrefs) WebUIPrefs {
 		}
 		out.SidebarWidth = w
 	}
+	if p.ReaderListWidth > 0 {
+		w := p.ReaderListWidth
+		if w < 220 {
+			w = 220
+		}
+		if w > 520 {
+			w = 520
+		}
+		out.ReaderListWidth = w
+	}
 	switch strings.ToLower(strings.TrimSpace(p.FontSize)) {
 	case "sm", "md", "lg", "xl":
 		out.FontSize = strings.ToLower(strings.TrimSpace(p.FontSize))
@@ -1034,6 +1045,9 @@ func ImportUIPrefs(ctx context.Context, metaDB *meta.DB, vaultDir string, incomi
 		}
 		if incoming.Web.SidebarWidth > 0 {
 			cur.Web.SidebarWidth = incoming.Web.SidebarWidth
+		}
+		if incoming.Web.ReaderListWidth > 0 {
+			cur.Web.ReaderListWidth = incoming.Web.ReaderListWidth
 		}
 		if incoming.Web.FontSize != "" {
 			cur.Web.FontSize = incoming.Web.FontSize

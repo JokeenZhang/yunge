@@ -36,12 +36,12 @@
       </label>
     </div>
     <label style="display:flex; align-items:center; gap:6px; font-size:13px; color:var(--muted);">
-      <input type="checkbox" name="use_browser_fallback" value="1" {{if not .RendererEnabled}}disabled{{end}}>
+      <input type="checkbox" name="use_browser_fallback" value="1" {{if not .RendererEnabled}}disabled{{else if .PrefillUseBrowserFallback}}checked{{end}}>
       遇 403/反爬校验时尝试浏览器渲染降级{{if .RendererEnabled}}（Playwright 渲染器已启用）{{else}}（当前未配置 Playwright 渲染容器，需启用 browser profile 或改用浏览器扩展剪藏）{{end}}
     </label>
     <!-- Opt-in recursive GitHub Trees API scan (unchecked by default) -->
     <label style="display:flex; align-items:center; gap:6px; font-size:13px; color:var(--muted);">
-      <input type="checkbox" name="recursive_github_tree" value="1">
+      <input type="checkbox" name="recursive_github_tree" value="1" {{if .PrefillRecursiveGitHubTree}}checked{{end}}>
       GitHub 仓库启用递归扫描子目录 .md（调用 GitHub Trees API）
     </label>
   </form>
@@ -132,12 +132,16 @@
 
 {{if .Batch}}
 <div class="card">
-  <h3 style="margin:0 0 8px; font-size:16px;">候选预览：{{.Batch.Site.Title}}（共 {{.Batch.Total}} 条：新增待抓 {{.Batch.PendingTotal}} · 已归档 {{.Batch.ArchivedTotal}}{{if gt .Batch.ExcludedTotal 0}} · 默认排除 {{.Batch.ExcludedTotal}}{{end}}{{if gt .Batch.EnqueuedTotal 0}} · 已入队 {{.Batch.EnqueuedTotal}}{{end}}）</h3>
+  <h3 style="margin:0 0 8px; font-size:16px;">候选预览：{{.Batch.Site.Title}}（共 {{.Batch.Total}} 条：新增待抓 {{.Batch.PendingTotal}} · 已归档 {{.Batch.ArchivedTotal}}{{if gt .Batch.ExcludedTotal 0}} · 默认排除 {{.Batch.ExcludedTotal}}{{end}}{{if gt .Batch.EnqueuedTotal 0}} · 已入队 {{.Batch.EnqueuedTotal}}{{end}}{{if gt .Batch.IncompleteTotal 0}} · 缺图/异常 {{.Batch.IncompleteTotal}}{{end}}）</h3>
   <form method="post" action="/discover/{{.Batch.BatchID}}/commit">
     <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:10px;">
       <button type="button" class="btn btn-sm" id="prefix-select-all">全选</button>
       <button type="button" class="btn btn-sm" id="prefix-select-none">全不选</button>
       <button type="button" class="btn btn-sm" id="prefix-select-default">恢复默认</button>
+      <label class="discover-inline-toggle">
+        <input type="checkbox" id="prefix-only-unarchived" {{if and .HasActionableCluster .HasFullyArchivedCluster}}checked{{end}}>
+        <span>隐藏已全部归档</span>
+      </label>
       <span class="muted" id="prefix-selected-summary" style="font-size:12px;"></span>
     </div>
     <div style="overflow-x:auto; margin-bottom:14px;">
@@ -154,14 +158,14 @@
         </thead>
         <tbody>
           {{range .Batch.Clusters}}
-          <tr>
+          <tr class="prefix-row" data-actionable="{{.ActionableCount}}" data-incomplete="{{.IncompleteCount}}" data-archived="{{.ArchivedCount}}">
             <td>
-              <input type="checkbox" class="prefix-cb" name="prefixes" value="{{.PathPrefix}}" data-actionable="{{.ActionableCount}}" data-archived="{{.ArchivedCount}}" data-default="{{if .DefaultSelected}}1{{else}}0{{end}}" {{if .DefaultSelected}}checked{{end}}>
+              <input type="checkbox" class="prefix-cb" name="prefixes" value="{{.PathPrefix}}" data-actionable="{{.ActionableCount}}" data-incomplete="{{.IncompleteCount}}" data-archived="{{.ArchivedCount}}" data-default-excluded="{{if .IsDefaultExcluded}}1{{else}}0{{end}}" data-default="{{if .DefaultSelected}}1{{else}}0{{end}}" {{if .DefaultSelected}}checked{{end}}>
             </td>
             <td><code>{{.PathPrefix}}</code>{{if eq .PathPrefix "/*"}} <span class="muted" style="font-size:11px;">（根目录单段文章）</span>{{end}}{{if .IsDefaultExcluded}} <span class="badge">默认排除</span>{{end}}</td>
             <td>{{.TotalCount}}</td>
-            <td>{{.ActionableCount}}</td>
-            <td>{{.ArchivedCount}}</td>
+            <td class="js-prefix-actionable">{{.ActionableCount}}</td>
+            <td class="js-prefix-archived">{{.ArchivedCount}}{{if gt .IncompleteCount 0}} <span class="muted">（含缺图/异常/失败 {{.IncompleteCount}}）</span>{{end}}</td>
             <td class="muted" style="font-size:12px; max-width:420px; word-break:break-all;">
               {{range .SampleURLs}}<div>{{.}}</div>{{end}}
             </td>
@@ -181,12 +185,12 @@
         <select name="group_id">
           <option value="">不分组</option>
           {{range .Groups}}
-          <option value="{{.ID}}">{{if .Icon}}{{.Icon}} {{end}}{{.Name}}</option>
+          <option value="{{.ID}}" {{if eq $.DefaultGroupID .ID}}selected{{end}}>{{if .Icon}}{{.Icon}} {{end}}{{.Name}}</option>
           {{end}}
         </select>
       </div>
       <label style="display:flex; align-items:center; gap:6px; padding-top:20px;">
-        <input type="checkbox" name="sync_enabled" value="1">
+        <input type="checkbox" name="sync_enabled" value="1" {{if .DefaultSyncEnabled}}checked{{end}}>
         开启增量同步追踪
       </label>
     </div>
@@ -200,11 +204,11 @@
         </div>
         <div>
           <div class="nav-label" style="padding:0 0 4px;">包含正则</div>
-          <input type="text" name="include_regex" placeholder="如 /posts/">
+          <input type="text" name="include_regex" value="{{.DefaultIncludeRegex}}" placeholder="如 /posts/">
         </div>
         <div>
           <div class="nav-label" style="padding:0 0 4px;">排除正则</div>
-          <input type="text" name="exclude_regex" placeholder="如 /drafts/">
+          <input type="text" name="exclude_regex" value="{{.DefaultExcludeRegex}}" placeholder="如 /drafts/">
         </div>
         <div>
           <div class="nav-label" style="padding:0 0 4px;">单站抓取间隔 (ms)</div>
@@ -217,6 +221,13 @@
       </div>
       <div id="selector-preview-box" class="muted" style="margin-top:8px; font-size:12px; display:none; padding:8px 10px; background:var(--surface-alt); border-radius:6px;"></div>
     </details>
+
+    {{if gt .Batch.IncompleteTotal 0}}
+    <label class="discover-inline-toggle discover-incomplete-opt">
+      <input type="checkbox" id="discover-include-incomplete" name="include_incomplete" value="1">
+      <span>同时重抓缺图/异常/失败文章（共 {{.Batch.IncompleteTotal}} 篇，自动跳过已完好归档与手动不重要文章）</span>
+    </label>
+    {{end}}
 
     <button type="submit" class="btn btn-primary">确认并批量入队归档</button>
   </form>

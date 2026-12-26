@@ -302,6 +302,7 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 			page, err := h.metaDB.ListArticles(ctx, meta.ArticleFilter{
 				QueryLike:       searchQ,
 				IncludeLowValue: includeLowValue,
+				SortBy:          sortBy,
 				Page:            pageNum,
 				Limit:           limit,
 			})
@@ -420,6 +421,8 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 			f.SiteID = siteID
 			if s, err := h.metaDB.GetSite(ctx, siteID); err == nil {
 				heading = s.Title
+				f.SiteID = s.ID
+				siteID = s.ID
 			}
 		case colID != "":
 			f.CollectionID = colID
@@ -593,9 +596,10 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 		"LastPageURL":      buildListURL(totalPages),
 		"SortBy":           sortBy,
 		"SortArchivedURL":  buildSortURL("archived"),
-		"SortPublishedURL": buildSortURL("published"),
-		"Flash":            flash,
-		"FlashError":       flashErr,
+		"SortPublishedURL":    buildSortURL("published"),
+		"ReaderListContext":   cleanReaderListContextURL("/", r.URL.Query()),
+		"Flash":               flash,
+		"FlashError":          flashErr,
 	})
 }
 
@@ -816,8 +820,9 @@ func (h *Handler) SiteHomePage(w http.ResponseWriter, r *http.Request) {
 		"LastPageURL":    buildSiteURL(page.TotalPages),
 		"SearchQ":        q,
 		"ClearSearchURL": clearSearchURL,
-		"Filter":         filter,
-		"Flash":          strings.TrimSpace(r.URL.Query().Get("msg")),
+		"Filter":            filter,
+		"ReaderListContext": cleanReaderListContextURL("/sites/"+pubSiteID, r.URL.Query()),
+		"Flash":             strings.TrimSpace(r.URL.Query().Get("msg")),
 	})
 }
 
@@ -829,15 +834,19 @@ func (h *Handler) SiteSyncSubmit(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	job, err := h.scheduler.Enqueue(r.Context(), "discover_site", site.BaseURL, site.ID, "", queue.PrioritySiteHarvest)
+	entryURL := site.BaseURL
+	if saved := strings.TrimSpace(site.Config.DiscoveryEntryURL); saved != "" {
+		entryURL = saved
+	}
+	job, err := h.scheduler.Enqueue(r.Context(), "discover_site", entryURL, site.ID, "", queue.PrioritySiteHarvest)
 	if err != nil {
-		http.Redirect(w, r, "/sites/"+site.PublicID()+"?msg="+urlQueryEscape("触发同步失败："+err.Error()), http.StatusSeeOther)
+		http.Redirect(w, r, "/sites/"+site.PublicID()+"?msg="+urlQueryEscape("触发检查失败："+err.Error()), http.StatusSeeOther)
 		return
 	}
 	if h.runner != nil {
 		h.runner.NotifyJob()
 	}
-	http.Redirect(w, r, "/sites/"+site.PublicID()+"?msg="+urlQueryEscape(fmt.Sprintf("已加入增量发现任务 #%d", job.ID)), http.StatusSeeOther)
+	http.Redirect(w, r, "/sites/"+site.PublicID()+"?msg="+urlQueryEscape(fmt.Sprintf("已加入增量检查任务 #%d，完成后自动过滤已归档并入队新文章", job.ID)), http.StatusSeeOther)
 }
 
 // DiscoverPage renders the Dry-Run whole-site or GitHub repo discovery wizard.
@@ -854,6 +863,7 @@ func (h *Handler) DiscoverPage(w http.ResponseWriter, r *http.Request) {
 	}
 	taskID := strings.TrimSpace(r.URL.Query().Get("task_id"))
 	batchID := strings.TrimSpace(r.URL.Query().Get("batch_id"))
+	prefillSiteID := strings.TrimSpace(r.URL.Query().Get("site_id"))
 	var activeTask *meta.DiscoveryTask
 	if taskID != "" {
 		if t, gErr := h.metaDB.GetDiscoveryTask(ctx, taskID); gErr == nil {
@@ -862,7 +872,7 @@ func (h *Handler) DiscoverPage(w http.ResponseWriter, r *http.Request) {
 				batchID = t.BatchID
 			}
 		}
-	} else if batchID == "" && len(tasks) > 0 {
+	} else if batchID == "" && prefillSiteID == "" && len(tasks) > 0 {
 		// Auto-focus the latest ready task (or running task) when opening /discover directly.
 		for i := range tasks {
 			if tasks[i].Status == "ready" {
@@ -892,17 +902,35 @@ func (h *Handler) DiscoverPage(w http.ResponseWriter, r *http.Request) {
 	groups, _ := h.metaDB.ListSiteGroups(ctx)
 	defaultSelector := ""
 	defaultRateLimitMS := 0
+	defaultIncludeRegex := ""
+	defaultExcludeRegex := ""
+	defaultGroupID := ""
+	defaultSyncEnabled := false
+	hasFullyArchivedCluster := false
+	hasActionableCluster := false
 	sampleURL := ""
 	if batch != nil {
 		defaultSelector = batch.Site.Config.ContentSelector
 		defaultRateLimitMS = batch.Site.Config.RateLimitMS
+		defaultGroupID = batch.Site.GroupID
+		defaultSyncEnabled = batch.Site.SyncEnabled
+		if len(batch.Site.Config.IncludePatterns) > 0 {
+			defaultIncludeRegex = strings.TrimSpace(batch.Site.Config.IncludePatterns[0])
+		}
+		if len(batch.Site.Config.ExcludePatterns) > 0 {
+			defaultExcludeRegex = strings.TrimSpace(batch.Site.Config.ExcludePatterns[0])
+		}
 		if defaultSelector == "" {
 			defaultSelector = capture.DefaultContentSelector(batch.Site.Host)
 		}
 		for _, cl := range batch.Clusters {
-			if cl.DefaultSelected && len(cl.SampleURLs) > 0 {
+			if cl.ActionableCount > 0 {
+				hasActionableCluster = true
+			} else if cl.ArchivedCount > 0 {
+				hasFullyArchivedCluster = true
+			}
+			if sampleURL == "" && cl.DefaultSelected && len(cl.SampleURLs) > 0 {
 				sampleURL = cl.SampleURLs[0]
-				break
 			}
 		}
 		if sampleURL == "" {
@@ -916,37 +944,75 @@ func (h *Handler) DiscoverPage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	prefillURL := ""
+	prefillEntryOnly := false
+	prefillFollowPagination := false
+	prefillRecursiveGitHubTree := false
+	prefillUseBrowserFallback := false
+	prefillMaxPages := 40
+	if prefillSiteID != "" {
+		if site, sErr := h.metaDB.GetSite(ctx, prefillSiteID); sErr == nil {
+			entry := strings.TrimSpace(site.Config.DiscoveryEntryURL)
+			if entry == "" {
+				entry = site.BaseURL
+			}
+			if canonURL, _, cErr := capture.CanonicalizeURL(entry); cErr == nil {
+				prefillURL = canonURL
+			}
+			if site.Config.DiscoveryOptions != nil {
+				prefillEntryOnly = site.Config.DiscoveryOptions.EntryPageOnly
+				prefillFollowPagination = site.Config.DiscoveryOptions.FollowPagination
+				prefillRecursiveGitHubTree = site.Config.DiscoveryOptions.RecursiveGitHubTree
+				prefillUseBrowserFallback = site.Config.DiscoveryOptions.UseBrowserFallback
+				if site.Config.DiscoveryOptions.MaxPages >= 1 && site.Config.DiscoveryOptions.MaxPages <= 200 {
+					prefillMaxPages = site.Config.DiscoveryOptions.MaxPages
+				}
+			}
+		} else {
+			h.logger.Warn("discover page prefill site_id lookup failed", "site_id", prefillSiteID, "err", sErr)
+		}
+	}
 	if rawURL := strings.TrimSpace(r.URL.Query().Get("url")); rawURL != "" {
 		if canonURL, _, cErr := capture.CanonicalizeURL(rawURL); cErr == nil {
 			prefillURL = canonURL
 		}
 	}
-	prefillEntryOnly := r.URL.Query().Get("entry_page_only") == "1"
-	prefillFollowPagination := r.URL.Query().Get("follow_pagination") == "1"
-	prefillMaxPages := 40
+	if r.URL.Query().Has("entry_page_only") {
+		prefillEntryOnly = r.URL.Query().Get("entry_page_only") == "1"
+	}
+	if r.URL.Query().Has("follow_pagination") {
+		prefillFollowPagination = r.URL.Query().Get("follow_pagination") == "1"
+	}
 	if mp, err := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("max_pages"))); err == nil && mp >= 1 && mp <= 200 {
 		prefillMaxPages = mp
 	}
 
 	h.exec(w, "discover.html", map[string]any{
-		"Title":                   "整站历史发现 · 芸阁",
-		"Sidebar":                 sidebar,
-		"Tasks":                   tasks,
-		"ActiveTask":              activeTask,
-		"TaskSummary":             sidebar.DiscoverySummary,
-		"Batch":                   batch,
-		"Groups":                  groups,
-		"DefaultSelector":         defaultSelector,
-		"DefaultRateLimitMS":      defaultRateLimitMS,
-		"SampleURL":               sampleURL,
-		"BuiltinRules":            capture.BuiltinSiteRules(),
-		"PrefillURL":              prefillURL,
-		"PrefillEntryOnly":        prefillEntryOnly,
-		"PrefillFollowPagination": prefillFollowPagination,
-		"PrefillMaxPages":         prefillMaxPages,
-		"RendererEnabled":         h.discovery != nil && h.discovery.RendererEnabled(),
-		"Flash":                   strings.TrimSpace(r.URL.Query().Get("msg")),
-		"FlashError":              strings.TrimSpace(r.URL.Query().Get("err")),
+		"Title":                      "整站历史发现 · 芸阁",
+		"Sidebar":                    sidebar,
+		"Tasks":                      tasks,
+		"ActiveTask":                 activeTask,
+		"TaskSummary":                sidebar.DiscoverySummary,
+		"Batch":                      batch,
+		"Groups":                     groups,
+		"DefaultSelector":            defaultSelector,
+		"DefaultRateLimitMS":         defaultRateLimitMS,
+		"DefaultIncludeRegex":        defaultIncludeRegex,
+		"DefaultExcludeRegex":        defaultExcludeRegex,
+		"DefaultGroupID":             defaultGroupID,
+		"DefaultSyncEnabled":         defaultSyncEnabled,
+		"HasFullyArchivedCluster":    hasFullyArchivedCluster,
+		"HasActionableCluster":       hasActionableCluster,
+		"SampleURL":                  sampleURL,
+		"BuiltinRules":               capture.BuiltinSiteRules(),
+		"PrefillURL":                 prefillURL,
+		"PrefillEntryOnly":           prefillEntryOnly,
+		"PrefillFollowPagination":    prefillFollowPagination,
+		"PrefillRecursiveGitHubTree": prefillRecursiveGitHubTree,
+		"PrefillUseBrowserFallback":  prefillUseBrowserFallback,
+		"PrefillMaxPages":            prefillMaxPages,
+		"RendererEnabled":            h.discovery != nil && h.discovery.RendererEnabled(),
+		"Flash":                      strings.TrimSpace(r.URL.Query().Get("msg")),
+		"FlashError":                 strings.TrimSpace(r.URL.Query().Get("err")),
 	})
 }
 
@@ -1027,14 +1093,16 @@ func (h *Handler) DiscoverCommitSubmit(w http.ResponseWriter, r *http.Request) {
 		rateLimitMS = v
 	}
 	res, err := h.discovery.Commit(r.Context(), batchID, discovery.CommitRequest{
-		SelectedPrefixes: prefixes,
-		IncludeRegex:     strings.TrimSpace(r.FormValue("include_regex")),
-		ExcludeRegex:     strings.TrimSpace(r.FormValue("exclude_regex")),
-		GroupID:          strings.TrimSpace(r.FormValue("group_id")),
-		Title:            strings.TrimSpace(r.FormValue("title")),
-		ContentSelector:  strings.TrimSpace(r.FormValue("content_selector")),
-		RateLimitMS:      rateLimitMS,
-		SyncEnabled:      r.FormValue("sync_enabled") == "1",
+		SelectedPrefixes:  prefixes,
+		IncludeRegex:      strings.TrimSpace(r.FormValue("include_regex")),
+		ExcludeRegex:      strings.TrimSpace(r.FormValue("exclude_regex")),
+		GroupID:           strings.TrimSpace(r.FormValue("group_id")),
+		Title:             strings.TrimSpace(r.FormValue("title")),
+		ContentSelector:   strings.TrimSpace(r.FormValue("content_selector")),
+		RateLimitMS:       rateLimitMS,
+		SyncEnabled:       r.FormValue("sync_enabled") == "1",
+		IncludeIncomplete: r.FormValue("include_incomplete") == "1",
+		ClearEmptyRegex:   true,
 	})
 	if err != nil {
 		http.Redirect(w, r, "/discover?batch_id="+urlQueryEscape(batchID)+"&err="+urlQueryEscape("提交失败："+err.Error()), http.StatusSeeOther)
@@ -1047,7 +1115,16 @@ func (h *Handler) DiscoverCommitSubmit(w http.ResponseWriter, r *http.Request) {
 	if site, gErr := h.metaDB.GetSite(r.Context(), res.SiteID); gErr == nil {
 		siteID = site.PublicID()
 	}
-	http.Redirect(w, r, "/sites/"+siteID+"?msg="+urlQueryEscape(fmt.Sprintf("已批量入队 %d 篇文章（跳过 %d）", res.EnqueuedCount, res.SkippedCount)), http.StatusSeeOther)
+	msg := fmt.Sprintf("已批量入队 %d 篇文章（跳过 %d）", res.EnqueuedCount, res.SkippedCount)
+	if res.FilteredArchived > 0 {
+		otherSkipped := res.SkippedCount - res.FilteredArchived
+		if otherSkipped > 0 {
+			msg = fmt.Sprintf("已批量入队 %d 篇文章（过滤已归档 %d · 其他跳过 %d）", res.EnqueuedCount, res.FilteredArchived, otherSkipped)
+		} else {
+			msg = fmt.Sprintf("已批量入队 %d 篇文章（自动过滤已归档 %d 篇）", res.EnqueuedCount, res.FilteredArchived)
+		}
+	}
+	http.Redirect(w, r, "/sites/"+siteID+"?msg="+urlQueryEscape(msg), http.StatusSeeOther)
 }
 
 // ImportPage renders the Netscape bookmarks.html and Linkding import UI.
@@ -1227,9 +1304,19 @@ func (h *Handler) ArticlePage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if art.ShortID != "" && id != art.ShortID {
-		target := "/articles/" + art.ShortID
+		params := url.Values{}
 		if msg := strings.TrimSpace(r.URL.Query().Get("msg")); msg != "" {
-			target += "?msg=" + urlQueryEscape(msg)
+			params.Set("msg", msg)
+		}
+		if listCtx := strings.TrimSpace(r.URL.Query().Get("list")); listCtx != "" {
+			params.Set("list", listCtx)
+		}
+		if hl := strings.TrimSpace(r.URL.Query().Get("highlight")); hl != "" {
+			params.Set("highlight", hl)
+		}
+		target := "/articles/" + art.ShortID
+		if enc := params.Encode(); enc != "" {
+			target += "?" + enc
 		}
 		http.Redirect(w, r, target, http.StatusMovedPermanently)
 		return
@@ -1261,34 +1348,27 @@ func (h *Handler) ArticlePage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sidebar, err := h.buildSidebar(ctx, "", art.SiteID, "", "")
-	if err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-
 	allCols, err := h.metaDB.ListCollections(ctx)
 	if err != nil {
 		h.logger.Warn("list collections for article sidebar failed", "err", err)
 	}
 	siteWatchEnabled := false
-	fallbackBackURL := "/"
-	sameSite := false
-	sortBy := "archived"
+	var artSitePtr *meta.Site
 	if site, sErr := h.metaDB.GetSite(ctx, art.SiteID); sErr == nil {
 		siteWatchEnabled = site.WatchEnabled
-		if site.Mode == "tracked" {
-			fallbackBackURL = "/sites/" + site.PublicID()
-			sameSite = true
-			sortBy = "published"
-		}
+		siteCopy := site
+		artSitePtr = &siteCopy
 	} else {
 		h.logger.Warn("load site for watch hint failed", "site_id", art.SiteID, "err", sErr)
 	}
-	prevArt, nextArt, adjErr := h.metaDB.GetAdjacentArticles(ctx, art, sameSite, sortBy)
-	if adjErr != nil {
-		h.logger.Warn("load adjacent articles failed", "article_id", id, "err", adjErr)
+	resolvedCtx := h.resolveReaderListContext(ctx, r.URL.Query().Get("list"), &art, artSitePtr)
+	sidebar, err := h.buildSidebar(ctx, resolvedCtx.ActiveView, resolvedCtx.ActiveSiteID, resolvedCtx.ActiveColID, resolvedCtx.ActiveTag)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
 	}
+	readerList := h.buildReaderListWindow(ctx, resolvedCtx, &art)
+	fallbackBackURL := resolvedCtx.BackURL
 	var noteHTML template.HTML
 	if strings.TrimSpace(art.UserNote) != "" {
 		if renderedNote, nErr := renderNoteMarkdown(art.UserNote, art.ID); nErr == nil {
@@ -1352,8 +1432,7 @@ func (h *Handler) ArticlePage(w http.ResponseWriter, r *http.Request) {
 		"SiteWatchEnabled":     siteWatchEnabled,
 		"RendererEnabled":      h.pipeline != nil && h.pipeline.RendererEnabled(),
 		"FallbackBackURL":      fallbackBackURL,
-		"PrevArticle":          prevArt,
-		"NextArticle":          nextArt,
+		"ReaderList":           readerList,
 		"Flash":                strings.TrimSpace(r.URL.Query().Get("msg")),
 	})
 }

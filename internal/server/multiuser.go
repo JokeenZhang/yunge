@@ -286,6 +286,7 @@ func NewMultiUser(
 	mux.Handle("GET /go/{id}", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.GoArticleRedirect(w, r) }))
 	mux.Handle("GET /search", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.GlobalSearchPage(w, r) }))
 	mux.Handle("POST /capture", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.CaptureSubmit(w, r) }))
+	mux.Handle("GET /articles/list-items", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.ReaderListItemsJSON(w, r) }))
 	mux.Handle("GET /articles/{id}", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.ArticlePage(w, r) }))
 	mux.Handle("POST /articles/{id}/update", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.ArticleUpdate(w, r) }))
 	mux.Handle("POST /articles/{id}/note-preview", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.NotePreviewSubmit(w, r) }))
