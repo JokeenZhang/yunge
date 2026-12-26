@@ -474,4 +474,29 @@ CREATE TABLE IF NOT EXISTS user_queue_prefs (
 ALTER TABLE articles ADD COLUMN archive_detail TEXT NOT NULL DEFAULT '';
 `,
 	},
+	{
+		version: 20,
+		sql: `
+-- Persistent background discovery tasks for non-blocking site probing and sidebar status badges.
+CREATE TABLE IF NOT EXISTS discovery_tasks (
+	id              TEXT PRIMARY KEY,
+	entry_url       TEXT NOT NULL,
+	host            TEXT NOT NULL DEFAULT '',
+	options_json    TEXT NOT NULL DEFAULT '{}',
+	status          TEXT NOT NULL DEFAULT 'running'
+	                CHECK (status IN ('running', 'ready', 'failed', 'committed', 'dismissed')),
+	batch_id        TEXT NOT NULL DEFAULT '',
+	site_title      TEXT NOT NULL DEFAULT '',
+	total_count     INTEGER NOT NULL DEFAULT 0,
+	pending_count   INTEGER NOT NULL DEFAULT 0,
+	archived_count  INTEGER NOT NULL DEFAULT 0,
+	error_msg       TEXT NOT NULL DEFAULT '',
+	created_at      TEXT NOT NULL,
+	updated_at      TEXT NOT NULL,
+	finished_at     TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_discovery_tasks_status_created
+	ON discovery_tasks(status, created_at DESC, id DESC);
+`,
+	},
 }

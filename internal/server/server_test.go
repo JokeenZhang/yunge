@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/yunge-org/yunge/internal/buildinfo"
 	"github.com/yunge-org/yunge/internal/capture"
@@ -47,6 +48,7 @@ func newTestServer(t *testing.T, token string) (*Server, *meta.DB, *search.DB, s
 	store := media.NewStore(vaultDir, metaDB, media.NewTranscoder("missing", "missing", nil), nil)
 	pipeline := capture.NewPipeline(vaultDir, metaDB, store, "", "YungeTest/1.0", nil)
 	disc := discovery.NewEngine(metaDB, store, sched, vaultDir, "YungeTest/1.0", nil)
+	t.Cleanup(disc.Close)
 	srv, err := New(metaDB, searchDB, sched, nil, pipeline, disc, vaultDir, token, nil)
 	if err != nil {
 		t.Fatalf("new server: %v", err)
@@ -3074,5 +3076,105 @@ func TestLocalizeImagesEndpointsAndReaderUI(t *testing.T) {
 	h.ServeHTTP(apiRec, httptest.NewRequest(http.MethodPost, "/api/v1/articles/"+art.PublicID()+"/localize-images", nil))
 	if apiRec.Code != http.StatusOK {
 		t.Fatalf("expected 200 from API localize POST, got %d body=%s", apiRec.Code, apiRec.Body.String())
+	}
+}
+
+func TestAsyncDiscoveryUIAPIAndSidebarStatus(t *testing.T) {
+	ctx := context.Background()
+	srv, metaDB, _, _ := newTestServer(t, "")
+	h := srv.Handler()
+
+	// 1. POST /discover immediately redirects with task_id without blocking.
+	formReq := httptest.NewRequest(http.MethodPost, "/discover", strings.NewReader("url=http%3A%2F%2F127.0.0.1%3A9%2Fblog%2F&entry_page_only=1"))
+	formReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	formRec := httptest.NewRecorder()
+	h.ServeHTTP(formRec, formReq)
+	if formRec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /discover status=%d body=%s", formRec.Code, formRec.Body.String())
+	}
+	loc := formRec.Header().Get("Location")
+	if !strings.HasPrefix(loc, "/discover?task_id=") {
+		t.Fatalf("expected redirect to /discover?task_id=..., got %q", loc)
+	}
+
+	// 2. POST /api/v1/sites/discover?async=1 returns 202 Accepted.
+	apiAsyncReq := httptest.NewRequest(http.MethodPost, "/api/v1/sites/discover?async=1", strings.NewReader(`{"url":"http://127.0.0.1:9/second/","entry_page_only":true}`))
+	apiAsyncReq.Header.Set("Content-Type", "application/json")
+	apiAsyncRec := httptest.NewRecorder()
+	h.ServeHTTP(apiAsyncRec, apiAsyncReq)
+	if apiAsyncRec.Code != http.StatusAccepted {
+		t.Fatalf("POST /api/v1/sites/discover?async=1 status=%d body=%s", apiAsyncRec.Code, apiAsyncRec.Body.String())
+	}
+
+	// Wait for SSRF-blocked async tasks to settle to failed before checking ready badge flow.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		sum, _ := metaDB.GetDiscoveryTaskSummary(ctx)
+		if sum.Running == 0 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// 3. Seed a ready discovery batch and verify sidebar badge on / and auto-focus on /discover.
+	site, err := metaDB.UpsertSite(ctx, meta.Site{
+		ID:      meta.NewID(),
+		SiteKey: "asyncui.example",
+		Host:    "asyncui.example",
+		Title:   "Async UI Blog",
+		BaseURL: "https://asyncui.example",
+		Mode:    "adhoc",
+	})
+	if err != nil {
+		t.Fatalf("upsert site: %v", err)
+	}
+	if err := metaDB.InsertDiscoveryCandidates(ctx, "batch-async-ui", site.ID, []meta.DiscoveryCandidate{
+		{URL: "https://asyncui.example/posts/1", CanonicalURL: "https://asyncui.example/posts/1", URLHash: "asuih1", PathPrefix: "/posts/", DiscoveredVia: "sitemap", Decision: "pending"},
+	}); err != nil {
+		t.Fatalf("insert candidate: %v", err)
+	}
+	readyTask, err := metaDB.CreateDiscoveryTask(ctx, meta.DiscoveryTask{
+		EntryURL:      "https://asyncui.example/",
+		Host:          "asyncui.example",
+		Status:        "ready",
+		BatchID:       "batch-async-ui",
+		SiteTitle:     "Async UI Blog",
+		TotalCount:    1,
+		PendingCount:  1,
+		ArchivedCount: 0,
+	})
+	if err != nil {
+		t.Fatalf("create ready task: %v", err)
+	}
+
+	homeRec := httptest.NewRecorder()
+	h.ServeHTTP(homeRec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if homeRec.Code != http.StatusOK || !strings.Contains(homeRec.Body.String(), `id="sidebar-discover-badge"`) || !strings.Contains(homeRec.Body.String(), `待确认 1`) {
+		t.Fatalf("expected sidebar discover ready badge on /, status=%d", homeRec.Code)
+	}
+
+	discRec := httptest.NewRecorder()
+	h.ServeHTTP(discRec, httptest.NewRequest(http.MethodGet, "/discover", nil))
+	discBody := discRec.Body.String()
+	if discRec.Code != http.StatusOK || !strings.Contains(discBody, `后台探测任务`) || !strings.Contains(discBody, `候选预览：Async UI Blog`) {
+		t.Fatalf("expected /discover to auto-focus ready task and batch preview, status=%d", discRec.Code)
+	}
+
+	// 4. GET /api/v1/discover/tasks returns structured summary + tasks.
+	listRec := httptest.NewRecorder()
+	h.ServeHTTP(listRec, httptest.NewRequest(http.MethodGet, "/api/v1/discover/tasks", nil))
+	if listRec.Code != http.StatusOK || !strings.Contains(listRec.Body.String(), `"ready":1`) {
+		t.Fatalf("GET /api/v1/discover/tasks unexpected: code=%d body=%s", listRec.Code, listRec.Body.String())
+	}
+
+	// 5. Dismiss removes the ready badge from sidebar.
+	dismissRec := httptest.NewRecorder()
+	h.ServeHTTP(dismissRec, httptest.NewRequest(http.MethodPost, "/discover/tasks/"+readyTask.ID+"/dismiss", nil))
+	if dismissRec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /discover/tasks/{id}/dismiss status=%d", dismissRec.Code)
+	}
+	sumAfter, err := metaDB.GetDiscoveryTaskSummary(ctx)
+	if err != nil || sumAfter.Ready != 0 {
+		t.Fatalf("expected ready=0 after dismiss, got %+v err=%v", sumAfter, err)
 	}
 }

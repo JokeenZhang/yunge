@@ -184,6 +184,8 @@ func New(
 	mux.Handle("POST /api/v1/adclean/default", s.requireAPIAuth(http.HandlerFunc(apiH.SetAdCleanDefault)))
 
 	mux.Handle("POST /api/v1/sites/discover", s.requireAPIAuth(http.HandlerFunc(apiH.DiscoverSite)))
+	mux.Handle("GET /api/v1/discover/tasks", s.requireAPIAuth(http.HandlerFunc(apiH.ListDiscoveryTasks)))
+	mux.Handle("POST /api/v1/discover/tasks/{id}/dismiss", s.requireAPIAuth(http.HandlerFunc(apiH.DismissDiscoveryTask)))
 	mux.Handle("POST /api/v1/sites/discover/{batch_id}/commit", s.requireAPIAuth(http.HandlerFunc(apiH.CommitDiscoveryBatch)))
 	mux.Handle("POST /api/v1/sites/test-selector", s.requireAPIAuth(http.HandlerFunc(apiH.TestSelector)))
 
@@ -279,6 +281,7 @@ func New(
 	mux.Handle("POST /sites/{id}/sync", s.requireUIAuth(http.HandlerFunc(uiH.SiteSyncSubmit)))
 	mux.Handle("GET /discover", s.requireUIAuth(http.HandlerFunc(uiH.DiscoverPage)))
 	mux.Handle("POST /discover", s.requireUIAuth(http.HandlerFunc(uiH.DiscoverSubmit)))
+	mux.Handle("POST /discover/tasks/{id}/dismiss", s.requireUIAuth(http.HandlerFunc(uiH.DismissDiscoveryTaskSubmit)))
 	mux.Handle("POST /discover/{batch_id}/commit", s.requireUIAuth(http.HandlerFunc(uiH.DiscoverCommitSubmit)))
 	mux.Handle("GET /import", s.requireUIAuth(http.HandlerFunc(uiH.ImportPage)))
 	mux.Handle("POST /import/bookmarks", s.requireUIAuth(http.HandlerFunc(uiH.ImportBookmarksSubmit)))

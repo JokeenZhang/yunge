@@ -205,6 +205,8 @@ func NewMultiUser(
 	mux.Handle("POST /api/v1/adclean/default", s.requireUserAPI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.API.SetAdCleanDefault(w, r) }))
 
 	mux.Handle("POST /api/v1/sites/discover", s.requireUserAPI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.API.DiscoverSite(w, r) }))
+	mux.Handle("GET /api/v1/discover/tasks", s.requireUserAPI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.API.ListDiscoveryTasks(w, r) }))
+	mux.Handle("POST /api/v1/discover/tasks/{id}/dismiss", s.requireUserAPI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.API.DismissDiscoveryTask(w, r) }))
 	mux.Handle("POST /api/v1/sites/discover/{batch_id}/commit", s.requireUserAPI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.API.CommitDiscoveryBatch(w, r) }))
 	mux.Handle("POST /api/v1/sites/test-selector", s.requireUserAPI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.API.TestSelector(w, r) }))
 	mux.Handle("GET /api/v1/sites/opml", s.requireUserAPI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.API.ExportSitesOPML(w, r) }))
@@ -300,6 +302,7 @@ func NewMultiUser(
 	mux.Handle("POST /sites/{id}/sync", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.SiteSyncSubmit(w, r) }))
 	mux.Handle("GET /discover", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.DiscoverPage(w, r) }))
 	mux.Handle("POST /discover", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.DiscoverSubmit(w, r) }))
+	mux.Handle("POST /discover/tasks/{id}/dismiss", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.DismissDiscoveryTaskSubmit(w, r) }))
 	mux.Handle("POST /discover/{batch_id}/commit", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.DiscoverCommitSubmit(w, r) }))
 	mux.Handle("GET /import", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.ImportPage(w, r) }))
 	mux.Handle("POST /import/bookmarks", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.ImportBookmarksSubmit(w, r) }))

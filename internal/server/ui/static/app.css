@@ -4973,9 +4973,138 @@ body:has(.bulk-action-bar.open) .toast-container {
   .btn-icon.is-loading .ui-icon,
   .btn-spinner,
   .toast,
-  .yunge-skeleton {
+  .yunge-skeleton,
+  .sidebar-discover-badge.is-running::before {
     animation: none !important;
   }
+}
+
+/* Sidebar async discovery status badge & background task panel */
+.sidebar-discover-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 1px var(--space-2);
+  border-radius: var(--radius-pill);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.sidebar-discover-badge.is-empty {
+  display: none;
+}
+
+.sidebar-discover-badge.is-running {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.sidebar-discover-badge.is-running::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  animation: yunge-disc-pulse 1.4s ease-in-out infinite;
+}
+
+.sidebar-discover-badge.is-ready {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.sidebar-discover-badge.is-failed {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+@keyframes yunge-disc-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+.discover-tasks-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.discover-tasks-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  font-size: var(--text-md);
+}
+
+.discover-task-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.discover-task-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-alt);
+}
+
+.discover-task-row.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.discover-task-main {
+  flex: 1;
+  min-width: 220px;
+}
+
+.discover-task-title-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.discover-task-target {
+  font-size: var(--text-md);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.discover-task-time {
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.discover-task-sub {
+  margin-top: var(--space-1);
+  font-size: var(--text-sm);
+  word-break: break-all;
+}
+
+.discover-task-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-shrink: 0;
+}
+
+.discover-badge-running {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: var(--accent);
 }
 
 /* Broken image fallback and external image localization feedback */

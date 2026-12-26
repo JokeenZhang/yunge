@@ -417,6 +417,133 @@
     }
   }
 
+  function setupDiscoveryStatusPolling() {
+    var badge = document.getElementById("sidebar-discover-badge");
+    if (!badge) {
+      return;
+    }
+    var prevRunning = parseInt(badge.getAttribute("data-running") || "0", 10) || 0;
+    var prevReady = parseInt(badge.getAttribute("data-ready") || "0", 10) || 0;
+    var prevFailed = parseInt(badge.getAttribute("data-failed") || "0", 10) || 0;
+    var timer = null;
+    var inFlight = false;
+    var pollFailCount = 0;
+
+    function applySummary(summary) {
+      var running = summary.running || 0;
+      var ready = summary.ready || 0;
+      var failed = summary.failed || 0;
+      badge.setAttribute("data-running", String(running));
+      badge.setAttribute("data-ready", String(ready));
+      badge.setAttribute("data-failed", String(failed));
+      badge.classList.remove("is-running", "is-ready", "is-failed", "is-empty");
+      if (running > 0) {
+        badge.classList.add("is-running");
+        badge.textContent = "探测中";
+      } else if (ready > 0) {
+        badge.classList.add("is-ready");
+        badge.textContent = "待确认 " + ready;
+      } else if (failed > 0) {
+        badge.classList.add("is-failed");
+        badge.textContent = "失败";
+      } else {
+        badge.classList.add("is-empty");
+        badge.textContent = "";
+      }
+    }
+
+    function stop() {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+    }
+
+    function pollOnce() {
+      if (inFlight) {
+        return;
+      }
+      inFlight = true;
+      fetch("/api/v1/discover/tasks", { credentials: "same-origin" })
+        .then(function (r) {
+          var ct = r.headers.get("content-type") || "";
+          if (!r.ok || ct.indexOf("application/json") === -1) {
+            throw new Error("HTTP " + r.status);
+          }
+          return r.json();
+        })
+        .then(function (data) {
+          if (!data || !data.summary) {
+            return;
+          }
+          pollFailCount = 0;
+          var summary = data.summary;
+          var tasks = Array.isArray(data.tasks) ? data.tasks : [];
+          var running = summary.running || 0;
+          var ready = summary.ready || 0;
+          var failed = summary.failed || 0;
+          applySummary(summary);
+
+          if (location.pathname === "/discover") {
+            var card = document.getElementById("discover-tasks-card");
+            var activeID = card ? (card.getAttribute("data-discover-active-task") || "") : "";
+            var activeStatus = card ? (card.getAttribute("data-discover-active-status") || "") : "";
+            if (activeID && activeStatus === "running") {
+              var updated = tasks.find(function (t) { return t.id === activeID; });
+              if (updated && updated.status !== "running") {
+                stop();
+                window.location.href = "/discover?task_id=" + encodeURIComponent(activeID);
+                return;
+              }
+            }
+            if (running === 0 && prevRunning > 0) {
+              stop();
+              if (activeStatus !== "ready") {
+                var nextTask = tasks.find(function (t) { return t.status === "ready"; }) || tasks[0];
+                window.location.href = nextTask ? ("/discover?task_id=" + encodeURIComponent(nextTask.id)) : "/discover";
+                return;
+              }
+              if (ready > prevReady) {
+                showToast("另一项站点探测已完成，可在上方任务列表切换查看", { type: "success" });
+              }
+              if (failed > prevFailed) {
+                showToast("另一项站点探测失败，可在上方任务列表查看原因", { type: "error" });
+              }
+            }
+          } else {
+            if (ready > prevReady) {
+              showToast("站点探测已完成，可点击左侧「发现」查看并入队", { type: "success" });
+            }
+            if (failed > prevFailed) {
+              showToast("站点探测失败，可点击左侧「发现」查看原因", { type: "error" });
+            }
+            if (running === 0) {
+              stop();
+            }
+          }
+          prevRunning = running;
+          prevReady = ready;
+          prevFailed = failed;
+        })
+        .catch(function (err) {
+          pollFailCount += 1;
+          if ((pollFailCount === 1 || pollFailCount % 10 === 0) && typeof console !== "undefined" && console.warn) {
+            console.warn("[yunge] discovery status poll failed:", err && err.message ? err.message : err);
+          }
+          if (pollFailCount >= 5) {
+            stop();
+          }
+        })
+        .finally(function () {
+          inFlight = false;
+        });
+    }
+
+    if (prevRunning > 0) {
+      timer = setInterval(pollOnce, 2500);
+    }
+  }
+
   function setupPrefixSelection() {
     var boxes = Array.from(document.querySelectorAll("input.prefix-cb"));
     var summary = document.getElementById("prefix-selected-summary");
@@ -2536,6 +2663,7 @@
     setupModeSwitch();
     setupLightbox();
     setupQueueAutoRefresh();
+    setupDiscoveryStatusPolling();
     setupPrefixSelection();
     setupFormSubmitLoading();
     setupBackToTop();

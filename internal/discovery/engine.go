@@ -16,6 +16,7 @@ import (
 	"path"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -93,6 +94,14 @@ type Engine struct {
 	githubToken   string
 	githubAPIBase string
 	logger        *slog.Logger
+
+	bgCtx     context.Context
+	bgCancel  context.CancelFunc
+	bgWg      sync.WaitGroup
+	bgMu      sync.Mutex
+	bgClosed  bool
+	bgActive  int
+	leaseHook func() (func(), bool)
 }
 
 // DiscoverOptions controls optional discovery behaviors (all disabled by default).
@@ -129,6 +138,7 @@ func NewEngine(
 	if userAgent == "" {
 		userAgent = "Yunge/1.0 (+https://github.com/yunge-org/yunge)"
 	}
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	return &Engine{
 		metaDB:        metaDB,
 		mediaStore:    mediaStore,
@@ -139,6 +149,8 @@ func NewEngine(
 		userAgent:     userAgent,
 		githubAPIBase: "https://api.github.com",
 		logger:        logger,
+		bgCtx:         bgCtx,
+		bgCancel:      bgCancel,
 	}
 }
 
@@ -675,6 +687,9 @@ func (e *Engine) Commit(ctx context.Context, batchID string, req CommitRequest) 
 	}
 	if err := e.metaDB.BatchUpdateDiscoveryCandidateDecisions(ctx, enqueuedIDs, excludedIDs); err != nil {
 		e.logger.Warn("batch update discovery candidate decisions failed", "batch_id", batchID, "err", err)
+	}
+	if err := e.metaDB.MarkDiscoveryTaskCommittedByBatch(ctx, batchID); err != nil {
+		e.logger.Warn("mark discovery task committed failed", "batch_id", batchID, "err", err)
 	}
 	res.EnqueuedCount = inserted
 	res.SkippedCount += len(enqueuedIDs) - inserted

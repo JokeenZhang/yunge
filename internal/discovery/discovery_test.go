@@ -909,3 +909,115 @@ func TestDiscoverEntryTimeoutFallsBackToArchives(t *testing.T) {
 		t.Fatalf("expected stripped title 'TonyBai Test', got %q", view.Site.Title)
 	}
 }
+
+func TestAsyncDiscoveryLifecycleCommitAndConcurrency(t *testing.T) {
+	ctx := context.Background()
+	gate := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			<-gate
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><head><title>Async Blog</title></head><body><main><a href="/posts/one">One</a><a href="/posts/two">Two</a></main></body></html>`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	metaDB, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+
+	eng := NewEngine(metaDB, nil, queue.NewScheduler(metaDB), filepath.Join(dir, "vault"), "YungeTest/1.0", nil)
+	eng.SetHTTPClient(srv.Client())
+	eng.SetPageDelay(0)
+	defer eng.Close()
+
+	// Start two concurrent async tasks and verify the third is rejected cleanly.
+	t1, err := eng.StartAsyncDiscovery(ctx, srv.URL+"/", DiscoverOptions{EntryPageOnly: true})
+	if err != nil || t1.Status != "running" {
+		t.Fatalf("start async task 1 failed: %+v err=%v", t1, err)
+	}
+	t2, err := eng.StartAsyncDiscovery(ctx, srv.URL+"/", DiscoverOptions{EntryPageOnly: true})
+	if err != nil || t2.Status != "running" {
+		t.Fatalf("start async task 2 failed: %+v err=%v", t2, err)
+	}
+	if _, err := eng.StartAsyncDiscovery(ctx, srv.URL+"/", DiscoverOptions{EntryPageOnly: true}); !errors.Is(err, ErrTooManyDiscoveryTasks) {
+		t.Fatalf("expected ErrTooManyDiscoveryTasks on 3rd task, got %v", err)
+	}
+
+	close(gate)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		cur1, gErr1 := metaDB.GetDiscoveryTask(ctx, t1.ID)
+		cur2, gErr2 := metaDB.GetDiscoveryTask(ctx, t2.ID)
+		if gErr1 == nil && gErr2 == nil && cur1.Status == "ready" && cur2.Status == "ready" {
+			t1 = cur1
+			t2 = cur2
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if t1.Status != "ready" || t1.BatchID == "" || t1.TotalCount != 2 || t1.SiteTitle != "Async Blog" {
+		t.Fatalf("unexpected ready task 1: %+v", t1)
+	}
+	sum, err := metaDB.GetDiscoveryTaskSummary(ctx)
+	if err != nil || sum.Running != 0 || sum.Ready != 2 {
+		t.Fatalf("unexpected summary: %+v err=%v", sum, err)
+	}
+
+	// Commit marks its task committed and drops ready count to 1.
+	if _, err := eng.Commit(ctx, t1.BatchID, CommitRequest{SelectedPrefixes: []string{"/posts/"}}); err != nil {
+		t.Fatalf("commit task 1 batch: %v", err)
+	}
+	afterCommit, err := metaDB.GetDiscoveryTask(ctx, t1.ID)
+	if err != nil || afterCommit.Status != "committed" {
+		t.Fatalf("expected committed status after Commit, got %+v err=%v", afterCommit, err)
+	}
+	sum2, err := metaDB.GetDiscoveryTaskSummary(ctx)
+	if err != nil || sum2.Ready != 1 {
+		t.Fatalf("expected ready=1 after commit, got %+v err=%v", sum2, err)
+	}
+
+	// Dismiss hides the second ready task.
+	if err := metaDB.DismissDiscoveryTask(ctx, t2.ID); err != nil {
+		t.Fatalf("dismiss task 2: %v", err)
+	}
+	sum3, err := metaDB.GetDiscoveryTaskSummary(ctx)
+	if err != nil || sum3.Ready != 0 {
+		t.Fatalf("expected ready=0 after dismiss, got %+v err=%v", sum3, err)
+	}
+}
+
+func TestStaleRunningDiscoveryTaskRecoveredOnStartup(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	metaDB, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta db: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+
+	stale, err := metaDB.CreateDiscoveryTask(ctx, meta.DiscoveryTask{
+		EntryURL: "https://stale.example.com/",
+		Host:     "stale.example.com",
+		Status:   "running",
+	})
+	if err != nil {
+		t.Fatalf("seed stale running task: %v", err)
+	}
+
+	eng := NewEngine(metaDB, nil, queue.NewScheduler(metaDB), filepath.Join(dir, "vault"), "YungeTest/1.0", nil)
+	defer eng.Close()
+	if _, err := eng.RecoverStaleTasks(ctx); err != nil {
+		t.Fatalf("recover stale tasks: %v", err)
+	}
+
+	reloaded, err := metaDB.GetDiscoveryTask(ctx, stale.ID)
+	if err != nil || reloaded.Status != "failed" || !strings.Contains(reloaded.ErrorMsg, "重启") {
+		t.Fatalf("expected stale running task marked failed on startup, got %+v err=%v", reloaded, err)
+	}
+}

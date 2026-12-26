@@ -80,6 +80,56 @@
   {{end}}
 </div>
 
+{{if .Tasks}}
+<div class="card discover-tasks-card" id="discover-tasks-card" data-discover-active-task="{{if .ActiveTask}}{{.ActiveTask.ID}}{{end}}" data-discover-active-status="{{if .ActiveTask}}{{.ActiveTask.Status}}{{end}}">
+  <div class="discover-tasks-head">
+    <strong>后台探测任务</strong>
+    <span class="muted">离开此页探测仍会继续，完成后左侧「发现」会提示</span>
+  </div>
+  <div class="discover-task-list">
+    {{range .Tasks}}
+    <div class="discover-task-row {{if and $.ActiveTask (eq $.ActiveTask.ID .ID)}}is-active{{end}}" data-task-id="{{.ID}}" data-task-status="{{.Status}}">
+      <div class="discover-task-main">
+        <div class="discover-task-title-row">
+          {{if eq .Status "running"}}
+          <span class="badge discover-badge-running">探测中</span>
+          {{else if eq .Status "ready"}}
+          <span class="badge badge-ok">待确认</span>
+          {{else}}
+          <span class="badge badge-danger">失败</span>
+          {{end}}
+          <span class="discover-task-target">{{if .SiteTitle}}{{.SiteTitle}}{{else}}{{.Host}}{{end}}</span>
+          <span class="muted discover-task-time">{{shortDateTime .CreatedAt}}</span>
+        </div>
+        <div class="muted discover-task-sub">
+          {{if eq .Status "running"}}
+            正在后台探测 {{.EntryURL}}，可前往其他页面浏览归档
+          {{else if eq .Status "ready"}}
+            共发现 {{.TotalCount}} 条链接（新增待抓 {{.PendingCount}} · 已归档 {{.ArchivedCount}}）
+          {{else}}
+            {{.EntryURL}}{{if .ErrorMsg}} · {{.ErrorMsg}}{{end}}
+          {{end}}
+        </div>
+      </div>
+      <div class="discover-task-actions">
+        {{if eq .Status "ready"}}
+        <a class="btn btn-sm btn-primary" href="/discover?task_id={{.ID}}">查看候选</a>
+        <form method="post" action="/discover/tasks/{{.ID}}/dismiss">
+          <button type="submit" class="btn btn-sm">忽略</button>
+        </form>
+        {{else if eq .Status "failed"}}
+        <a class="btn btn-sm" href="/discover?url={{.EntryURL | urlquery}}">填充重试</a>
+        <form method="post" action="/discover/tasks/{{.ID}}/dismiss">
+          <button type="submit" class="btn btn-sm">关闭</button>
+        </form>
+        {{end}}
+      </div>
+    </div>
+    {{end}}
+  </div>
+</div>
+{{end}}
+
 {{if .Batch}}
 <div class="card">
   <h3 style="margin:0 0 8px; font-size:16px;">候选预览：{{.Batch.Site.Title}}（共 {{.Batch.Total}} 条：新增待抓 {{.Batch.PendingTotal}} · 已归档 {{.Batch.ArchivedTotal}}{{if gt .Batch.ExcludedTotal 0}} · 默认排除 {{.Batch.ExcludedTotal}}{{end}}{{if gt .Batch.EnqueuedTotal 0}} · 已入队 {{.Batch.EnqueuedTotal}}{{end}}）</h3>

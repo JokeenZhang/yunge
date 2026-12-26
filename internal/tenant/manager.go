@@ -80,6 +80,9 @@ type Workspace struct {
 }
 
 func (w *Workspace) close() {
+	if w.Discovery != nil {
+		w.Discovery.Close()
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	log := w.logger
@@ -129,15 +132,16 @@ type Manager struct {
 	idleTTL   time.Duration
 	transcode *media.Transcoder
 
-	mu         sync.Mutex
-	cond       *sync.Cond
-	migrateMu  sync.Mutex
-	closed     bool
-	entries    map[string]*tenantEntry
-	opening    map[string]*openingCall
-	exclusive  map[string]bool
-	activeRefs map[string]int
-	runner     *queue.Runner
+	mu              sync.Mutex
+	cond            *sync.Cond
+	migrateMu       sync.Mutex
+	closed          bool
+	entries         map[string]*tenantEntry
+	opening         map[string]*openingCall
+	exclusive       map[string]bool
+	activeRefs      map[string]int
+	recoveredDisc   map[string]bool
+	runner          *queue.Runner
 }
 
 // NewManager creates a Manager backed by opts.
@@ -175,10 +179,11 @@ func NewManager(opts Options) (*Manager, error) {
 		maxOpen:    maxOpen,
 		idleTTL:    idleTTL,
 		transcode:  media.NewTranscoder(opts.CWebPPath, opts.Gif2WebPPath, logger),
-		entries:    make(map[string]*tenantEntry),
-		opening:    make(map[string]*openingCall),
-		exclusive:  make(map[string]bool),
-		activeRefs: make(map[string]int),
+		entries:       make(map[string]*tenantEntry),
+		opening:       make(map[string]*openingCall),
+		exclusive:     make(map[string]bool),
+		activeRefs:    make(map[string]int),
+		recoveredDisc: make(map[string]bool),
 	}
 	m.cond = sync.NewCond(&m.mu)
 	return m, nil
@@ -349,19 +354,45 @@ func (m *Manager) makeReleaseWithTouch(userID string, ent *tenantEntry, touchLas
 	}
 }
 
+// acquireOpenWorkspaceLease increments refcount on an already-open cached workspace
+// so background discovery tasks cannot be evicted mid-run.
+func (m *Manager) acquireOpenWorkspaceLease(userID string) (func(), bool) {
+	m.mu.Lock()
+	if m.closed || m.exclusive[userID] {
+		m.mu.Unlock()
+		return nil, false
+	}
+	ent, ok := m.entries[userID]
+	if !ok {
+		m.mu.Unlock()
+		return nil, false
+	}
+	ent.refs++
+	ent.lastUsed = time.Now()
+	m.activeRefs[userID]++
+	m.mu.Unlock()
+	return m.makeRelease(userID, ent), true
+}
+
 // beginExclusive blocks new Acquire calls for userID, evicts its cached workspace,
 // and waits until all in-flight cold-opens and active references drain to zero.
 func (m *Manager) beginExclusive(userID string) func() {
 	var closeNow *Workspace
+	var cancelAsync *discovery.Engine
 	m.mu.Lock()
 	m.exclusive[userID] = true
 	if ent, ok := m.entries[userID]; ok {
 		delete(m.entries, userID)
+		cancelAsync = ent.ws.Discovery
 		if ent.refs == 0 {
 			closeNow = ent.ws
 		} else {
 			ent.evictOnZero = true
 		}
+	}
+	// Cancel async discovery before waiting on refs so beginExclusive cannot stall or deadlock.
+	if cancelAsync != nil {
+		cancelAsync.CancelAsync()
 	}
 	for {
 		_, stillOpening := m.opening[userID]
@@ -461,9 +492,11 @@ func (m *Manager) CheckpointOpenIdle(ctx context.Context) {
 // Evict removes userID's workspace from cache and closes its DB pools once all active references finish.
 func (m *Manager) Evict(userID string) {
 	var closeNow *Workspace
+	var cancelAsync *discovery.Engine
 	m.mu.Lock()
 	if ent, ok := m.entries[userID]; ok {
 		delete(m.entries, userID)
+		cancelAsync = ent.ws.Discovery
 		if ent.refs == 0 {
 			closeNow = ent.ws
 		} else {
@@ -471,6 +504,9 @@ func (m *Manager) Evict(userID string) {
 		}
 	}
 	m.mu.Unlock()
+	if cancelAsync != nil {
+		cancelAsync.CancelAsync()
+	}
 	if closeNow != nil {
 		closeNow.close()
 	}
@@ -494,13 +530,17 @@ func (m *Manager) RemoveUserData(userID string) error {
 	return nil
 }
 
-// Close closes all open workspace database pools cleanly.
+// Close cancels background discovery tasks and waits up to 5s for active references to drain cleanly.
 func (m *Manager) Close() {
 	m.mu.Lock()
 	m.closed = true
 	var toClose []*Workspace
+	var toCancel []*discovery.Engine
 	for uid, ent := range m.entries {
 		delete(m.entries, uid)
+		if ent.ws.Discovery != nil {
+			toCancel = append(toCancel, ent.ws.Discovery)
+		}
 		if ent.refs == 0 {
 			toClose = append(toClose, ent.ws)
 		} else {
@@ -508,9 +548,26 @@ func (m *Manager) Close() {
 		}
 	}
 	m.mu.Unlock()
+	for _, disc := range toCancel {
+		disc.CancelAsync()
+	}
 	for _, ws := range toClose {
 		ws.close()
 	}
+
+	deadlineReached := false
+	timer := time.AfterFunc(5*time.Second, func() {
+		m.mu.Lock()
+		deadlineReached = true
+		m.cond.Broadcast()
+		m.mu.Unlock()
+	})
+	defer timer.Stop()
+	m.mu.Lock()
+	for len(m.activeRefs) > 0 && !deadlineReached {
+		m.cond.Wait()
+	}
+	m.mu.Unlock()
 }
 
 func (m *Manager) openWorkspace(userID string, runner *queue.Runner) (*Workspace, error) {
@@ -546,6 +603,20 @@ func (m *Manager) openWorkspace(userID string, runner *queue.Runner) (*Workspace
 	disc := discovery.NewEngine(metaDB, mediaStore, userSched, vaultDir, m.opts.UserAgent, m.logger)
 	disc.SetGitHubToken(m.opts.GitHubToken)
 	disc.SetRendererClient(capture.NewRendererClient(m.opts.RendererURL))
+	disc.SetWorkspaceLeaseHook(func() (func(), bool) {
+		return m.acquireOpenWorkspaceLease(userID)
+	})
+	// Recover stale running discovery tasks at most once per user per process lifetime
+	// so re-opening a workspace after Evict cannot clobber a live task.
+	m.mu.Lock()
+	shouldRecover := !m.recoveredDisc[userID]
+	if shouldRecover {
+		m.recoveredDisc[userID] = true
+	}
+	m.mu.Unlock()
+	if shouldRecover {
+		_, _ = disc.RecoverStaleTasks(context.Background())
+	}
 	gs := globalsearch.New(metaDB, searchDB, m.logger)
 
 	apiH := api.NewHandler(metaDB, searchDB, userSched, runner, pipeline, disc, vaultDir, m.logger)

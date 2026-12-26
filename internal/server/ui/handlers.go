@@ -66,6 +66,7 @@ type NavGroup struct {
 // SidebarData populates the persistent left navigation panel.
 type SidebarData struct {
 	Counts           meta.ViewCounts
+	DiscoverySummary meta.DiscoveryTaskSummary
 	Groups           []NavGroup
 	UngroupedSites   []meta.Site
 	TrackedSiteCount int
@@ -847,7 +848,41 @@ func (h *Handler) DiscoverPage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
+	tasks, tErr := h.metaDB.ListActiveDiscoveryTasks(ctx, 10)
+	if tErr != nil {
+		h.logger.Warn("discover page list active tasks failed", "err", tErr)
+	}
+	taskID := strings.TrimSpace(r.URL.Query().Get("task_id"))
 	batchID := strings.TrimSpace(r.URL.Query().Get("batch_id"))
+	var activeTask *meta.DiscoveryTask
+	if taskID != "" {
+		if t, gErr := h.metaDB.GetDiscoveryTask(ctx, taskID); gErr == nil {
+			activeTask = &t
+			if batchID == "" && t.Status == "ready" && t.BatchID != "" {
+				batchID = t.BatchID
+			}
+		}
+	} else if batchID == "" && len(tasks) > 0 {
+		// Auto-focus the latest ready task (or running task) when opening /discover directly.
+		for i := range tasks {
+			if tasks[i].Status == "ready" {
+				t := tasks[i]
+				activeTask = &t
+				batchID = t.BatchID
+				break
+			}
+		}
+		if activeTask == nil {
+			for i := range tasks {
+				if tasks[i].Status == "running" {
+					t := tasks[i]
+					activeTask = &t
+					break
+				}
+			}
+		}
+	}
+
 	var batch *meta.DiscoveryBatchView
 	if batchID != "" {
 		if view, bErr := h.metaDB.GetDiscoveryBatch(ctx, batchID, false); bErr == nil {
@@ -896,6 +931,9 @@ func (h *Handler) DiscoverPage(w http.ResponseWriter, r *http.Request) {
 	h.exec(w, "discover.html", map[string]any{
 		"Title":                   "整站历史发现 · 芸阁",
 		"Sidebar":                 sidebar,
+		"Tasks":                   tasks,
+		"ActiveTask":              activeTask,
+		"TaskSummary":             sidebar.DiscoverySummary,
 		"Batch":                   batch,
 		"Groups":                  groups,
 		"DefaultSelector":         defaultSelector,
@@ -912,7 +950,7 @@ func (h *Handler) DiscoverPage(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// DiscoverSubmit handles POST /discover running Dry-Run discovery.
+// DiscoverSubmit handles POST /discover starting a non-blocking background discovery task.
 func (h *Handler) DiscoverSubmit(w http.ResponseWriter, r *http.Request) {
 	if h.discovery == nil {
 		http.Redirect(w, r, "/discover?err="+urlQueryEscape("发现引擎未初始化"), http.StatusSeeOther)
@@ -928,13 +966,6 @@ func (h *Handler) DiscoverSubmit(w http.ResponseWriter, r *http.Request) {
 	if mp, err := strconv.Atoi(strings.TrimSpace(r.FormValue("max_pages"))); err == nil && mp > 0 {
 		maxPages = mp
 	}
-	view, err := h.discovery.DiscoverWithOptions(r.Context(), entryURL, discovery.DiscoverOptions{
-		RecursiveGitHubTree: recursiveTree,
-		EntryPageOnly:       entryOnly,
-		FollowPagination:    followPagination,
-		MaxPages:            maxPages,
-		UseBrowserFallback:  browserFallback,
-	})
 	baseQuery := "url=" + urlQueryEscape(entryURL)
 	if entryOnly {
 		baseQuery += "&entry_page_only=1"
@@ -944,11 +975,27 @@ func (h *Handler) DiscoverSubmit(w http.ResponseWriter, r *http.Request) {
 	if followPagination {
 		baseQuery += "&follow_pagination=1&max_pages=" + strconv.Itoa(maxPages)
 	}
+	task, err := h.discovery.StartAsyncDiscovery(r.Context(), entryURL, discovery.DiscoverOptions{
+		RecursiveGitHubTree: recursiveTree,
+		EntryPageOnly:       entryOnly,
+		FollowPagination:    followPagination,
+		MaxPages:            maxPages,
+		UseBrowserFallback:  browserFallback,
+	})
 	if err != nil {
-		http.Redirect(w, r, "/discover?"+baseQuery+"&err="+urlQueryEscape("发现失败："+err.Error()), http.StatusSeeOther)
+		http.Redirect(w, r, "/discover?"+baseQuery+"&err="+urlQueryEscape("启动探测失败："+err.Error()), http.StatusSeeOther)
 		return
 	}
-	http.Redirect(w, r, "/discover?batch_id="+urlQueryEscape(view.BatchID)+"&"+baseQuery+"&msg="+urlQueryEscape(formatDiscoverySummaryMsg("共发现", view)+"，请勾选前缀并确认入队"), http.StatusSeeOther)
+	http.Redirect(w, r, "/discover?task_id="+urlQueryEscape(task.ID)+"&"+baseQuery+"&msg="+urlQueryEscape("已开始后台探测，可放心离开本页；完成后左侧「发现」会提示"), http.StatusSeeOther)
+}
+
+// DismissDiscoveryTaskSubmit handles POST /discover/tasks/{id}/dismiss.
+func (h *Handler) DismissDiscoveryTaskSubmit(w http.ResponseWriter, r *http.Request) {
+	if err := h.metaDB.DismissDiscoveryTask(r.Context(), r.PathValue("id")); err != nil && !errors.Is(err, meta.ErrNotFound) {
+		http.Redirect(w, r, "/discover?err="+urlQueryEscape("操作失败："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, "/discover", http.StatusSeeOther)
 }
 
 func formatDiscoverySummaryMsg(prefix string, view meta.DiscoveryBatchView) string {
@@ -1092,25 +1139,20 @@ func (h *Handler) CaptureSubmit(w http.ResponseWriter, r *http.Request) {
 	suggest, entryOnly := suggestDiscoveryForURL(canon)
 	shouldDiscover := mode == "discover" || ((mode == "" || mode == "auto") && suggest)
 	if shouldDiscover && h.discovery != nil {
-		view, dErr := h.discovery.DiscoverWithOptions(r.Context(), canon, discovery.DiscoverOptions{
-			EntryPageOnly: entryOnly,
-		})
 		baseQuery := "url=" + urlQueryEscape(canon)
 		if entryOnly {
 			baseQuery += "&entry_page_only=1"
 		} else {
 			baseQuery += "&entry_page_only=0"
 		}
+		task, dErr := h.discovery.StartAsyncDiscovery(r.Context(), canon, discovery.DiscoverOptions{
+			EntryPageOnly: entryOnly,
+		})
 		if dErr != nil {
-			http.Redirect(w, r, "/discover?"+baseQuery+"&err="+urlQueryEscape("自动发现失败："+dErr.Error()+"；可调整选项重试或点击下方「仅保存当前页本身」"), http.StatusSeeOther)
+			http.Redirect(w, r, "/discover?"+baseQuery+"&err="+urlQueryEscape("启动自动发现失败："+dErr.Error()+"；可调整选项重试或点击下方「仅保存当前页本身」"), http.StatusSeeOther)
 			return
 		}
-		if view.Total == 0 {
-			http.Redirect(w, r, "/discover?"+baseQuery+"&err="+urlQueryEscape("未发现站内文章列表；可调整选项重试或点击下方「仅保存当前页本身」"), http.StatusSeeOther)
-			return
-		}
-		msg := formatDiscoverySummaryMsg("已自动识别为站点/专栏/仓库，共发现", view) + "；请确认批量入队，或点下方仅保存当前页本身"
-		http.Redirect(w, r, "/discover?batch_id="+urlQueryEscape(view.BatchID)+"&"+baseQuery+"&msg="+urlQueryEscape(msg), http.StatusSeeOther)
+		http.Redirect(w, r, "/discover?task_id="+urlQueryEscape(task.ID)+"&"+baseQuery+"&msg="+urlQueryEscape("已识别为站点/专栏/仓库并开始后台探测，可放心离开本页；完成后左侧「发现」会提示"), http.StatusSeeOther)
 		return
 	}
 	job, err := h.scheduler.Enqueue(r.Context(), "capture_static", canon, "", "", queue.PriorityManual)
@@ -3238,8 +3280,13 @@ func (h *Handler) buildSidebar(ctx context.Context, view, siteID, colID, tag str
 		username = p.Username
 		displayName = p.EffectiveDisplayName()
 	}
+	discSummary, dErr := h.metaDB.GetDiscoveryTaskSummary(ctx)
+	if dErr != nil {
+		h.logger.Warn("sidebar get discovery summary failed", "err", dErr)
+	}
 	return SidebarData{
 		Counts:           counts,
+		DiscoverySummary: discSummary,
 		Groups:           navGroups,
 		UngroupedSites:   ungrouped,
 		TrackedSiteCount: len(trackedSites),

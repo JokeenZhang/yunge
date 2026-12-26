@@ -149,6 +149,13 @@
         <nav class="sidebar-footer-nav" aria-label="归档工具">
           <a class="nav-item sidebar-footer-item {{if eq .Sidebar.ActiveView "discover"}}active{{end}}" href="/discover" title="整站历史发现">
             <span class="sidebar-footer-label">{{icon "compass"}}<span>发现</span></span>
+            <span
+              class="sidebar-discover-badge {{if gt .Sidebar.DiscoverySummary.Running 0}}is-running{{else if gt .Sidebar.DiscoverySummary.Ready 0}}is-ready{{else if gt .Sidebar.DiscoverySummary.Failed 0}}is-failed{{else}}is-empty{{end}}"
+              id="sidebar-discover-badge"
+              data-running="{{.Sidebar.DiscoverySummary.Running}}"
+              data-ready="{{.Sidebar.DiscoverySummary.Ready}}"
+              data-failed="{{.Sidebar.DiscoverySummary.Failed}}"
+            >{{if gt .Sidebar.DiscoverySummary.Running 0}}探测中{{else if gt .Sidebar.DiscoverySummary.Ready 0}}待确认 {{.Sidebar.DiscoverySummary.Ready}}{{else if gt .Sidebar.DiscoverySummary.Failed 0}}失败{{end}}</span>
           </a>
           <a class="nav-item sidebar-footer-item {{if eq .Sidebar.ActiveView "jobs"}}active{{end}}" href="/jobs" title="抓取队列">
             <span class="sidebar-footer-label">{{icon "layers"}}<span>队列</span></span>

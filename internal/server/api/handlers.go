@@ -277,24 +277,76 @@ func (h *Handler) DiscoverSite(w http.ResponseWriter, r *http.Request) {
 		FollowPagination    bool   `json:"follow_pagination"`
 		MaxPages            int    `json:"max_pages"`
 		UseBrowserFallback  bool   `json:"use_browser_fallback"`
+		Async               bool   `json:"async"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	view, err := h.discovery.DiscoverWithOptions(r.Context(), req.URL, discovery.DiscoverOptions{
+	opts := discovery.DiscoverOptions{
 		RecursiveGitHubTree: req.RecursiveGitHubTree,
 		EntryPageOnly:       req.EntryPageOnly,
 		FollowPagination:    req.FollowPagination,
 		MaxPages:            req.MaxPages,
 		UseBrowserFallback:  req.UseBrowserFallback,
-	})
+	}
+	if req.Async || r.URL.Query().Get("async") == "1" {
+		task, err := h.discovery.StartAsyncDiscovery(r.Context(), req.URL, opts)
+		if err != nil {
+			status := http.StatusBadRequest
+			if errors.Is(err, discovery.ErrTooManyDiscoveryTasks) {
+				status = http.StatusTooManyRequests
+			}
+			h.logger.Warn("async discover start failed", "url", logging.RedactURL(req.URL), "err", err)
+			writeError(w, status, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusAccepted, task)
+		return
+	}
+	view, err := h.discovery.DiscoverWithOptions(r.Context(), req.URL, opts)
 	if err != nil {
 		h.logger.Warn("discover failed", "url", logging.RedactURL(req.URL), "err", err)
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, view)
+}
+
+// ListDiscoveryTasks handles GET /api/v1/discover/tasks returning active discovery tasks and sidebar summary counts.
+func (h *Handler) ListDiscoveryTasks(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	summary, err := h.metaDB.GetDiscoveryTaskSummary(ctx)
+	if err != nil {
+		h.logger.Error("api get discovery task summary failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to load discovery summary")
+		return
+	}
+	tasks, err := h.metaDB.ListActiveDiscoveryTasks(ctx, 10)
+	if err != nil {
+		h.logger.Error("api list discovery tasks failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to list discovery tasks")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"summary": summary,
+		"tasks":   tasks,
+	})
+}
+
+// DismissDiscoveryTask handles POST /api/v1/discover/tasks/{id}/dismiss.
+func (h *Handler) DismissDiscoveryTask(w http.ResponseWriter, r *http.Request) {
+	err := h.metaDB.DismissDiscoveryTask(r.Context(), r.PathValue("id"))
+	if errors.Is(err, meta.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "discovery task not found")
+		return
+	}
+	if err != nil {
+		h.logger.Error("api dismiss discovery task failed", "task_id", r.PathValue("id"), "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to dismiss discovery task")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 // GetDiscoveryBatch handles GET /api/v1/sites/discover/{batch_id}.

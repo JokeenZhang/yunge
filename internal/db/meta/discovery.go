@@ -3,9 +3,35 @@ package meta
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 )
+
+// DiscoveryTask mirrors a row in discovery_tasks.
+type DiscoveryTask struct {
+	ID            string `json:"id"`
+	EntryURL      string `json:"entry_url"`
+	Host          string `json:"host"`
+	OptionsJSON   string `json:"options_json,omitempty"`
+	Status        string `json:"status"`
+	BatchID       string `json:"batch_id,omitempty"`
+	SiteTitle     string `json:"site_title,omitempty"`
+	TotalCount    int    `json:"total_count"`
+	PendingCount  int    `json:"pending_count"`
+	ArchivedCount int    `json:"archived_count"`
+	ErrorMsg      string `json:"error_msg,omitempty"`
+	CreatedAt     string `json:"created_at"`
+	UpdatedAt     string `json:"updated_at"`
+	FinishedAt    string `json:"finished_at,omitempty"`
+}
+
+// DiscoveryTaskSummary aggregates counts shown in the sidebar discovery status badge.
+type DiscoveryTaskSummary struct {
+	Running int `json:"running"`
+	Ready   int `json:"ready"`
+	Failed  int `json:"failed"`
+}
 
 // DiscoveryCandidate mirrors a row in discovery_candidates.
 type DiscoveryCandidate struct {
@@ -400,4 +426,212 @@ func (d *DB) ListExistingURLHashes(ctx context.Context, hashes []string) (map[st
 		}
 	}
 	return result, nil
+}
+
+// CreateDiscoveryTask inserts a new background discovery task record.
+func (d *DB) CreateDiscoveryTask(ctx context.Context, task DiscoveryTask) (DiscoveryTask, error) {
+	if task.ID == "" {
+		task.ID = NewID()
+	}
+	now := NowRFC3339()
+	if task.CreatedAt == "" {
+		task.CreatedAt = now
+	}
+	if task.UpdatedAt == "" {
+		task.UpdatedAt = now
+	}
+	if task.Status == "" {
+		task.Status = "running"
+	}
+	if strings.TrimSpace(task.OptionsJSON) == "" {
+		task.OptionsJSON = "{}"
+	}
+	_, err := d.write.ExecContext(
+		ctx,
+		`INSERT INTO discovery_tasks (
+			id, entry_url, host, options_json, status,
+			batch_id, site_title, total_count, pending_count, archived_count,
+			error_msg, created_at, updated_at, finished_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		task.ID, task.EntryURL, task.Host, task.OptionsJSON, task.Status,
+		task.BatchID, task.SiteTitle, task.TotalCount, task.PendingCount, task.ArchivedCount,
+		task.ErrorMsg, task.CreatedAt, task.UpdatedAt, task.FinishedAt,
+	)
+	if err != nil {
+		return DiscoveryTask{}, fmt.Errorf("create discovery task: %w", err)
+	}
+	return task, nil
+}
+
+// GetDiscoveryTask fetches a discovery task by ID.
+func (d *DB) GetDiscoveryTask(ctx context.Context, id string) (DiscoveryTask, error) {
+	var t DiscoveryTask
+	err := d.read.QueryRowContext(
+		ctx,
+		`SELECT id, entry_url, host, options_json, status,
+		        batch_id, site_title, total_count, pending_count, archived_count,
+		        error_msg, created_at, updated_at, finished_at
+		 FROM discovery_tasks
+		 WHERE id = ?`,
+		id,
+	).Scan(
+		&t.ID, &t.EntryURL, &t.Host, &t.OptionsJSON, &t.Status,
+		&t.BatchID, &t.SiteTitle, &t.TotalCount, &t.PendingCount, &t.ArchivedCount,
+		&t.ErrorMsg, &t.CreatedAt, &t.UpdatedAt, &t.FinishedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return t, ErrNotFound
+	}
+	if err != nil {
+		return t, fmt.Errorf("get discovery task: %w", err)
+	}
+	return t, nil
+}
+
+// ListActiveDiscoveryTasks returns running, ready, and failed discovery tasks newest first.
+func (d *DB) ListActiveDiscoveryTasks(ctx context.Context, limit int) ([]DiscoveryTask, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	rows, err := d.read.QueryContext(
+		ctx,
+		`SELECT id, entry_url, host, options_json, status,
+		        batch_id, site_title, total_count, pending_count, archived_count,
+		        error_msg, created_at, updated_at, finished_at
+		 FROM discovery_tasks
+		 WHERE status IN ('running', 'ready', 'failed')
+		 ORDER BY
+		   CASE status WHEN 'running' THEN 0 WHEN 'ready' THEN 1 ELSE 2 END ASC,
+		   created_at DESC,
+		   id DESC
+		 LIMIT ?`,
+		limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list active discovery tasks: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]DiscoveryTask, 0)
+	for rows.Next() {
+		var t DiscoveryTask
+		if err := rows.Scan(
+			&t.ID, &t.EntryURL, &t.Host, &t.OptionsJSON, &t.Status,
+			&t.BatchID, &t.SiteTitle, &t.TotalCount, &t.PendingCount, &t.ArchivedCount,
+			&t.ErrorMsg, &t.CreatedAt, &t.UpdatedAt, &t.FinishedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan discovery task: %w", err)
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// GetDiscoveryTaskSummary counts running, ready, and failed tasks in one query.
+func (d *DB) GetDiscoveryTaskSummary(ctx context.Context) (DiscoveryTaskSummary, error) {
+	var s DiscoveryTaskSummary
+	err := d.read.QueryRowContext(
+		ctx,
+		`SELECT
+			COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status = 'ready' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0)
+		 FROM discovery_tasks`,
+	).Scan(&s.Running, &s.Ready, &s.Failed)
+	if err != nil {
+		return s, fmt.Errorf("get discovery task summary: %w", err)
+	}
+	return s, nil
+}
+
+// CompleteDiscoveryTaskReady transitions a running task to ready with summary counts.
+func (d *DB) CompleteDiscoveryTaskReady(ctx context.Context, id, batchID, siteTitle string, total, pending, archived int) error {
+	now := NowRFC3339()
+	res, err := d.write.ExecContext(
+		ctx,
+		`UPDATE discovery_tasks
+		 SET status = 'ready', batch_id = ?, site_title = ?,
+		     total_count = ?, pending_count = ?, archived_count = ?,
+		     error_msg = '', updated_at = ?, finished_at = ?
+		 WHERE id = ? AND status = 'running'`,
+		batchID, siteTitle, total, pending, archived, now, now, id,
+	)
+	if err != nil {
+		return err
+	}
+	if affected, _ := res.RowsAffected(); affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// FailDiscoveryTask transitions a running task to failed with a human-readable error message.
+func (d *DB) FailDiscoveryTask(ctx context.Context, id, errMsg string) error {
+	now := NowRFC3339()
+	res, err := d.write.ExecContext(
+		ctx,
+		`UPDATE discovery_tasks
+		 SET status = 'failed', error_msg = ?, updated_at = ?, finished_at = ?
+		 WHERE id = ? AND status = 'running'`,
+		strings.TrimSpace(errMsg), now, now, id,
+	)
+	if err != nil {
+		return err
+	}
+	if affected, _ := res.RowsAffected(); affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// MarkDiscoveryTaskCommittedByBatch marks ready tasks pointing to batchID as committed.
+func (d *DB) MarkDiscoveryTaskCommittedByBatch(ctx context.Context, batchID string) error {
+	if strings.TrimSpace(batchID) == "" {
+		return nil
+	}
+	now := NowRFC3339()
+	_, err := d.write.ExecContext(
+		ctx,
+		`UPDATE discovery_tasks
+		 SET status = 'committed', updated_at = ?
+		 WHERE batch_id = ? AND status = 'ready'`,
+		now, batchID,
+	)
+	return err
+}
+
+// DismissDiscoveryTask hides a ready or failed task from active lists and sidebar counts.
+func (d *DB) DismissDiscoveryTask(ctx context.Context, id string) error {
+	now := NowRFC3339()
+	res, err := d.write.ExecContext(
+		ctx,
+		`UPDATE discovery_tasks
+		 SET status = 'dismissed', updated_at = ?
+		 WHERE id = ? AND status IN ('ready', 'failed')`,
+		now, id,
+	)
+	if err != nil {
+		return err
+	}
+	affected, _ := res.RowsAffected()
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// FailStaleRunningDiscoveryTasks marks orphaned running tasks left by a prior restart as failed.
+func (d *DB) FailStaleRunningDiscoveryTasks(ctx context.Context, reason string) (int64, error) {
+	now := NowRFC3339()
+	res, err := d.write.ExecContext(
+		ctx,
+		`UPDATE discovery_tasks
+		 SET status = 'failed', error_msg = ?, updated_at = ?, finished_at = ?
+		 WHERE status = 'running'`,
+		strings.TrimSpace(reason), now, now,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
