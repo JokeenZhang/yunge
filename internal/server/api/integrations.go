@@ -269,7 +269,8 @@ func (h *Handler) SyncArticleNote(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := vault.SyncArticleMeta(h.vaultDir, updated); err != nil {
+	updated, err = vault.SyncArticleMetaWithDB(r.Context(), h.vaultDir, h.metaDB, updated)
+	if err != nil {
 		h.logger.Error("sync meta.json after note sync failed", "article_id", art.ID, "err", err)
 		writeError(w, http.StatusInternalServerError, "updated database but failed syncing meta.json")
 		return

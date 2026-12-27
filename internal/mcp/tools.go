@@ -62,6 +62,8 @@ func (s *Server) registerTools() {
 				"include_low_value": boolProp("Include low_value articles when triage_status is omitted"),
 				"origin_dead":       boolProp("Only return articles whose origin returned 404/DNS failure"),
 				"needs_manual":      boolProp("Only return articles needing manual review or failed capture"),
+				"archive_status":    enumProp("Filter by archive status", []string{"archived", "partial", "needs_manual", "failed", "pending"}),
+				"issue":             enumProp("Filter degraded archive scope", []string{"all", "needs_manual", "partial"}),
 				"sort":              enumProp("Sort order", []string{"archived", "published"}),
 				"cursor":            strProp("Opaque keyset cursor returned as next_cursor from the previous call"),
 				"limit":             intProp("Items per page (default 25, max 100)"),
@@ -299,6 +301,8 @@ func (s *Server) toolListArticles(ctx context.Context, rawArgs json.RawMessage) 
 		IncludeLowValue bool   `json:"include_low_value"`
 		OriginDead      bool   `json:"origin_dead"`
 		NeedsManual     bool   `json:"needs_manual"`
+		ArchiveStatus   string `json:"archive_status"`
+		Issue           string `json:"issue"`
 		Sort            string `json:"sort"`
 		Cursor          string `json:"cursor"`
 		Limit           int    `json:"limit"`
@@ -320,6 +324,8 @@ func (s *Server) toolListArticles(ctx context.Context, rawArgs json.RawMessage) 
 		IncludeLowValue: args.IncludeLowValue,
 		OriginDead:      args.OriginDead,
 		NeedsManual:     args.NeedsManual,
+		ArchiveStatus:   strings.TrimSpace(args.ArchiveStatus),
+		IssueScope:      normalizeMCPOrAPIIssueScope(args.Issue),
 		SortBy:          strings.TrimSpace(args.Sort),
 		Limit:           args.Limit,
 	}
@@ -338,6 +344,15 @@ func (s *Server) toolListArticles(ctx context.Context, rawArgs json.RawMessage) 
 		f.Page = page
 	}
 	return s.metaDB.ListArticles(ctx, f)
+}
+
+func normalizeMCPOrAPIIssueScope(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "all", "needs_manual", "partial":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return ""
+	}
 }
 
 func (s *Server) toolListSites(ctx context.Context, rawArgs json.RawMessage) (any, error) {
@@ -623,7 +638,8 @@ func (s *Server) toolUpdateArticle(ctx context.Context, rawArgs json.RawMessage)
 	if err != nil {
 		return nil, err
 	}
-	if err := vault.SyncArticleMeta(s.vaultDir, updated); err != nil {
+	updated, err = vault.SyncArticleMetaWithDB(ctx, s.vaultDir, s.metaDB, updated)
+	if err != nil {
 		return nil, fmt.Errorf("updated database but failed syncing meta.json: %w", err)
 	}
 	if args.Tags != nil || args.UserNote != nil {

@@ -227,7 +227,7 @@
               <button type="submit" class="dropdown-item">重新抓取</button>
             </form>
             {{if or (gt .ExternalImageCount 0) (eq .Article.ArchiveStatus "partial")}}
-            <button type="button" class="dropdown-item js-localize-images-btn" data-localize-url="/articles/{{.Article.PublicID}}/localize-images">本地化外链图片</button>
+            <button type="button" class="dropdown-item js-localize-images-btn" data-localize-url="/articles/{{.Article.PublicID}}/localize-images" data-recapture-url="/articles/{{.Article.PublicID}}/recapture">重试保存配图</button>
             {{end}}
             {{if .RendererEnabled}}
             <form method="post" action="/articles/{{.Article.PublicID}}/recapture">
@@ -287,11 +287,36 @@
         </form>
         {{end}}
         {{if or (gt .ExternalImageCount 0) (eq .Article.ArchiveStatus "partial")}}
-        <button type="button" class="btn btn-sm js-localize-images-btn" data-localize-url="/articles/{{.Article.PublicID}}/localize-images">本地化外链图片{{if gt .ExternalImageCount 0}}（{{.ExternalImageCount}}）{{end}}</button>
+        <button type="button" class="btn btn-sm js-localize-images-btn" data-localize-url="/articles/{{.Article.PublicID}}/localize-images" data-recapture-url="/articles/{{.Article.PublicID}}/recapture">重试保存配图{{if gt .ExternalImageCount 0}} <span class="nav-count js-localize-count">{{.ExternalImageCount}}</span>{{end}}</button>
         {{end}}
       </div>
 
       <div id="localize-result-banner" class="flash localize-result-banner" role="status" aria-live="polite" data-flash-managed="1" hidden></div>
+
+      {{if .Article.HasGuardWarning}}
+      <div id="degradation-banner" class="degradation-banner" role="alert">
+        <div class="degradation-banner-head">
+          <strong>{{icon "alert-triangle"}} 最近一次重抓已被反劣化保护拦截，已保留原有完整归档</strong>
+          <div class="degradation-banner-meta">
+            <span>{{.Article.GuardIssueDetail}}</span>
+            {{if .Article.GuardEngine}}<span>来源：{{engineLabel .Article.GuardEngine}}</span>{{end}}
+            {{if .Article.GuardAt}}<span>{{shortDateTime .Article.GuardAt}}</span>{{end}}
+          </div>
+        </div>
+        <div class="degradation-banner-actions">
+          {{if and .RendererEnabled (ne .Article.GuardEngine "browser")}}
+          <button type="button" class="btn btn-sm js-guard-browser-recapture" data-recapture-url="/articles/{{.Article.PublicID}}/recapture">浏览器模式重抓</button>
+          {{end}}
+          {{if and (eq .Article.GuardEngine "browser") (not .RendererEnabled)}}
+          <button type="button" class="btn btn-sm btn-danger" disabled data-permanently-disabled="1" title="原拦截来自浏览器渲染，请先启用浏览器渲染服务或改用扩展剪藏">强制覆写</button>
+          <span class="degradation-banner-hint">原拦截来自浏览器渲染，请先启用浏览器渲染服务或改用扩展剪藏</span>
+          {{else}}
+          <button type="button" class="btn btn-sm btn-danger js-guard-force-recapture" data-recapture-url="/articles/{{.Article.PublicID}}/recapture" data-guard-engine="{{if .Article.GuardEngine}}{{.Article.GuardEngine}}{{else}}static{{end}}">强制覆写</button>
+          {{end}}
+          <button type="button" class="btn btn-sm js-guard-dismiss" data-dismiss-url="/api/v1/articles/{{.Article.PublicID}}/dismiss-warning">忽略提示</button>
+        </div>
+      </div>
+      {{end}}
 
       {{if or (eq .Article.OriginStatus "dead_404") (eq .Article.OriginStatus "dead_dns")}}
       <div class="rescue-banner" role="note">

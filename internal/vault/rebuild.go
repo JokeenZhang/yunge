@@ -96,17 +96,35 @@ func RebuildIndex(ctx context.Context, vaultDir string, metaDB *meta.DB, searchD
 	}
 
 	// Step 1: Restore tracked sites and blogger groups from sites/*/site.json.
-	sitesDir := filepath.Join(vaultDir, "sites")
-	entries, err := os.ReadDir(sitesDir)
-	if err != nil && !os.IsNotExist(err) {
-		return stats, fmt.Errorf("read sites dir: %w", err)
+	sitesDir, sitesExists, sitesLink, sErr := verifySubdirSafe(vaultDir, "sites")
+	if sErr != nil {
+		return stats, fmt.Errorf("verify sites dir: %w", sErr)
 	}
-	if err == nil {
+	if sitesLink {
+		return stats, ErrSymlinkBlocked
+	}
+	var entries []os.DirEntry
+	var err error
+	if sitesExists {
+		entries, err = os.ReadDir(sitesDir)
+		if err != nil && !os.IsNotExist(err) {
+			return stats, fmt.Errorf("read sites dir: %w", err)
+		}
+	}
+	if sitesExists && err == nil {
 		for _, e := range entries {
-			if !e.IsDir() {
+			if ctx.Err() != nil {
+				return stats, ctx.Err()
+			}
+			if !e.IsDir() || e.Type()&os.ModeSymlink != 0 {
 				continue
 			}
 			siteJSON := filepath.Join(sitesDir, e.Name(), "site.json")
+			if _, link, lErr := isSymlinkPath(siteJSON); lErr == nil && link {
+				logger.Warn("rebuild: skipping symlink site.json", "path", siteJSON)
+				stats.Skipped++
+				continue
+			}
 			raw, err := os.ReadFile(siteJSON)
 			if err != nil {
 				if !os.IsNotExist(err) {
@@ -197,13 +215,28 @@ func RebuildIndex(ctx context.Context, vaultDir string, metaDB *meta.DB, searchD
 	hotWinners := make(map[string]hotArticleCandidate)
 	var winnerOrder []string
 	for _, root := range []string{"sites", "adhoc"} {
-		absRoot := filepath.Join(vaultDir, root)
-		if _, err := os.Stat(absRoot); os.IsNotExist(err) {
+		absRoot, exists, isLink, rErr := verifySubdirSafe(vaultDir, root)
+		if rErr != nil {
+			return stats, rErr
+		}
+		if isLink {
+			return stats, ErrSymlinkBlocked
+		}
+		if !exists {
 			continue
 		}
 		err := filepath.WalkDir(absRoot, func(path string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				return walkErr
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if d.Type()&os.ModeSymlink != 0 {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
 			}
 			if d.IsDir() || d.Name() != "meta.json" {
 				return nil
@@ -254,6 +287,9 @@ func RebuildIndex(ctx context.Context, vaultDir string, metaDB *meta.DB, searchD
 	}
 
 	for _, urlHash := range winnerOrder {
+		if ctx.Err() != nil {
+			return stats, ctx.Err()
+		}
 		cand := hotWinners[urlHash]
 		root, artDir, relDir, am := cand.root, cand.artDir, cand.relDir, cand.am
 
@@ -423,13 +459,28 @@ func RebuildIndex(ctx context.Context, vaultDir string, metaDB *meta.DB, searchD
 		stats.Articles++
 	}
 
-	// Step 3: Restore cold-tier articles indexed under _cold/**/*.vpack.idx.
-	// Skip any url_hash already restored from hot storage so newer re-captures are never overwritten.
+	// Step 3: Two-pass restore of cold-tier articles indexed under _cold/**/*.vpack.idx.
+	// Skip any url_hash already restored from hot storage and pick the newest UpdatedAt when
+	// duplicate cold frames exist across packs.
 	coldRoot := filepath.Join(vaultDir, "_cold")
 	if _, err := os.Stat(coldRoot); err == nil {
+		unlockCold, lockErr := LockCold(vaultDir)
+		if lockErr != nil {
+			return stats, fmt.Errorf("rebuild: acquire cold lock: %w", lockErr)
+		}
+		defer unlockCold()
+		type coldCandidate struct {
+			coldRef string
+			bundle  ColdBundle
+		}
+		coldWinners := make(map[string]coldCandidate)
+		var coldOrder []string
 		err = filepath.WalkDir(coldRoot, func(path string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				return walkErr
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
 			if d.IsDir() || !strings.HasSuffix(d.Name(), ".vpack.idx") {
 				return nil
@@ -439,7 +490,11 @@ func RebuildIndex(ctx context.Context, vaultDir string, metaDB *meta.DB, searchD
 				return rErr
 			}
 			packRel = filepath.ToSlash(packRel)
-			idxRaw, rErr := os.ReadFile(path)
+			_, absIdx, sErr := resolveSafeColdPath(vaultDir, packRel)
+			if sErr != nil {
+				return fmt.Errorf("rebuild: unsafe cold index %s: %w", path, sErr)
+			}
+			idxRaw, rErr := os.ReadFile(absIdx)
 			if rErr != nil {
 				logger.Warn("rebuild: read cold index failed", "path", path, "err", rErr)
 				stats.Skipped++
@@ -459,160 +514,194 @@ func RebuildIndex(ctx context.Context, vaultDir string, metaDB *meta.DB, searchD
 					stats.Skipped++
 					continue
 				}
-				am := bundle.Meta
-				if _, existsHot := hotURLHashes[am.URLHash]; existsHot {
+				uh := strings.TrimSpace(bundle.Meta.URLHash)
+				if uh == "" {
+					logger.Warn("rebuild: skipping cold bundle with empty url_hash", "ref", coldRef)
+					stats.Skipped++
 					continue
 				}
-				siteID, ok := siteIDs[am.SiteKey]
-				if !ok {
-					mode := firstNonEmpty(am.SiteMode, "adhoc")
-					baseURL := am.SiteBaseURL
-					if baseURL == "" && am.SiteHost != "" {
-						baseURL = "https://" + am.SiteHost
-					}
-					s, err := metaDB.UpsertSite(ctx, meta.Site{
-						SiteKey: am.SiteKey,
-						Host:    am.SiteHost,
-						Title:   firstNonEmpty(am.SiteTitle, am.SiteHost, am.SiteKey),
-						BaseURL: baseURL,
-						Mode:    mode,
-					})
-					if err != nil {
-						return err
-					}
-					siteID = s.ID
-					siteIDs[am.SiteKey] = siteID
-					stats.Sites++
+				if _, existsHot := hotURLHashes[uh]; existsHot {
+					continue
 				}
-				art, err := metaDB.UpsertArticle(ctx, meta.Article{
-					ID:             am.ID,
-					ShortID:        am.ShortID,
-					SiteID:         siteID,
-					OriginalURL:    am.OriginalURL,
-					CanonicalURL:   am.CanonicalURL,
-					URLHash:        am.URLHash,
-					Title:          am.Title,
-					Author:         am.Author,
-					Excerpt:        am.Excerpt,
-					PublishedAt:    am.PublishedAt,
-					WordCount:      am.WordCount,
-					IsStarred:      am.IsStarred,
-					ReadStatus:     firstNonEmpty(am.ReadStatus, "unread"),
-					TriageStatus:   firstNonEmpty(am.TriageStatus, "normal"),
-					TriageReason:   am.TriageReason,
-					TriageSource:   am.TriageSource,
-					UserNote:       am.UserNote,
-					SiYuanBlockID:  am.SiYuanBlockID,
-					ArchiveStatus:  firstNonEmpty(am.ArchiveStatus, "archived"),
-					ArchiveDetail:  am.ArchiveDetail,
-					CaptureEngine:  am.CaptureEngine,
-					IngestSource:   firstNonEmpty(am.IngestSource, "manual"),
-					OriginStatus:   firstNonEmpty(am.OriginStatus, "unknown"),
-					StorageTier:    "cold",
-					VaultRelPath:   coldRef,
-					AdCleanEnabled: !am.AdCleanDisabled,
-					ContentSHA256:  am.ContentSHA256,
-					TotalSizeBytes: am.TotalSize,
-					WatchEnabled:   am.WatchEnabled,
-					SourceHost:     am.SourceHost,
-					IsNewOrigin:    am.IsNewOrigin,
-					FTSIndexed:     false,
-					ArchivedAt:     am.ArchivedAt,
-					CreatedAt:      am.CreatedAt,
-					UpdatedAt:      am.UpdatedAt,
-				})
-				if err != nil {
-					return err
-				}
-				if am.AdCleanDisabled {
-					if err := metaDB.SetArticleAdCleanEnabled(ctx, art.ID, false); err != nil {
-						return fmt.Errorf("rebuild cold ad_clean_disabled for %s: %w", art.ID, err)
+				cur := coldCandidate{coldRef: coldRef, bundle: bundle}
+				if prev, exists := coldWinners[uh]; exists {
+					if cur.bundle.Meta.UpdatedAt > prev.bundle.Meta.UpdatedAt {
+						logger.Warn("rebuild: replacing stale duplicate cold frame with newer candidate",
+							"url_hash", uh,
+							"skipped_ref", prev.coldRef,
+							"kept_ref", coldRef,
+						)
+						coldWinners[uh] = cur
+					} else {
+						logger.Warn("rebuild: skipping stale duplicate cold frame",
+							"url_hash", uh,
+							"skipped_ref", coldRef,
+							"kept_ref", prev.coldRef,
+						)
 					}
+					continue
 				}
-				if len(am.Tags) > 0 {
-					if err := metaDB.SetArticleTags(ctx, art.ID, am.Tags); err != nil {
-						return fmt.Errorf("rebuild cold tags for %s: %w", art.ID, err)
-					}
-				}
-				if len(am.Highlights) > 0 {
-					if err := metaDB.ReplaceArticleHighlights(ctx, art.ID, am.Highlights); err != nil {
-						return fmt.Errorf("rebuild cold highlights for %s: %w", art.ID, err)
-					}
-				}
-				for _, cname := range am.Collections {
-					cname = strings.TrimSpace(cname)
-					if cname == "" {
-						continue
-					}
-					cid, exists := collectionIDs[cname]
-					if !exists {
-						c, cErr := metaDB.EnsureCollection(ctx, cname)
-						if cErr != nil {
-							return fmt.Errorf("rebuild cold collection %q: %w", cname, cErr)
-						}
-						cid = c.ID
-						collectionIDs[cname] = cid
-						stats.Collections++
-					}
-					if err := metaDB.AddArticleToCollection(ctx, cid, art.ID); err != nil {
-						return fmt.Errorf("link cold collection %q: %w", cname, err)
-					}
-				}
-				var refs []meta.ArticleBlobRef
-				for _, be := range am.Blobs {
-					if be.SHA256 == "" {
-						continue
-					}
-					if _, seen := seenBlobs[be.SHA256]; !seen {
-						if err := metaDB.UpsertBlob(ctx, meta.Blob{
-							SHA256:    be.SHA256,
-							MimeType:  firstNonEmpty(be.MimeType, "application/octet-stream"),
-							Ext:       firstNonEmpty(be.Ext, "bin"),
-							SizeBytes: be.SizeBytes,
-							OrigBytes: be.OrigBytes,
-							Width:     be.Width,
-							Height:    be.Height,
-						}, ""); err != nil {
-							return fmt.Errorf("rebuild cold blob %s: %w", be.SHA256, err)
-						}
-						seenBlobs[be.SHA256] = struct{}{}
-						stats.Blobs++
-					}
-					refs = append(refs, meta.ArticleBlobRef{
-						ArticleID:   art.ID,
-						BlobSHA256:  be.SHA256,
-						OriginalURL: be.OriginalURL,
-					})
-				}
-				if len(refs) > 0 {
-					if err := metaDB.ReplaceArticleBlobs(ctx, art.ID, refs); err != nil {
-						return fmt.Errorf("rebuild cold article_blobs for %s: %w", art.ID, err)
-					}
-				}
-				if err := searchDB.Upsert(ctx, search.Document{
-					ArticleID: art.ID,
-					SiteHost:  am.SiteHost,
-					Title:     am.Title,
-					Author:    am.Author,
-					TagsText:  strings.Join(am.Tags, " "),
-					BodyText:  BuildSearchBodyWithHighlights(bundle.ArticleMD, am.UserNote, am.Highlights),
-				}); err != nil {
-					return fmt.Errorf("rebuild cold fts for %s: %w", art.ID, err)
-				}
-				if err := metaDB.MarkArticleFTSIndexed(ctx, art.ID); err != nil {
-					return fmt.Errorf("mark cold fts_indexed for %s: %w", art.ID, err)
-				}
-				if len(bundle.Revisions) > 0 {
-					if err := rebuildArticleRevisions(ctx, metaDB, art.ID, bundle.Revisions, seenBlobs, &stats); err != nil {
-						return err
-					}
-				}
-				stats.Articles++
+				coldOrder = append(coldOrder, uh)
+				coldWinners[uh] = cur
 			}
 			return nil
 		})
 		if err != nil {
 			return stats, err
+		}
+		for _, uh := range coldOrder {
+			if ctx.Err() != nil {
+				return stats, ctx.Err()
+			}
+			cand := coldWinners[uh]
+			coldRef := cand.coldRef
+			bundle := cand.bundle
+			am := bundle.Meta
+			siteID, ok := siteIDs[am.SiteKey]
+			if !ok {
+				mode := firstNonEmpty(am.SiteMode, "adhoc")
+				baseURL := am.SiteBaseURL
+				if baseURL == "" && am.SiteHost != "" {
+					baseURL = "https://" + am.SiteHost
+				}
+				s, err := metaDB.UpsertSite(ctx, meta.Site{
+					SiteKey: am.SiteKey,
+					Host:    am.SiteHost,
+					Title:   firstNonEmpty(am.SiteTitle, am.SiteHost, am.SiteKey),
+					BaseURL: baseURL,
+					Mode:    mode,
+				})
+				if err != nil {
+					return stats, err
+				}
+				siteID = s.ID
+				siteIDs[am.SiteKey] = siteID
+				stats.Sites++
+			}
+			art, err := metaDB.UpsertArticle(ctx, meta.Article{
+				ID:             am.ID,
+				ShortID:        am.ShortID,
+				SiteID:         siteID,
+				OriginalURL:    am.OriginalURL,
+				CanonicalURL:   am.CanonicalURL,
+				URLHash:        am.URLHash,
+				Title:          am.Title,
+				Author:         am.Author,
+				Excerpt:        am.Excerpt,
+				PublishedAt:    am.PublishedAt,
+				WordCount:      am.WordCount,
+				IsStarred:      am.IsStarred,
+				ReadStatus:     firstNonEmpty(am.ReadStatus, "unread"),
+				TriageStatus:   firstNonEmpty(am.TriageStatus, "normal"),
+				TriageReason:   am.TriageReason,
+				TriageSource:   am.TriageSource,
+				UserNote:       am.UserNote,
+				SiYuanBlockID:  am.SiYuanBlockID,
+				ArchiveStatus:  firstNonEmpty(am.ArchiveStatus, "archived"),
+				ArchiveDetail:  am.ArchiveDetail,
+				CaptureEngine:  am.CaptureEngine,
+				IngestSource:   firstNonEmpty(am.IngestSource, "manual"),
+				OriginStatus:   firstNonEmpty(am.OriginStatus, "unknown"),
+				StorageTier:    "cold",
+				VaultRelPath:   coldRef,
+				AdCleanEnabled: !am.AdCleanDisabled,
+				ContentSHA256:  am.ContentSHA256,
+				TotalSizeBytes: am.TotalSize,
+				WatchEnabled:   am.WatchEnabled,
+				SourceHost:     am.SourceHost,
+				IsNewOrigin:    am.IsNewOrigin,
+				FTSIndexed:     false,
+				ArchivedAt:     am.ArchivedAt,
+				CreatedAt:      am.CreatedAt,
+				UpdatedAt:      am.UpdatedAt,
+			})
+			if err != nil {
+				return stats, err
+			}
+			if am.AdCleanDisabled {
+				if err := metaDB.SetArticleAdCleanEnabled(ctx, art.ID, false); err != nil {
+					return stats, fmt.Errorf("rebuild cold ad_clean_disabled for %s: %w", art.ID, err)
+				}
+			}
+			if len(am.Tags) > 0 {
+				if err := metaDB.SetArticleTags(ctx, art.ID, am.Tags); err != nil {
+					return stats, fmt.Errorf("rebuild cold tags for %s: %w", art.ID, err)
+				}
+			}
+			if len(am.Highlights) > 0 {
+				if err := metaDB.ReplaceArticleHighlights(ctx, art.ID, am.Highlights); err != nil {
+					return stats, fmt.Errorf("rebuild cold highlights for %s: %w", art.ID, err)
+				}
+			}
+			for _, cname := range am.Collections {
+				cname = strings.TrimSpace(cname)
+				if cname == "" {
+					continue
+				}
+				cid, exists := collectionIDs[cname]
+				if !exists {
+					c, cErr := metaDB.EnsureCollection(ctx, cname)
+					if cErr != nil {
+						return stats, fmt.Errorf("rebuild cold collection %q: %w", cname, cErr)
+					}
+					cid = c.ID
+					collectionIDs[cname] = cid
+					stats.Collections++
+				}
+				if err := metaDB.AddArticleToCollection(ctx, cid, art.ID); err != nil {
+					return stats, fmt.Errorf("link cold collection %q: %w", cname, err)
+				}
+			}
+			var refs []meta.ArticleBlobRef
+			for _, be := range am.Blobs {
+				if be.SHA256 == "" {
+					continue
+				}
+				if _, seen := seenBlobs[be.SHA256]; !seen {
+					if err := metaDB.UpsertBlob(ctx, meta.Blob{
+						SHA256:    be.SHA256,
+						MimeType:  firstNonEmpty(be.MimeType, "application/octet-stream"),
+						Ext:       firstNonEmpty(be.Ext, "bin"),
+						SizeBytes: be.SizeBytes,
+						OrigBytes: be.OrigBytes,
+						Width:     be.Width,
+						Height:    be.Height,
+					}, ""); err != nil {
+						return stats, fmt.Errorf("rebuild cold blob %s: %w", be.SHA256, err)
+					}
+					seenBlobs[be.SHA256] = struct{}{}
+					stats.Blobs++
+				}
+				refs = append(refs, meta.ArticleBlobRef{
+					ArticleID:   art.ID,
+					BlobSHA256:  be.SHA256,
+					OriginalURL: be.OriginalURL,
+				})
+			}
+			if len(refs) > 0 {
+				if err := metaDB.ReplaceArticleBlobs(ctx, art.ID, refs); err != nil {
+					return stats, fmt.Errorf("rebuild cold article_blobs for %s: %w", art.ID, err)
+				}
+			}
+			if err := searchDB.Upsert(ctx, search.Document{
+				ArticleID: art.ID,
+				SiteHost:  am.SiteHost,
+				Title:     am.Title,
+				Author:    am.Author,
+				TagsText:  strings.Join(am.Tags, " "),
+				BodyText:  BuildSearchBodyWithHighlights(bundle.ArticleMD, am.UserNote, am.Highlights),
+			}); err != nil {
+				return stats, fmt.Errorf("rebuild cold fts for %s: %w", art.ID, err)
+			}
+			if err := metaDB.MarkArticleFTSIndexed(ctx, art.ID); err != nil {
+				return stats, fmt.Errorf("mark cold fts_indexed for %s: %w", art.ID, err)
+			}
+			if len(bundle.Revisions) > 0 {
+				if err := rebuildArticleRevisions(ctx, metaDB, art.ID, bundle.Revisions, seenBlobs, &stats); err != nil {
+					return stats, err
+				}
+			}
+			stats.Articles++
 		}
 	}
 
@@ -687,7 +776,7 @@ func BuildSearchBody(md, userNote string) string {
 // inline highlight notes so all personal annotations participate in FTS5 full-text search.
 func BuildSearchBodyWithHighlights(md, userNote string, highlights []meta.ArticleHighlight) string {
 	parts := make([]string, 0, 2+len(highlights))
-	if body := strings.TrimSpace(StripFrontmatter(md)); body != "" {
+	if body := strings.TrimSpace(StripSystemMarkersForSearch(StripFrontmatter(md))); body != "" {
 		parts = append(parts, body)
 	}
 	if note := strings.TrimSpace(userNote); note != "" {

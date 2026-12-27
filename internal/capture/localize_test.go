@@ -155,8 +155,8 @@ func TestLocalizeExternalImagesMixedAndRecovery(t *testing.T) {
 	if res1.TotalExternal != 4 || res1.LocalizedCount != 2 || res1.FailedCount != 2 {
 		t.Fatalf("unexpected first localize counts: %+v", res1)
 	}
-	if res1.Article.ArchiveStatus != "partial" || !strings.Contains(res1.Article.ArchiveDetail, "2 / 共 4") {
-		t.Fatalf("expected partial with 2/4 remaining, got status=%q detail=%q", res1.Article.ArchiveStatus, res1.Article.ArchiveDetail)
+	if res1.Article.ArchiveStatus != "partial" || !strings.Contains(res1.Article.ArchiveDetail, "仍有 2 张配图未离线保存") {
+		t.Fatalf("expected partial with 2 remaining, got status=%q detail=%q", res1.Article.ArchiveStatus, res1.Article.ArchiveDetail)
 	}
 	if res1.Article.RevisionCount != 0 {
 		t.Fatalf("localizing images must not create redundant revision snapshots, got %d", res1.Article.RevisionCount)

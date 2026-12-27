@@ -546,7 +546,7 @@ func (h *Handler) SiteFavicon(w http.ResponseWriter, r *http.Request) {
 	http.ServeFile(w, r, abs)
 }
 
-// RecaptureArticle handles POST /api/v1/articles/{id}/recapture (?engine=static|browser).
+// RecaptureArticle handles POST /api/v1/articles/{id}/recapture (?engine=static|browser&force=1).
 func (h *Handler) RecaptureArticle(w http.ResponseWriter, r *http.Request) {
 	art, err := h.metaDB.GetArticle(r.Context(), r.PathValue("id"))
 	if errors.Is(err, meta.ErrNotFound) {
@@ -557,11 +557,45 @@ func (h *Handler) RecaptureArticle(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to load article")
 		return
 	}
+	engine := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("engine")))
+	rawForce := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("force")))
+	force := rawForce == "1" || rawForce == "true"
+	if r.Body != nil && r.ContentLength != 0 {
+		var body struct {
+			Engine string `json:"engine"`
+			Force  bool   `json:"force"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
+		if engine == "" && strings.TrimSpace(body.Engine) != "" {
+			engine = strings.ToLower(strings.TrimSpace(body.Engine))
+		}
+		if body.Force {
+			force = true
+		}
+	}
 	jobType := "capture_static"
-	if strings.EqualFold(r.URL.Query().Get("engine"), "browser") {
+	if engine == "browser" {
+		if h.pipeline == nil || !h.pipeline.RendererEnabled() {
+			writeError(w, http.StatusBadRequest, "浏览器渲染服务未启用")
+			return
+		}
 		jobType = "capture_browser"
 	}
-	job, err := h.scheduler.Enqueue(r.Context(), jobType, art.CanonicalURL, art.SiteID, art.ID, queue.PriorityManual)
+	if h.scheduler == nil {
+		writeError(w, http.StatusServiceUnavailable, "scheduler unavailable")
+		return
+	}
+	targetURL := strings.TrimSpace(art.CanonicalURL)
+	if targetURL == "" {
+		targetURL = strings.TrimSpace(art.OriginalURL)
+	}
+	job, err := h.scheduler.EnqueueWithOptions(
+		r.Context(), jobType, targetURL, art.SiteID, art.ID, queue.PriorityManual,
+		queue.EnqueueOptions{ForceOverwrite: force},
+	)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to enqueue recapture")
 		return
@@ -570,6 +604,29 @@ func (h *Handler) RecaptureArticle(w http.ResponseWriter, r *http.Request) {
 		h.runner.NotifyManualJob()
 	}
 	writeJSON(w, http.StatusAccepted, job)
+}
+
+// DismissArticleWarning handles POST /api/v1/articles/{id}/dismiss-warning.
+func (h *Handler) DismissArticleWarning(w http.ResponseWriter, r *http.Request) {
+	art, err := h.metaDB.GetArticle(r.Context(), r.PathValue("id"))
+	if errors.Is(err, meta.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "article not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load article")
+		return
+	}
+	if err := h.metaDB.ClearArticleGuardWarning(r.Context(), art.ID); err != nil {
+		if errors.Is(err, meta.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "article not found")
+			return
+		}
+		h.logger.Error("dismiss article guard warning failed", "article_id", art.ID, "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to dismiss warning")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 // LocalizeArticleImages handles POST /api/v1/articles/{id}/localize-images.
@@ -618,7 +675,13 @@ func (h *Handler) CheckArticleOrigin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if updated, gErr := h.metaDB.GetArticle(r.Context(), art.ID); gErr == nil {
-		_ = vault.SyncArticleMeta(h.vaultDir, updated)
+		if !vault.IsColdPath(updated.VaultRelPath) && updated.StorageTier != "cold" {
+			if syncErr := vault.SyncArticleMeta(h.vaultDir, updated); syncErr != nil {
+				h.logger.Warn("sync meta.json after api check-origin failed", "article_id", art.ID, "err", syncErr)
+			}
+		}
+	} else {
+		h.logger.Warn("reload article after api check-origin failed", "article_id", art.ID, "err", gErr)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"article_id":    art.ID,
@@ -794,6 +857,10 @@ func (h *Handler) ListArticles(w http.ResponseWriter, r *http.Request) {
 	if q.Get("needs_manual") == "1" {
 		f.NeedsManual = true
 	}
+	switch strings.ToLower(strings.TrimSpace(q.Get("issue"))) {
+	case "all", "needs_manual", "partial":
+		f.IssueScope = strings.ToLower(strings.TrimSpace(q.Get("issue")))
+	}
 	if lim, err := strconv.Atoi(q.Get("limit")); err == nil && lim > 0 {
 		f.Limit = lim
 	}
@@ -887,7 +954,8 @@ func (h *Handler) UpdateArticle(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed updating article")
 		return
 	}
-	if err := vault.SyncArticleMeta(h.vaultDir, updated); err != nil {
+	updated, err = vault.SyncArticleMetaWithDB(r.Context(), h.vaultDir, h.metaDB, updated)
+	if err != nil {
 		h.logger.Error("sync article meta.json failed", "article_id", id, "err", err)
 		writeError(w, http.StatusInternalServerError, "updated database but failed syncing meta.json")
 		return
@@ -952,18 +1020,18 @@ func (h *Handler) CreateArticleHighlight(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusInternalServerError, "failed creating highlight")
 		return
 	}
-	h.notifyFTS()
 	updated, gErr := h.metaDB.GetArticle(r.Context(), hl.ArticleID)
 	if gErr != nil {
 		h.logger.Error("create highlight: reload article failed", "article_id", hl.ArticleID, "err", gErr)
 		writeError(w, http.StatusInternalServerError, "created highlight but failed reloading article")
 		return
 	}
-	if sErr := vault.SyncArticleMeta(h.vaultDir, updated); sErr != nil {
+	if _, sErr := vault.SyncArticleMetaWithDB(r.Context(), h.vaultDir, h.metaDB, updated); sErr != nil {
 		h.logger.Error("create highlight: sync meta.json failed", "article_id", hl.ArticleID, "err", sErr)
 		writeError(w, http.StatusInternalServerError, "created highlight in database but failed syncing meta.json")
 		return
 	}
+	h.notifyFTS()
 	h.logger.Info("article highlight created", "article_id", hl.ArticleID, "highlight_id", hl.ID, "color", hl.Color)
 	writeJSON(w, http.StatusCreated, hl)
 }
@@ -997,18 +1065,18 @@ func (h *Handler) UpdateArticleHighlight(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusInternalServerError, "failed updating highlight")
 		return
 	}
-	h.notifyFTS()
 	updated, gErr := h.metaDB.GetArticle(r.Context(), hl.ArticleID)
 	if gErr != nil {
 		h.logger.Error("update highlight: reload article failed", "article_id", hl.ArticleID, "err", gErr)
 		writeError(w, http.StatusInternalServerError, "updated highlight but failed reloading article")
 		return
 	}
-	if sErr := vault.SyncArticleMeta(h.vaultDir, updated); sErr != nil {
+	if _, sErr := vault.SyncArticleMetaWithDB(r.Context(), h.vaultDir, h.metaDB, updated); sErr != nil {
 		h.logger.Error("update highlight: sync meta.json failed", "article_id", hl.ArticleID, "err", sErr)
 		writeError(w, http.StatusInternalServerError, "updated highlight in database but failed syncing meta.json")
 		return
 	}
+	h.notifyFTS()
 	writeJSON(w, http.StatusOK, hl)
 }
 
@@ -1024,26 +1092,57 @@ func (h *Handler) DeleteArticleHighlight(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusInternalServerError, "failed deleting highlight")
 		return
 	}
-	h.notifyFTS()
 	updated, gErr := h.metaDB.GetArticle(r.Context(), id)
 	if gErr != nil {
 		h.logger.Error("delete highlight: reload article failed", "article_id", id, "err", gErr)
 		writeError(w, http.StatusInternalServerError, "deleted highlight but failed reloading article")
 		return
 	}
-	if sErr := vault.SyncArticleMeta(h.vaultDir, updated); sErr != nil {
+	if _, sErr := vault.SyncArticleMetaWithDB(r.Context(), h.vaultDir, h.metaDB, updated); sErr != nil {
 		h.logger.Error("delete highlight: sync meta.json failed", "article_id", updated.ID, "err", sErr)
 		writeError(w, http.StatusInternalServerError, "deleted highlight in database but failed syncing meta.json")
 		return
 	}
+	h.notifyFTS()
 	h.logger.Info("article highlight deleted", "article_id", updated.ID, "highlight_id", hlID)
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// DeleteArticle handles DELETE /api/v1/articles/{id}, removing DB row, FTS entry, and hot vault directory.
+// DeleteArticle handles DELETE /api/v1/articles/{id}, removing DB row, FTS entry, and hot/cold vault storage.
 func (h *Handler) DeleteArticle(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	art, err := h.metaDB.DeleteArticle(r.Context(), id)
+	preArt, err := h.metaDB.GetArticle(r.Context(), id)
+	if errors.Is(err, meta.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "article not found")
+		return
+	}
+	if err != nil {
+		h.logger.Error("load article before delete failed", "article_id", id, "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to load article")
+		return
+	}
+	unlock := vault.LockArticle(h.vaultDir, preArt.URLHash)
+	defer unlock()
+
+	latest, err := h.metaDB.GetArticle(r.Context(), preArt.ID)
+	if errors.Is(err, meta.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "article not found")
+		return
+	}
+	if err != nil {
+		h.logger.Error("reload article before delete failed", "article_id", preArt.ID, "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to load article")
+		return
+	}
+	if vault.IsColdPath(latest.VaultRelPath) {
+		if vErr := vault.ValidateColdIndexReadable(h.vaultDir, latest.VaultRelPath); vErr != nil {
+			h.logger.Error("validate cold index before delete failed", "article_id", latest.ID, "path", latest.VaultRelPath, "err", vErr)
+			writeError(w, http.StatusInternalServerError, "cold archive index unreadable")
+			return
+		}
+	}
+
+	art, err := h.metaDB.DeleteArticle(r.Context(), latest.ID)
 	if errors.Is(err, meta.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "article not found")
 		return
@@ -1057,8 +1156,10 @@ func (h *Handler) DeleteArticle(w http.ResponseWriter, r *http.Request) {
 			h.logger.Warn("delete fts entry failed", "article_id", art.ID, "err", delErr)
 		}
 	}
-	if delErr := vault.DeleteArticleDir(h.vaultDir, art.VaultRelPath); delErr != nil {
-		h.logger.Warn("delete vault article dir failed", "article_id", art.ID, "path", art.VaultRelPath, "err", delErr)
+	if delErr := vault.DeleteArticleStorage(h.vaultDir, art); delErr != nil {
+		h.logger.Error("delete vault article storage failed", "article_id", art.ID, "path", art.VaultRelPath, "err", delErr)
+		writeError(w, http.StatusInternalServerError, "deleted database row but failed cleaning vault storage")
+		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -1872,7 +1973,7 @@ func (h *Handler) syncArticlesMetaByIDs(ctx context.Context, ids []string) {
 			h.logger.Warn("load article for meta sync failed", "article_id", id, "err", err)
 			continue
 		}
-		if err := vault.SyncArticleMeta(h.vaultDir, art); err != nil {
+		if _, err := vault.SyncArticleMetaWithDB(ctx, h.vaultDir, h.metaDB, art); err != nil {
 			h.logger.Warn("sync article meta.json failed", "article_id", id, "err", err)
 		}
 	}
@@ -2346,8 +2447,11 @@ func (h *Handler) BatchArticles(w http.ResponseWriter, r *http.Request) {
 	}
 
 	action := strings.ToLower(strings.TrimSpace(req.Action))
+	isQueueAction := false
 	switch action {
 	case "star", "unstar", "triage_low", "triage_normal", "add_tags", "remove_tags", "add_collection", "remove_collection", "delete":
+	case "recapture_static", "recapture_browser", "localize_images", "check_origin":
+		isQueueAction = true
 	default:
 		writeError(w, http.StatusBadRequest, "unsupported batch action")
 		return
@@ -2398,6 +2502,134 @@ func (h *Handler) BatchArticles(w http.ResponseWriter, r *http.Request) {
 
 	colID := strings.TrimSpace(req.CollectionID)
 	ctx := r.Context()
+
+	if isQueueAction {
+		if h.scheduler == nil {
+			writeError(w, http.StatusServiceUnavailable, "scheduler unavailable")
+			return
+		}
+		if action == "recapture_browser" && (h.pipeline == nil || !h.pipeline.RendererEnabled()) {
+			writeError(w, http.StatusBadRequest, "未启用浏览器渲染服务，无法执行浏览器模式重抓")
+			return
+		}
+		failedCount := 0
+		skippedCount := 0
+		succeededIDs := make([]string, 0, len(ids))
+		errMsgs := make([]string, 0)
+		items := make([]queue.EnqueueItem, 0, len(ids))
+		uniqueTargetKeys := make(map[string]struct{}, len(ids))
+
+		recordErr := func(articleID, publicReason string, err error) {
+			failedCount++
+			h.logger.Warn("batch queue action failed", "action", action, "article_id", articleID, "reason", publicReason, "err", err)
+			if len(errMsgs) < maxBatchErrors {
+				errMsgs = append(errMsgs, fmt.Sprintf("%s: %s", articleID, publicReason))
+			}
+		}
+
+		for _, id := range ids {
+			art, err := h.metaDB.GetArticle(ctx, id)
+			if err != nil {
+				reason := "failed to load article"
+				if errors.Is(err, meta.ErrNotFound) {
+					reason = "article not found"
+				}
+				recordErr(id, reason, err)
+				continue
+			}
+			if action == "localize_images" && strings.TrimSpace(art.VaultRelPath) == "" {
+				skippedCount++
+				if len(errMsgs) < maxBatchErrors {
+					errMsgs = append(errMsgs, fmt.Sprintf("%s: no offline vault path", id))
+				}
+				continue
+			}
+			var jobType, targetURL string
+			priority := queue.PriorityBatchRemediation
+			switch action {
+			case "recapture_static":
+				jobType = "capture_static"
+				targetURL = strings.TrimSpace(art.CanonicalURL)
+				if targetURL == "" {
+					targetURL = strings.TrimSpace(art.OriginalURL)
+				}
+			case "recapture_browser":
+				jobType = "capture_browser"
+				targetURL = strings.TrimSpace(art.CanonicalURL)
+				if targetURL == "" {
+					targetURL = strings.TrimSpace(art.OriginalURL)
+				}
+			case "localize_images":
+				jobType = "localize_images"
+				targetURL = strings.TrimSpace(art.CanonicalURL)
+				if targetURL == "" {
+					targetURL = strings.TrimSpace(art.OriginalURL)
+				}
+			case "check_origin":
+				jobType = "check_origin"
+				priority = queue.PriorityOriginCheck
+				targetURL = strings.TrimSpace(art.OriginalURL)
+				if targetURL == "" {
+					targetURL = strings.TrimSpace(art.CanonicalURL)
+				}
+			}
+			if targetURL == "" {
+				skippedCount++
+				if len(errMsgs) < maxBatchErrors {
+					errMsgs = append(errMsgs, fmt.Sprintf("%s: missing target url", id))
+				}
+				continue
+			}
+			key := jobType + "\x00" + targetURL
+			uniqueTargetKeys[key] = struct{}{}
+			items = append(items, queue.EnqueueItem{
+				JobType:   jobType,
+				TargetURL: targetURL,
+				SiteID:    art.SiteID,
+				ArticleID: art.ID,
+				Priority:  priority,
+			})
+			succeededIDs = append(succeededIDs, art.ID)
+		}
+
+		enqueued := 0
+		if len(items) > 0 {
+			var err error
+			enqueued, err = h.scheduler.EnqueueBatch(ctx, items)
+			if err != nil {
+				h.logger.Error("batch queue enqueue failed", "action", action, "err", err)
+				writeError(w, http.StatusInternalServerError, "failed to enqueue batch jobs")
+				return
+			}
+		}
+		alreadyQueued := len(uniqueTargetKeys) - enqueued
+		if alreadyQueued < 0 {
+			alreadyQueued = 0
+		}
+		if enqueued > 0 && h.runner != nil {
+			h.runner.NotifyAllJobs()
+		}
+		h.logger.Info("batch queue action processed",
+			"action", action,
+			"requested", len(ids),
+			"enqueued", enqueued,
+			"already_queued", alreadyQueued,
+			"skipped", skippedCount,
+			"failed", failedCount,
+		)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"action":         action,
+			"updated":        len(succeededIDs),
+			"failed":         failedCount,
+			"succeeded_ids":  succeededIDs,
+			"errors":         errMsgs,
+			"enqueued":       enqueued,
+			"already_queued": alreadyQueued,
+			"skipped":        skippedCount,
+		})
+		return
+	}
+
 	if action == "add_collection" || action == "remove_collection" {
 		if colID == "" {
 			writeError(w, http.StatusBadRequest, "collection_id is required for collection actions")
@@ -2446,7 +2678,7 @@ func (h *Handler) BatchArticles(w http.ResponseWriter, r *http.Request) {
 				recordErr(id, classifyDBErr("failed to update article", err), err)
 				continue
 			}
-			if err := vault.SyncArticleMeta(h.vaultDir, updated); err != nil {
+			if _, err := vault.SyncArticleMetaWithDB(ctx, h.vaultDir, h.metaDB, updated); err != nil {
 				recordErr(id, "updated database but failed syncing meta.json", err)
 				continue
 			}
@@ -2467,7 +2699,7 @@ func (h *Handler) BatchArticles(w http.ResponseWriter, r *http.Request) {
 				recordErr(id, classifyDBErr("failed to update article", err), err)
 				continue
 			}
-			if err := vault.SyncArticleMeta(h.vaultDir, updated); err != nil {
+			if _, err := vault.SyncArticleMetaWithDB(ctx, h.vaultDir, h.metaDB, updated); err != nil {
 				recordErr(id, "updated database but failed syncing meta.json", err)
 				continue
 			}
@@ -2488,7 +2720,7 @@ func (h *Handler) BatchArticles(w http.ResponseWriter, r *http.Request) {
 			}
 			// Mark FTS dirty as soon as the database commit succeeds even if meta.json sync fails.
 			ftsDirty = true
-			if err := vault.SyncArticleMeta(h.vaultDir, updated); err != nil {
+			if _, err := vault.SyncArticleMetaWithDB(ctx, h.vaultDir, h.metaDB, updated); err != nil {
 				recordErr(id, "updated database but failed syncing meta.json", err)
 				continue
 			}
@@ -2507,7 +2739,7 @@ func (h *Handler) BatchArticles(w http.ResponseWriter, r *http.Request) {
 				recordErr(id, classifyDBErr("failed to update collections", err), err)
 				continue
 			}
-			if err := vault.SyncArticleMeta(h.vaultDir, updated); err != nil {
+			if _, err := vault.SyncArticleMetaWithDB(ctx, h.vaultDir, h.metaDB, updated); err != nil {
 				recordErr(id, "updated database but failed syncing meta.json", err)
 				continue
 			}
@@ -2515,8 +2747,28 @@ func (h *Handler) BatchArticles(w http.ResponseWriter, r *http.Request) {
 			updatedCount++
 
 		case "delete":
-			art, err := h.metaDB.DeleteArticle(ctx, id)
+			preArt, err := h.metaDB.GetArticle(ctx, id)
 			if err != nil {
+				recordErr(id, classifyDBErr("failed to delete article", err), err)
+				continue
+			}
+			unlock := vault.LockArticle(h.vaultDir, preArt.URLHash)
+			latest, gErr := h.metaDB.GetArticle(ctx, preArt.ID)
+			if gErr != nil {
+				unlock()
+				recordErr(id, classifyDBErr("failed to delete article", gErr), gErr)
+				continue
+			}
+			if vault.IsColdPath(latest.VaultRelPath) {
+				if vErr := vault.ValidateColdIndexReadable(h.vaultDir, latest.VaultRelPath); vErr != nil {
+					unlock()
+					recordErr(id, "cold archive index unreadable", vErr)
+					continue
+				}
+			}
+			art, err := h.metaDB.DeleteArticle(ctx, latest.ID)
+			if err != nil {
+				unlock()
 				recordErr(id, classifyDBErr("failed to delete article", err), err)
 				continue
 			}
@@ -2525,9 +2777,12 @@ func (h *Handler) BatchArticles(w http.ResponseWriter, r *http.Request) {
 					h.logger.Warn("batch delete fts entry failed", "article_id", art.ID, "err", delErr)
 				}
 			}
-			if delErr := vault.DeleteArticleDir(h.vaultDir, art.VaultRelPath); delErr != nil {
-				h.logger.Warn("batch delete vault article dir failed", "article_id", art.ID, "path", art.VaultRelPath, "err", delErr)
+			if delErr := vault.DeleteArticleStorage(h.vaultDir, art); delErr != nil {
+				unlock()
+				recordErr(id, "deleted database row but failed cleaning vault storage", delErr)
+				continue
 			}
+			unlock()
 			succeededIDs = append(succeededIDs, id)
 			updatedCount++
 		}
@@ -2577,6 +2832,15 @@ func (h *Handler) UpdateCollection(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	oldCol, err := h.metaDB.GetCollection(r.Context(), id)
+	if errors.Is(err, meta.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "collection not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load collection")
+		return
+	}
 	c, err := h.metaDB.UpdateCollection(r.Context(), id, req.Name, req.Description, req.SortOrder)
 	if errors.Is(err, meta.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "collection not found")
@@ -2586,12 +2850,26 @@ func (h *Handler) UpdateCollection(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// Only synchronize article meta.json when the collection name actually changes (meta.json stores names only).
+	if oldCol.Name != c.Name {
+		if ids, lErr := h.metaDB.ListCollectionArticleIDs(r.Context(), c.ID); lErr != nil {
+			h.logger.Warn("list collection article ids after rename failed", "collection_id", c.ID, "err", lErr)
+		} else {
+			h.syncArticlesMetaByIDs(r.Context(), ids)
+		}
+	}
 	writeJSON(w, http.StatusOK, c)
 }
 
 // DeleteCollection handles DELETE /api/v1/collections/{id}.
 func (h *Handler) DeleteCollection(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	affectedIDs, lErr := h.metaDB.ListCollectionArticleIDs(r.Context(), id)
+	if lErr != nil {
+		h.logger.Error("list collection article ids before delete failed", "collection_id", id, "err", lErr)
+		writeError(w, http.StatusInternalServerError, "failed to load collection members")
+		return
+	}
 	if err := h.metaDB.DeleteCollection(r.Context(), id); errors.Is(err, meta.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "collection not found")
 		return
@@ -2599,6 +2877,7 @@ func (h *Handler) DeleteCollection(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to delete collection")
 		return
 	}
+	h.syncArticlesMetaByIDs(r.Context(), affectedIDs)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -2611,7 +2890,7 @@ func (h *Handler) AddArticleToCollection(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if art, err := h.metaDB.GetArticle(r.Context(), aid); err == nil {
-		if syncErr := vault.SyncArticleMeta(h.vaultDir, art); syncErr != nil {
+		if _, syncErr := vault.SyncArticleMetaWithDB(r.Context(), h.vaultDir, h.metaDB, art); syncErr != nil {
 			h.logger.Warn("sync meta.json after collection add failed", "article_id", aid, "err", syncErr)
 		}
 	}
@@ -2627,7 +2906,7 @@ func (h *Handler) RemoveArticleFromCollection(w http.ResponseWriter, r *http.Req
 		return
 	}
 	if art, err := h.metaDB.GetArticle(r.Context(), aid); err == nil {
-		if syncErr := vault.SyncArticleMeta(h.vaultDir, art); syncErr != nil {
+		if _, syncErr := vault.SyncArticleMetaWithDB(r.Context(), h.vaultDir, h.metaDB, art); syncErr != nil {
 			h.logger.Warn("sync meta.json after collection remove failed", "article_id", aid, "err", syncErr)
 		}
 	}

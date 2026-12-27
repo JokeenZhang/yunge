@@ -96,7 +96,7 @@
         <tr>
           <td class="muted">#{{.ID}}</td>
           <td>{{index $.UserNames .UserID}}</td>
-          <td>{{jobTypeLabel .JobType}}</td>
+          <td>{{jobTypeLabel .JobType}}{{if .ForceOverwrite}} <span class="badge badge-warn">强制覆写</span>{{end}}</td>
           <td style="max-width:340px; word-break:break-all; font-size:12px;">{{redactURL .TargetURL}}</td>
           <td><span class="badge {{jobStatusBadge .Status}}">{{jobStatusLabel .Status}}</span></td>
           <td class="muted">{{.Attempt}}/{{.MaxAttempts}}</td>

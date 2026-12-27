@@ -299,8 +299,8 @@ func TestDeleteArticleDirSafety(t *testing.T) {
 	if err := DeleteArticleDir(vaultDir, ""); err != nil {
 		t.Fatalf("expected empty path no-op, got %v", err)
 	}
-	if err := DeleteArticleDir(vaultDir, "cold:2025/pack.vpack#0:10"); err != nil {
-		t.Fatalf("expected cold path no-op, got %v", err)
+	if err := DeleteArticleDir(vaultDir, "cold:2025/pack.vpack#0:10"); err == nil {
+		t.Fatalf("expected invalid cold path rejected")
 	}
 
 	// Refuse symlink article target pointing outside vault root.

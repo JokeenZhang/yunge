@@ -63,6 +63,12 @@
 <p class="muted" style="margin:0 0 12px; font-size:13px;">
   这里收纳被规则或手动标记为「不重要」的商单推广、关于我们/自我介绍等低阅读价值文章，默认不出现在常规视图中；点击「↩」或星标即可恢复并锁定为正常文章。
 </p>
+{{else if eq .ActiveView "needs_manual"}}
+<div class="activity-subtabs" role="navigation" aria-label="待处理异常筛选">
+  <a class="filter-pill {{if eq .IssueFilter "all"}}active{{end}}" href="{{.IssueAllURL}}"><span>全部待处理</span><span class="nav-count">{{.IssueCounts.All}}</span></a>
+  <a class="filter-pill {{if eq .IssueFilter "needs_manual"}}active{{end}}" href="{{.IssueNeedsManualURL}}"><span>抓取异常</span><span class="nav-count">{{.IssueCounts.NeedsManual}}</span></a>
+  <a class="filter-pill {{if eq .IssueFilter "partial"}}active{{end}}" href="{{.IssuePartialURL}}"><span>部分缺图</span><span class="nav-count">{{.IssueCounts.Partial}}</span></a>
+</div>
 {{else if eq .ActiveView "recent_activity"}}
 <div class="activity-subtabs" role="navigation" aria-label="近期动态筛选">
   <a class="filter-pill {{if eq .ActivityMode "7d"}}active{{end}}" href="{{.Activity7dURL}}">近 7 天动态</a>
@@ -153,7 +159,7 @@
 </div>
 {{else}}
 <div class="card empty-state">
-  {{if .SearchQ}}未找到与「{{.SearchQ}}」匹配的文章。{{else if eq .ActiveView "recent_activity"}}当前时间窗口或筛选下暂无动态记录，可切换上方子标签查看。{{else}}暂无匹配文章，点击左侧「+ 剪藏」或按 <kbd>n</kbd> 粘贴链接开始归档。{{end}}
+  {{if .SearchQ}}未找到与「{{.SearchQ}}」匹配的文章。{{else if eq .ActiveView "needs_manual"}}{{if eq .IssueFilter "partial"}}当前没有部分缺图文章，离线配图均已完整保存。{{else if eq .IssueFilter "needs_manual"}}当前没有抓取异常文章。{{else}}暂无待处理异常文章，归档状态良好。{{end}}{{else if eq .ActiveView "recent_activity"}}当前时间窗口或筛选下暂无动态记录，可切换上方子标签查看。{{else}}暂无匹配文章，点击左侧「+ 剪藏」或按 <kbd>n</kbd> 粘贴链接开始归档。{{end}}
 </div>
 {{end}}
 
@@ -180,6 +186,7 @@
   {{if gt .TotalPages 1}}
   <form method="get" action="/" class="page-jump">
     {{if .ActiveView}}<input type="hidden" name="view" value="{{.ActiveView}}">{{end}}
+    {{if and (eq .ActiveView "needs_manual") .IssueFilter}}<input type="hidden" name="issue" value="{{.IssueFilter}}">{{end}}
     {{if and (eq .ActiveView "recent_activity") .ActivityMode}}<input type="hidden" name="activity" value="{{.ActivityMode}}">{{end}}
     {{if .SiteID}}<input type="hidden" name="site_id" value="{{.SiteID}}">{{end}}
     {{if .CollectionID}}<input type="hidden" name="collection_id" value="{{.CollectionID}}">{{end}}

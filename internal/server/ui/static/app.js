@@ -295,6 +295,7 @@
     }
     if (!btn.classList.contains("is-loading")) {
       btn.dataset.origText = btn.textContent;
+      btn._yungeOrigNodes = Array.from(btn.childNodes);
     }
     btn.disabled = true;
     btn.classList.add("is-loading");
@@ -316,9 +317,15 @@
     btn.classList.remove("is-loading");
     if (nextText !== undefined) {
       btn.textContent = nextText;
+    } else if (Array.isArray(btn._yungeOrigNodes)) {
+      btn.textContent = "";
+      btn._yungeOrigNodes.forEach(function (node) {
+        btn.appendChild(node);
+      });
     } else if (btn.dataset.origText !== undefined) {
       btn.textContent = btn.dataset.origText;
     }
+    delete btn._yungeOrigNodes;
     delete btn.dataset.origText;
   }
 
@@ -949,12 +956,213 @@
     });
     if (window.history && window.history.replaceState && location.search) {
       var params = new URLSearchParams(location.search);
-      if (params.has("msg") || params.has("err")) {
+      if (params.has("msg") || params.has("err") || params.has("recapture_site")) {
         params.delete("msg");
         params.delete("err");
+        params.delete("recapture_site");
         var next = location.pathname + (params.toString() ? "?" + params.toString() : "") + location.hash;
         window.history.replaceState(null, "", next);
       }
+    }
+    document.querySelectorAll(".js-dismiss-managed-banner").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var box = btn.closest("[data-flash-managed]");
+        if (box) box.remove();
+      });
+    });
+  }
+
+  function bumpSidebarJobCount(delta) {
+    if (!delta || delta <= 0) return;
+    var badge = document.getElementById("sidebar-job-count");
+    if (badge) {
+      var cur = parseInt((badge.textContent || "0").trim(), 10);
+      if (!Number.isFinite(cur) || cur < 0) cur = 0;
+      badge.textContent = String(cur + delta);
+    }
+    ensureQueuePolling();
+  }
+
+  function setupManageRecaptureBanner() {
+    document.querySelectorAll(".manage-recapture-form").forEach(function (form) {
+      form.addEventListener("submit", function (ev) {
+        var btn = form.querySelector(".js-site-recapture-btn");
+        if (!btn) return;
+        ev.preventDefault();
+        var runSubmit = function () {
+          setButtonLoading(btn, "入队中…");
+          var fd = new FormData(form);
+          fetch(form.action, {
+            method: "POST",
+            credentials: "same-origin",
+            headers: {
+              "Accept": "application/json",
+              "X-Requested-With": "fetch",
+              "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8"
+            },
+            body: new URLSearchParams(fd).toString()
+          })
+            .then(function (r) {
+              return r.json().then(function (data) { return { ok: r.ok, status: r.status, data: data }; });
+            })
+            .then(function (res) {
+              if (!res.ok || !res.data || res.data.ok === false) {
+                showToast((res.data && res.data.error) || ("重抓入队失败（HTTP " + res.status + "）"), { type: "error" });
+                resetButtonLoading(btn);
+                return;
+              }
+              var box = form.closest(".manage-recapture-banner");
+              if (box) box.remove();
+              if (res.data.enqueued > 0) {
+                bumpSidebarJobCount(res.data.enqueued);
+              }
+              showToast(res.data.message || "已加入重抓队列");
+            })
+            .catch(function () {
+              resetButtonLoading(btn);
+              showToast("网络错误，重抓入队失败", { type: "error" });
+            });
+        };
+        var confirmMsg = form.getAttribute("data-confirm");
+        if (confirmMsg) {
+          yungeConfirm({
+            title: form.getAttribute("data-confirm-title") || "请确认操作",
+            message: confirmMsg,
+            confirmText: form.getAttribute("data-confirm-ok") || "确认",
+            danger: form.getAttribute("data-confirm-danger") === "1"
+          }).then(function (ok) {
+            if (ok) runSubmit();
+          });
+        } else {
+          runSubmit();
+        }
+      });
+    });
+  }
+
+  function setupDegradationBanner() {
+    var banner = document.getElementById("degradation-banner");
+    if (!banner) return;
+    var actionsWrap = banner.querySelector(".degradation-banner-actions");
+    var allBtns = Array.from(banner.querySelectorAll("button"));
+    var busy = false;
+
+    function lockAll(activeBtn, loadingLabel) {
+      busy = true;
+      allBtns.forEach(function (b) {
+        if (b !== activeBtn) b.disabled = true;
+      });
+      if (activeBtn && loadingLabel) {
+        setButtonLoading(activeBtn, loadingLabel);
+      }
+    }
+
+    function unlockAll(activeBtn) {
+      busy = false;
+      if (activeBtn) resetButtonLoading(activeBtn);
+      allBtns.forEach(function (b) {
+        if (b.getAttribute("data-permanently-disabled") !== "1") {
+          b.disabled = false;
+        }
+      });
+    }
+
+    function showWaitingState(msg) {
+      if (!actionsWrap) return;
+      actionsWrap.textContent = "";
+      var span = document.createElement("span");
+      span.className = "degradation-banner-status";
+      span.textContent = msg || "已加入重抓队列，完成后刷新页面查看最新内容";
+      actionsWrap.appendChild(span);
+    }
+
+    function enqueueRecapture(btn, url, params) {
+      lockAll(btn, "入队中…");
+      fetch(url, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "Accept": "application/json",
+          "X-Requested-With": "fetch",
+          "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8"
+        },
+        body: new URLSearchParams(params).toString()
+      })
+        .then(function (r) {
+          return r.json().then(function (data) { return { ok: r.ok, status: r.status, data: data }; });
+        })
+        .then(function (res) {
+          if (!res.ok || !res.data || res.data.ok === false) {
+            unlockAll(btn);
+            showToast((res.data && res.data.error) || ("重抓入队失败（HTTP " + res.status + "）"), { type: "error" });
+            return;
+          }
+          ensureQueuePolling();
+          showWaitingState("已加入重抓队列，完成后刷新页面查看最新内容");
+          showToast(res.data.message || "已加入重抓队列");
+        })
+        .catch(function () {
+          unlockAll(btn);
+          showToast("网络错误，重抓入队失败", { type: "error" });
+        });
+    }
+
+    var browserBtn = banner.querySelector(".js-guard-browser-recapture");
+    if (browserBtn) {
+      browserBtn.addEventListener("click", function () {
+        if (busy) return;
+        enqueueRecapture(browserBtn, browserBtn.getAttribute("data-recapture-url"), { engine: "browser" });
+      });
+    }
+
+    var forceBtn = banner.querySelector(".js-guard-force-recapture");
+    if (forceBtn) {
+      forceBtn.addEventListener("click", function () {
+        if (busy || forceBtn.disabled) return;
+        var targetURL = forceBtn.getAttribute("data-recapture-url");
+        var guardEngine = forceBtn.getAttribute("data-guard-engine") || "static";
+        yungeConfirm({
+          title: "强制覆写这篇文章？",
+          message: "将忽略质量检测拦截并用新抓取结果替换当前正文；当前版本会自动归入「历史版本」，可随时对比或恢复。",
+          confirmText: "确认强制覆写",
+          danger: true
+        }).then(function (confirmed) {
+          if (!confirmed) return;
+          enqueueRecapture(forceBtn, targetURL, { engine: guardEngine, force: "1" });
+        });
+      });
+    }
+
+    var dismissBtn = banner.querySelector(".js-guard-dismiss");
+    if (dismissBtn) {
+      dismissBtn.addEventListener("click", function () {
+        if (busy) return;
+        lockAll(dismissBtn, "处理中…");
+        fetch(dismissBtn.getAttribute("data-dismiss-url"), {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {
+            "Accept": "application/json",
+            "X-Requested-With": "fetch"
+          }
+        })
+          .then(function (r) {
+            return r.json().then(function (data) { return { ok: r.ok, status: r.status, data: data }; });
+          })
+          .then(function (res) {
+            if (!res.ok || (res.data && res.data.ok === false)) {
+              unlockAll(dismissBtn);
+              showToast((res.data && res.data.error) || ("忽略失败（HTTP " + res.status + "）"), { type: "error" });
+              return;
+            }
+            banner.remove();
+            showToast("已忽略拦截提示");
+          })
+          .catch(function () {
+            unlockAll(dismissBtn);
+            showToast("网络错误，忽略提示失败", { type: "error" });
+          });
+      });
     }
   }
 
@@ -1471,6 +1679,9 @@
         var openModal = document.querySelector(".ui-modal.open");
         if (openModal) {
           ev.preventDefault();
+          if (openModal.dataset.busy === "1") {
+            return;
+          }
           closeUIModal(openModal);
           return;
         }
@@ -1956,9 +2167,9 @@
       if (localizeURL) {
         var locBtn = document.createElement("button");
         locBtn.type = "button";
-        locBtn.className = "btn btn-sm btn-primary js-localize-images-btn";
+        locBtn.className = "btn btn-sm js-localize-images-btn";
         locBtn.setAttribute("data-localize-url", localizeURL);
-        locBtn.textContent = "本地化外链图片";
+        locBtn.textContent = "重试保存配图";
         actions.appendChild(locBtn);
       }
       box.appendChild(actions);
@@ -1985,7 +2196,8 @@
     });
   }
 
-  function renderLocalizeBanner(data) {
+  function renderLocalizeBanner(data, opts) {
+    opts = opts || {};
     var banner = document.getElementById("localize-result-banner");
     if (!banner) {
       return;
@@ -1995,23 +2207,64 @@
     }
     banner.hidden = false;
     banner.classList.remove("flash-err", "flash-warn");
-    if (data.failed_count > 0) {
-      banner.classList.add(data.localized_count > 0 ? "flash-warn" : "flash-err");
+    if (opts.warn || (data.failed_count > 0 && data.localized_count > 0)) {
+      banner.classList.add("flash-warn");
+      banner.setAttribute("role", "alert");
+    } else if (data.failed_count > 0) {
+      banner.classList.add("flash-err");
+      banner.setAttribute("role", "alert");
+    } else {
+      banner.setAttribute("role", "status");
     }
 
     var head = document.createElement("div");
     head.className = "localize-result-head";
     var summary = document.createElement("span");
-    summary.textContent = data.message || "外链图片处理完成";
+    var msgText = data.message || "配图处理完成";
+    if (data.localized_count > 0 && data.failed_count > 0) {
+      var remTotal = typeof data.remaining_count === "number" ? data.remaining_count : data.failed_count;
+      msgText = "已保存 " + data.localized_count + " 张，仍有 " + remTotal + " 张未完成 · 点击刷新查看已恢复配图";
+    } else if (data.localized_count > 0 && (data.truncated || (typeof data.remaining_count === "number" && data.remaining_count > 0))) {
+      msgText = "本批已保存 " + data.localized_count + " 张，仍有 " + data.remaining_count + " 张待下批处理 · 点击刷新查看已恢复配图";
+    }
+    summary.textContent = msgText;
     head.appendChild(summary);
 
     var btns = document.createElement("span");
     btns.className = "broken-img-actions";
+    if (opts.recaptureURL) {
+      var recBtn = document.createElement("button");
+      recBtn.type = "button";
+      recBtn.className = "btn btn-sm";
+      recBtn.textContent = "重新抓取";
+      recBtn.addEventListener("click", function () {
+        if (recBtn.disabled) {
+          return;
+        }
+        setButtonLoading(recBtn, "入队中…");
+        fetch(opts.recaptureURL, {
+          method: "POST",
+          credentials: "same-origin",
+          redirect: "follow"
+        }).then(function (r) {
+          if (r.redirected) {
+            location.href = r.url;
+            return;
+          }
+          showToast(r.ok ? "已加入重新抓取队列" : "重抓入队失败，请稍后重试", { type: r.ok ? "success" : "error" });
+          resetButtonLoading(recBtn);
+        }).catch(function () {
+          showToast("网络异常，重抓入队失败", { type: "error" });
+          resetButtonLoading(recBtn);
+        });
+      });
+      btns.appendChild(recBtn);
+    }
     if (data.localized_count > 0) {
       var refreshBtn = document.createElement("button");
       refreshBtn.type = "button";
       refreshBtn.className = "btn btn-sm btn-primary";
-      refreshBtn.textContent = "刷新查看已本地化图片";
+      refreshBtn.textContent = "刷新查看已恢复配图";
       refreshBtn.addEventListener("click", function () {
         location.reload();
       });
@@ -2040,6 +2293,30 @@
     }
   }
 
+  function restoreLocalizeButton(btn, nextCount) {
+    if (!btn) {
+      return;
+    }
+    btn.disabled = false;
+    btn.classList.remove("is-loading");
+    var savedCount = btn.dataset.origCount;
+    var hasCountEl = btn.dataset.hasCountEl === "1";
+    delete btn.dataset.origText;
+    delete btn.dataset.origCount;
+    delete btn.dataset.hasCountEl;
+    btn.textContent = "重试保存配图";
+    if (hasCountEl) {
+      var finalCount = nextCount !== undefined ? nextCount : (savedCount !== undefined ? parseInt(savedCount, 10) : 0);
+      if (finalCount > 0) {
+        btn.appendChild(document.createTextNode(" "));
+        var pill = document.createElement("span");
+        pill.className = "nav-count js-localize-count";
+        pill.textContent = String(finalCount);
+        btn.appendChild(pill);
+      }
+    }
+  }
+
   function setupLocalizeExternalImages() {
     var running = false;
     document.addEventListener("click", function (ev) {
@@ -2055,8 +2332,30 @@
       running = true;
 
       var allBtns = Array.from(document.querySelectorAll(".js-localize-images-btn"));
+      var recaptureURL = btn.getAttribute("data-recapture-url") || "";
+      if (!recaptureURL) {
+        var ctxEl = document.getElementById("reader-context");
+        var pubID = ctxEl ? (ctxEl.getAttribute("data-article-public-id") || ctxEl.getAttribute("data-article-id") || "") : "";
+        if (pubID) {
+          recaptureURL = "/articles/" + encodeURIComponent(pubID) + "/recapture";
+        }
+      }
       allBtns.forEach(function (b) {
-        setButtonLoading(b, "正在本地化…");
+        var pill = b.querySelector(".js-localize-count");
+        var keepCount = "";
+        if (pill) {
+          b.dataset.hasCountEl = "1";
+          keepCount = pill.textContent.trim();
+          b.dataset.origCount = keepCount;
+        }
+        setButtonLoading(b, "保存配图中…");
+        if (keepCount) {
+          b.appendChild(document.createTextNode(" "));
+          var livePill = document.createElement("span");
+          livePill.className = "nav-count js-localize-count";
+          livePill.textContent = keepCount;
+          b.appendChild(livePill);
+        }
       });
 
       fetch(url, {
@@ -2078,33 +2377,38 @@
         })
         .then(function (res) {
           if (!res.ok || !res.data || res.data.ok === false) {
-            var errMsg = (res.data && res.data.error) || "本地化外链图片失败，请稍后重试";
+            var errMsg = (res.data && res.data.error) || "保存配图失败，请稍后重试";
             showToast(errMsg, { type: "error" });
-            allBtns.forEach(function (b) { resetButtonLoading(b); });
+            allBtns.forEach(function (b) { restoreLocalizeButton(b); });
             return;
           }
           var d = res.data;
+          var remaining = typeof d.remaining_count === "number" ? d.remaining_count : d.failed_count;
           if (d.total_external === 0) {
-            showToast(d.message || "本文已无需要本地化的外链图片", { type: "info" });
-            if (d.archive_status === "archived") {
-              setTimeout(function () { location.reload(); }, 500);
+            if (d.archive_status !== "archived") {
+              var warnMsg = d.message || "未发现可原地恢复的原图链接（可能为旧版归档），请点击「重新抓取」恢复配图";
+              showToast(warnMsg, { type: "warn" });
+              renderLocalizeBanner({ message: warnMsg, failed_count: 0, localized_count: 0 }, { warn: true, recaptureURL: recaptureURL });
+              allBtns.forEach(function (b) { restoreLocalizeButton(b, 0); });
             } else {
-              allBtns.forEach(function (b) { resetButtonLoading(b); });
+              showToast(d.message || "本文已无需要保存的配图", { type: "info" });
+              setTimeout(function () { location.reload(); }, 500);
             }
             return;
           }
-          if (d.failed_count === 0) {
-            showToast(d.message || "全部外链图片已本地化", { type: "success" });
+          if (d.failed_count === 0 && remaining === 0 && !d.truncated) {
+            showToast(d.message || "全部配图已保存到本地", { type: "success" });
             setTimeout(function () { location.reload(); }, 600);
             return;
           }
-          showToast(d.message || "部分外链图片本地化失败", { type: "warn" });
-          renderLocalizeBanner(d);
-          allBtns.forEach(function (b) { resetButtonLoading(b); });
+          var hasMoreBatch = !!(d.truncated || remaining > d.failed_count);
+          showToast(d.message || (hasMoreBatch ? "本批已保存部分配图，仍有待处理配图" : "部分配图保存失败"), { type: "warn" });
+          renderLocalizeBanner(d, { warn: d.localized_count > 0 || hasMoreBatch });
+          allBtns.forEach(function (b) { restoreLocalizeButton(b, remaining); });
         })
         .catch(function () {
-          showToast("网络异常，本地化外链图片失败", { type: "error" });
-          allBtns.forEach(function (b) { resetButtonLoading(b); });
+          showToast("网络异常，保存配图失败", { type: "error" });
+          allBtns.forEach(function (b) { restoreLocalizeButton(b); });
         })
         .finally(function () {
           running = false;
@@ -2827,6 +3131,8 @@
     setupReaderStickyHeader();
     setupReaderBrokenImages();
     setupLocalizeExternalImages();
+    setupManageRecaptureBanner();
+    setupDegradationBanner();
     setupTOCScrollSpy();
     setupFontSizeControl();
     setupListViewSwitch();
@@ -2852,6 +3158,7 @@
     setupSidebarEnhancements();
     setupQuickCaptureModal();
     setupSettingsModal();
+    setupAdminMaintenance();
     setupShortcutsModal();
     setupListLocalFilter();
     setupBulkSelectionAndOrganize();
@@ -3777,7 +4084,14 @@
       while (p && p !== bodyEl) {
         var tag = p.tagName ? p.tagName.toUpperCase() : "";
         if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT") return true;
-        if (p.classList && (p.classList.contains("code-block-header") || p.classList.contains("math-block-header"))) {
+        if (p.classList && (
+          p.classList.contains("code-block-header") ||
+          p.classList.contains("math-block-header") ||
+          p.classList.contains("yunge-failed-img-card") ||
+          p.classList.contains("yunge-failed-img-inline-card") ||
+          p.classList.contains("yunge-media-fallback") ||
+          p.classList.contains("broken-img-fallback")
+        )) {
           return true;
         }
         p = p.parentElement;
@@ -5270,12 +5584,88 @@
     }
 
     if (bulkBar) {
+      var repairModal = document.getElementById("bulk-repair-modal");
+      var repairTitle = document.getElementById("bulk-repair-title");
+      var repairCloseBtn = document.getElementById("bulk-repair-close-btn");
+      var repairOptionBtns = repairModal ? Array.from(repairModal.querySelectorAll("[data-bulk-repair-action]")) : [];
+      var repairIDs = [];
+      var repairBusy = false;
+
+      if (repairModal) {
+        repairModal.querySelectorAll("[data-close-bulk-repair]").forEach(function (el) {
+          el.addEventListener("click", function () {
+            if (repairBusy) return;
+            closeUIModal(repairModal);
+          });
+        });
+
+        repairOptionBtns.forEach(function (optBtn) {
+          optBtn.addEventListener("click", function () {
+            if (repairBusy || optBtn.disabled || repairIDs.length === 0) return;
+            var repairAction = optBtn.getAttribute("data-bulk-repair-action");
+            if (!repairAction) return;
+            repairBusy = true;
+            repairModal.dataset.busy = "1";
+            repairOptionBtns.forEach(function (b) {
+              if (b !== optBtn) b.disabled = true;
+            });
+            setButtonLoading(optBtn, "入队中…");
+            callBatch({ article_ids: repairIDs, action: repairAction }, function (res) {
+              var enqueued = typeof res.enqueued === "number" ? res.enqueued : 0;
+              var alreadyQueued = typeof res.already_queued === "number" ? res.already_queued : 0;
+              var skipped = typeof res.skipped === "number" ? res.skipped : 0;
+              var failed = typeof res.failed === "number" ? res.failed : 0;
+              closeUIModal(repairModal);
+              clearBulkSelection();
+              if (enqueued > 0) {
+                bumpSidebarJobCount(enqueued);
+              }
+              var msg = "";
+              if (enqueued > 0 && alreadyQueued > 0) {
+                msg = "已入队 " + enqueued + " 篇（" + alreadyQueued + " 篇已在队列中）";
+              } else if (enqueued > 0) {
+                msg = "已入队 " + enqueued + " 篇";
+              } else if (alreadyQueued > 0) {
+                msg = "所选 " + alreadyQueued + " 篇文章已在队列中，无需重复入队";
+              } else {
+                msg = "未入队任何任务";
+              }
+              if (skipped > 0) {
+                msg += "，另有 " + skipped + " 篇无离线文件已跳过";
+              }
+              if (failed > 0) {
+                msg += "，" + failed + " 篇失败";
+              }
+              showToast(msg, { type: (failed > 0 || enqueued === 0) ? "warn" : "info", duration: 4000 });
+            }).finally(function () {
+              repairBusy = false;
+              delete repairModal.dataset.busy;
+              resetButtonLoading(optBtn);
+              repairOptionBtns.forEach(function (b) {
+                if (b.getAttribute("data-permanently-disabled") !== "1") {
+                  b.disabled = false;
+                }
+              });
+            });
+          });
+        });
+      }
+
       bulkBar.querySelectorAll("[data-bulk-action]").forEach(function (btn) {
         btn.addEventListener("click", function () {
           var action = btn.getAttribute("data-bulk-action");
           var ids = getSelectedIDs();
           if (ids.length === 0) return;
 
+          if (action === "repair" && repairModal) {
+            repairIDs = ids.slice();
+            if (repairTitle) {
+              repairTitle.textContent = "批量修复与检测（已选 " + ids.length + " 篇）";
+            }
+            var firstEnabled = repairOptionBtns.find(function (b) { return !b.disabled; }) || repairCloseBtn;
+            openUIModal(repairModal, firstEnabled);
+            return;
+          }
           if (action === "tags") {
             openOrganizeModal("bulk_tags", "", ids);
             return;
@@ -6441,5 +6831,529 @@
         });
       }
     });
+  }
+
+  function setupAdminMaintenance() {
+    var root = document.getElementById("admin-maintenance-root");
+    if (!root) {
+      return;
+    }
+    var usersTbody = document.getElementById("maint-users-tbody");
+    var tasksTbody = document.getElementById("maint-tasks-tbody");
+    var verifyAllBtn = document.getElementById("maint-verify-all-btn");
+    var pollErrBox = document.getElementById("maint-poll-error");
+    var pollErrText = document.getElementById("maint-poll-error-text");
+    var pollRetryBtn = document.getElementById("maint-poll-retry-btn");
+
+    var modal = document.getElementById("maintenance-modal");
+    var modalTargetName = document.getElementById("maint-modal-target-name");
+    var deepCheck = document.getElementById("maint-verify-deep");
+    var graceInput = document.getElementById("maint-cleanup-grace");
+    var daysInput = document.getElementById("maint-pack-days");
+    var submitVerifyBtn = document.getElementById("maint-submit-verify");
+    var submitCleanupPreviewBtn = document.getElementById("maint-submit-cleanup-preview");
+    var submitPackPreviewBtn = document.getElementById("maint-submit-pack-preview");
+    var submitRebuildBtn = document.getElementById("maint-submit-rebuild");
+
+    var activeModalUserID = "";
+    var activeModalUserName = "";
+    var pollTimer = null;
+    var pollInFlight = false;
+    var pollFailures = 0;
+    var hadActive = root.getAttribute("data-has-active") === "1";
+
+    function fmtBytes(b) {
+      var n = Number(b || 0);
+      if (n < 0 || !isFinite(n)) n = 0;
+      var kb = 1024;
+      var mb = kb * 1024;
+      var gb = mb * 1024;
+      var tb = gb * 1024;
+      if (n < kb) return Math.round(n) + " B";
+      if (n < mb) return (n / kb).toFixed(1) + " KB";
+      if (n < gb) return (n / mb).toFixed(1) + " MB";
+      if (n < tb) return (n / gb).toFixed(2) + " GB";
+      return (n / tb).toFixed(2) + " TB";
+    }
+
+    function fmtShortTime(raw) {
+      if (!raw) return "";
+      var d = new Date(raw);
+      if (isNaN(d.getTime())) return String(raw).slice(5, 16).replace("T", " ");
+      var pad = function (v) { return v < 10 ? "0" + v : String(v); };
+      return pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + " " + pad(d.getHours()) + ":" + pad(d.getMinutes());
+    }
+
+    function clearPollErr() {
+      if (pollErrBox) pollErrBox.hidden = true;
+    }
+
+    function showPollErr(msg) {
+      if (pollErrText) pollErrText.textContent = msg;
+      if (pollErrBox) pollErrBox.hidden = false;
+    }
+
+    function stopPolling() {
+      if (pollTimer) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+    }
+
+    function schedulePoll() {
+      stopPolling();
+      if (document.hidden) return;
+      pollTimer = setTimeout(refreshState, 2000);
+    }
+
+    function el(tag, cls, text) {
+      var node = document.createElement(tag);
+      if (cls) node.className = cls;
+      if (text !== undefined && text !== null) node.textContent = String(text);
+      return node;
+    }
+
+    function renderUsers(users) {
+      if (!usersTbody) return;
+      usersTbody.innerHTML = "";
+      if (verifyAllBtn) {
+        verifyAllBtn.disabled = !users || users.length === 0;
+      }
+      if (!users || users.length === 0) {
+        var tr = el("tr");
+        var td = el("td", "maint-empty-cell");
+        td.colSpan = 5;
+        td.appendChild(el("span", "muted", "暂无普通用户空间。"));
+        var link = el("a", "btn btn-sm", "前往用户管理");
+        link.href = "/admin/users";
+        td.appendChild(link);
+        tr.appendChild(td);
+        usersTbody.appendChild(tr);
+        return;
+      }
+      users.forEach(function (u) {
+        var tr = el("tr");
+        tr.setAttribute("data-user-id", u.user_id || "");
+
+        var tdUser = el("td");
+        var nameRow = el("div", "maint-cell-primary");
+        nameRow.appendChild(el("span", "", u.display_name || u.username || ""));
+        if (u.disabled) {
+          nameRow.appendChild(el("span", "badge badge-warn", "已禁用"));
+        }
+        tdUser.appendChild(nameRow);
+        tdUser.appendChild(el("div", "muted maint-cell-sub", u.username || ""));
+        tr.appendChild(tdUser);
+
+        var tdArt = el("td", "maint-num-cell");
+        tdArt.appendChild(el("div", "maint-cell-primary", (u.articles || 0) + " 篇"));
+        tdArt.appendChild(el("div", "muted maint-cell-sub", "热 " + (u.hot_articles || 0) + " · 冷 " + (u.cold_articles || 0)));
+        tr.appendChild(tdArt);
+
+        var tdSize = el("td", "maint-num-cell");
+        tdSize.appendChild(el("div", "maint-cell-primary", fmtBytes(u.total_bytes || 0)));
+        var subText = "归档 " + fmtBytes(u.article_bytes || 0) + " · 索引 " + fmtBytes(u.db_bytes || 0);
+        if ((u.staging_count || 0) > 0) {
+          subText += " · 临时缓存 " + u.staging_count + " 项";
+        }
+        tdSize.appendChild(el("div", "muted maint-cell-sub", subText));
+        tr.appendChild(tdSize);
+
+        var tdHealth = el("td");
+        var healthRow = el("div", "maint-health-cell");
+        var tipBtn = el("button", "badge " + (u.health_badge || "") + " status-tip-badge maint-tip-btn", u.health_label || "未体检");
+        tipBtn.type = "button";
+        tipBtn.setAttribute("data-tooltip", u.health_tooltip || "尚未执行空间体检");
+        healthRow.appendChild(tipBtn);
+        healthRow.appendChild(el("span", "muted maint-cell-sub", u.last_verify_at ? fmtShortTime(u.last_verify_at) : "尚未体检"));
+        tdHealth.appendChild(healthRow);
+        if (u.active_task_id) {
+          var actRow = el("div", "maint-active-hint");
+          var stWord = u.active_task_status === "queued" ? "排队中" : "执行中";
+          actRow.appendChild(el("span", "badge badge-accent", stWord + "：" + (u.active_type_label || "存储维护") + "…"));
+          var cBtn = el("button", "btn btn-sm maint-inline-cancel", "取消");
+          cBtn.type = "button";
+          cBtn.setAttribute("data-maint-cancel", u.active_task_id);
+          actRow.appendChild(cBtn);
+          tdHealth.appendChild(actRow);
+        }
+        tr.appendChild(tdHealth);
+
+        var tdOps = el("td");
+        var opsWrap = el("div", "maint-row-actions");
+        var qBtn = el("button", "btn btn-sm", "体检");
+        qBtn.type = "button";
+        qBtn.setAttribute("data-maint-quick-verify", u.user_id || "");
+        qBtn.setAttribute("data-maint-username", u.display_name || u.username || "");
+        if (u.active_task_id) qBtn.disabled = true;
+        var mBtn = el("button", "btn btn-sm", "维护…");
+        mBtn.type = "button";
+        mBtn.setAttribute("data-maint-open-modal", u.user_id || "");
+        mBtn.setAttribute("data-maint-username", u.display_name || u.username || "");
+        if (u.active_task_id) mBtn.disabled = true;
+        opsWrap.appendChild(qBtn);
+        opsWrap.appendChild(mBtn);
+        tdOps.appendChild(opsWrap);
+        tr.appendChild(tdOps);
+
+        usersTbody.appendChild(tr);
+      });
+    }
+
+    function renderTasks(tasks) {
+      if (!tasksTbody) return;
+      tasksTbody.innerHTML = "";
+      if (!tasks || tasks.length === 0) {
+        var tr = el("tr");
+        var td = el("td", "maint-empty-cell muted", "暂无维护任务记录。");
+        td.colSpan = 7;
+        tr.appendChild(td);
+        tasksTbody.appendChild(tr);
+        return;
+      }
+      tasks.forEach(function (t) {
+        var tr = el("tr");
+        tr.setAttribute("data-task-id", t.id || "");
+        tr.appendChild(el("td", "", t.task_type_label || ""));
+        tr.appendChild(el("td", "", t.username || ""));
+        tr.appendChild(el("td", "muted", t.mode_label || ""));
+
+        var tdSt = el("td");
+        tdSt.appendChild(el("span", "badge " + (t.status_badge || ""), t.status_label || ""));
+        tr.appendChild(tdSt);
+
+        var summary = t.summary_text || "";
+        if (!summary) {
+          if (t.status === "running") summary = "正在处理，请稍候…";
+          else if (t.status === "queued") summary = "等待并发槽位…";
+          else summary = "—";
+        }
+        tr.appendChild(el("td", "maint-summary-cell", summary));
+        tr.appendChild(el("td", "muted maint-num-cell", t.duration_text || "—"));
+
+        var tdOp = el("td");
+        if (t.can_cancel) {
+          var cb = el("button", "btn btn-sm btn-danger", "取消");
+          cb.type = "button";
+          cb.setAttribute("data-maint-cancel", t.id || "");
+          tdOp.appendChild(cb);
+        } else if (t.can_apply) {
+          var ab = el("button", "btn btn-sm", t.apply_label || "按此结果执行");
+          ab.type = "button";
+          ab.setAttribute("data-maint-apply", t.task_type || "");
+          ab.setAttribute("data-user-id", t.user_id || "");
+          ab.setAttribute("data-username", t.username || "");
+          ab.setAttribute("data-grace", String(t.apply_grace_hours || 24));
+          ab.setAttribute("data-days", String(t.apply_older_days || 90));
+          tdOp.appendChild(ab);
+        } else if (t.apply_note) {
+          tdOp.appendChild(el("span", "muted maint-cell-sub", t.apply_note));
+        } else {
+          tdOp.appendChild(el("span", "muted", "—"));
+        }
+        tr.appendChild(tdOp);
+        tasksTbody.appendChild(tr);
+      });
+    }
+
+    function refreshState() {
+      if (pollInFlight) return;
+      pollInFlight = true;
+      Promise.all([
+        fetch("/api/v1/admin/maintenance/overview", { credentials: "same-origin" }),
+        fetch("/api/v1/admin/maintenance/tasks?limit=50", { credentials: "same-origin" })
+      ])
+        .then(function (responses) {
+          if (responses[0].status === 401 || responses[1].status === 401) {
+            stopPolling();
+            showPollErr("登录状态已过期，请重新登录后再查看维护状态。");
+            return null;
+          }
+          if (!responses[0].ok || !responses[1].ok) {
+            throw new Error("HTTP error");
+          }
+          return Promise.all([responses[0].json(), responses[1].json()]);
+        })
+        .then(function (payloads) {
+          if (!payloads) return;
+          pollFailures = 0;
+          clearPollErr();
+          var ov = payloads[0];
+          var taskResp = payloads[1];
+          renderUsers(ov.users || []);
+          renderTasks(taskResp.items || []);
+          var isActive = !!(ov.has_active || taskResp.has_active);
+          root.setAttribute("data-has-active", isActive ? "1" : "0");
+          if (isActive) {
+            hadActive = true;
+            schedulePoll();
+          } else {
+            stopPolling();
+            if (hadActive) {
+              hadActive = false;
+              showToast("维护任务已全部完成", { type: "success" });
+            }
+          }
+        })
+        .catch(function () {
+          pollFailures++;
+          if (pollFailures >= 5) {
+            stopPolling();
+            showPollErr("维护状态连续刷新失败，请检查网络连接或服务状态后重试。");
+          } else {
+            schedulePoll();
+          }
+        })
+        .finally(function () {
+          pollInFlight = false;
+        });
+    }
+
+    function startTaskRequest(payload, triggerBtn, onDone) {
+      if (triggerBtn) setButtonLoading(triggerBtn, "提交中…");
+      return fetch("/api/v1/admin/maintenance/tasks", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      })
+        .then(function (r) {
+          return r.json().catch(function () { return {}; }).then(function (data) {
+            if (!r.ok) {
+              throw new Error(data.error || ("请求失败（HTTP " + r.status + "）"));
+            }
+            return data;
+          });
+        })
+        .then(function (data) {
+          hadActive = true;
+          showToast("已启动" + (data.task_type_label || "维护任务"), { type: "success" });
+          if (typeof onDone === "function") onDone();
+          refreshState();
+        })
+        .catch(function (err) {
+          showToast(err && err.message ? err.message : "启动维护任务失败", { type: "error" });
+        })
+        .finally(function () {
+          if (triggerBtn) resetButtonLoading(triggerBtn);
+        });
+    }
+
+    function switchModalTab(tabKey) {
+      if (!modal) return;
+      modal.querySelectorAll("[data-maint-tab]").forEach(function (btn) {
+        var active = btn.getAttribute("data-maint-tab") === tabKey;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-selected", active ? "true" : "false");
+      });
+      modal.querySelectorAll("[data-maint-panel]").forEach(function (panel) {
+        panel.hidden = panel.getAttribute("data-maint-panel") !== tabKey;
+      });
+    }
+
+    function openMaintModal(userID, username) {
+      if (!modal) return;
+      activeModalUserID = userID;
+      activeModalUserName = username || userID;
+      if (modalTargetName) modalTargetName.textContent = activeModalUserName;
+      switchModalTab("verify");
+      openUIModal(modal);
+    }
+
+    if (modal) {
+      modal.querySelectorAll("[data-close-maint-modal]").forEach(function (elBtn) {
+        elBtn.addEventListener("click", function () {
+          closeUIModal(modal);
+        });
+      });
+      modal.querySelectorAll("[data-maint-tab]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          switchModalTab(btn.getAttribute("data-maint-tab"));
+        });
+      });
+    }
+
+    if (submitVerifyBtn) {
+      submitVerifyBtn.addEventListener("click", function () {
+        startTaskRequest({
+          user_id: activeModalUserID,
+          task_type: "verify",
+          deep_blob_hash: !!(deepCheck && deepCheck.checked)
+        }, submitVerifyBtn, function () { closeUIModal(modal); });
+      });
+    }
+
+    if (submitCleanupPreviewBtn) {
+      submitCleanupPreviewBtn.addEventListener("click", function () {
+        var grace = Number(graceInput ? graceInput.value : "24");
+        if (!Number.isInteger(grace) || grace < 1 || grace > 720) {
+          showToast("宽限期必须是 1 到 720 之间的整数小时", { type: "error" });
+          return;
+        }
+        startTaskRequest({
+          user_id: activeModalUserID,
+          task_type: "cleanup",
+          dry_run: true,
+          grace_hours: grace
+        }, submitCleanupPreviewBtn, function () { closeUIModal(modal); });
+      });
+    }
+
+    if (submitPackPreviewBtn) {
+      submitPackPreviewBtn.addEventListener("click", function () {
+        var days = Number(daysInput ? daysInput.value : "90");
+        if (!Number.isInteger(days) || days < 7 || days > 3650) {
+          showToast("归档年限必须是 7 到 3650 之间的整数天", { type: "error" });
+          return;
+        }
+        startTaskRequest({
+          user_id: activeModalUserID,
+          task_type: "pack_cold",
+          dry_run: true,
+          older_days: days
+        }, submitPackPreviewBtn, function () { closeUIModal(modal); });
+      });
+    }
+
+    if (submitRebuildBtn) {
+      submitRebuildBtn.addEventListener("click", function () {
+        yungeConfirm({
+          title: "确认重建索引？",
+          message: "将为「" + activeModalUserName + "」从归档文件重新生成元数据与搜索索引（保留备份与外部联动配置）。执行期间该用户将短暂无法访问阅读区，排队抓取任务会自动延后不丢失。",
+          confirmText: "确认重建索引",
+          danger: true
+        }).then(function (ok) {
+          if (!ok) return;
+          startTaskRequest({
+            user_id: activeModalUserID,
+            task_type: "rebuild_index",
+            dry_run: false
+          }, submitRebuildBtn, function () { closeUIModal(modal); });
+        });
+      });
+    }
+
+    if (verifyAllBtn) {
+      verifyAllBtn.addEventListener("click", function () {
+        setButtonLoading(verifyAllBtn, "启动中…");
+        fetch("/api/v1/admin/maintenance/verify-all", {
+          method: "POST",
+          credentials: "same-origin"
+        })
+          .then(function (r) {
+            return r.json().catch(function () { return {}; }).then(function (data) {
+              if (!r.ok) throw new Error(data.error || "启动全部体检失败");
+              return data;
+            });
+          })
+          .then(function (res) {
+            var parts = [];
+            if (res.started > 0) parts.push("已启动 " + res.started + " 个");
+            if (res.queued > 0) parts.push("已排队 " + res.queued + " 个");
+            if (res.skipped > 0) parts.push("已跳过 " + res.skipped + " 个忙碌空间");
+            showToast(parts.length > 0 ? ("全部体检：" + parts.join("，")) : "当前没有可体检的空闲空间", { type: "info" });
+            if ((res.started || 0) + (res.queued || 0) > 0) {
+              hadActive = true;
+            }
+            refreshState();
+          })
+          .catch(function (err) {
+            showToast(err && err.message ? err.message : "启动全部体检失败", { type: "error" });
+          })
+          .finally(function () {
+            resetButtonLoading(verifyAllBtn);
+          });
+      });
+    }
+
+    if (pollRetryBtn) {
+      pollRetryBtn.addEventListener("click", function () {
+        pollFailures = 0;
+        clearPollErr();
+        refreshState();
+      });
+    }
+
+    root.addEventListener("click", function (ev) {
+      var quickBtn = ev.target.closest("[data-maint-quick-verify]");
+      if (quickBtn && !quickBtn.disabled) {
+        startTaskRequest({
+          user_id: quickBtn.getAttribute("data-maint-quick-verify"),
+          task_type: "verify",
+          deep_blob_hash: false
+        }, quickBtn);
+        return;
+      }
+      var openBtn = ev.target.closest("[data-maint-open-modal]");
+      if (openBtn && !openBtn.disabled) {
+        openMaintModal(openBtn.getAttribute("data-maint-open-modal"), openBtn.getAttribute("data-maint-username"));
+        return;
+      }
+      var cancelBtn = ev.target.closest("[data-maint-cancel]");
+      if (cancelBtn && !cancelBtn.disabled) {
+        var taskID = cancelBtn.getAttribute("data-maint-cancel");
+        setButtonLoading(cancelBtn, "取消中…");
+        fetch("/api/v1/admin/maintenance/tasks/" + encodeURIComponent(taskID) + "/cancel", {
+          method: "POST",
+          credentials: "same-origin"
+        })
+          .then(function (r) {
+            return r.json().catch(function () { return {}; }).then(function (data) {
+              if (!r.ok) throw new Error(data.error || "取消任务失败");
+              return data;
+            });
+          })
+          .then(function () {
+            showToast("已请求取消，任务将在安全点停止", { type: "info" });
+            refreshState();
+          })
+          .catch(function (err) {
+            resetButtonLoading(cancelBtn);
+            showToast(err && err.message ? err.message : "取消任务失败", { type: "error" });
+          });
+        return;
+      }
+      var applyBtn = ev.target.closest("[data-maint-apply]");
+      if (applyBtn && !applyBtn.disabled) {
+        var tType = applyBtn.getAttribute("data-maint-apply");
+        var uid = applyBtn.getAttribute("data-user-id");
+        var uname = applyBtn.getAttribute("data-username") || uid;
+        if (tType === "cleanup") {
+          var g = parseInt(applyBtn.getAttribute("data-grace") || "24", 10);
+          yungeConfirm({
+            title: "确认清理冗余文件？",
+            message: "将按宽限期 " + g + " 小时清理「" + uname + "」的未引用媒体与过期临时缓存。执行期间该用户会短暂进入维护状态，最终清理结果以独占扫描为准。",
+            confirmText: "确认清理",
+            danger: true
+          }).then(function (ok) {
+            if (!ok) return;
+            startTaskRequest({ user_id: uid, task_type: "cleanup", dry_run: false, grace_hours: g }, applyBtn);
+          });
+        } else if (tType === "pack_cold") {
+          var d = parseInt(applyBtn.getAttribute("data-days") || "90", 10);
+          yungeConfirm({
+            title: "确认冷归档？",
+            message: "将按年限阈值 " + d + " 天把「" + uname + "」符合条件的热归档文章压缩至冷归档包。执行期间该用户会短暂进入维护状态。",
+            confirmText: "确认冷归档",
+            danger: true
+          }).then(function (ok) {
+            if (!ok) return;
+            startTaskRequest({ user_id: uid, task_type: "pack_cold", dry_run: false, older_days: d }, applyBtn);
+          });
+        }
+      }
+    });
+
+    document.addEventListener("visibilitychange", function () {
+      if (document.hidden) {
+        stopPolling();
+      } else if (root.getAttribute("data-has-active") === "1") {
+        refreshState();
+      }
+    });
+
+    if (hadActive) {
+      schedulePoll();
+    }
   }
 })();

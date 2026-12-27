@@ -13,7 +13,7 @@
   <script>(function(){try{var th=localStorage.getItem("yunge_theme");if(th==="dark"||th==="sepia"){document.documentElement.setAttribute("data-theme",th);}else if(th==="auto"&&window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches){document.documentElement.setAttribute("data-theme","dark");}}catch(e){}})();</script>
   <link rel="stylesheet" href="/static/app.css?v={{assetVersion}}">
 </head>
-<body>
+<body data-page="other">
   <header class="mobile-header">
     <button type="button" id="drawer-open-btn" class="btn btn-sm btn-icon" aria-label="打开菜单" title="打开菜单">{{icon "menu"}}</button>
     <a href="/admin" class="brand-title" style="font-size:16px;">芸阁管理后台</a>
@@ -48,6 +48,9 @@
         </a>
         <a class="nav-item {{if eq .ActiveNav "jobs"}}active{{end}}" href="/admin/jobs">
           <span>全局抓取队列</span>
+        </a>
+        <a class="nav-item {{if eq .ActiveNav "maintenance"}}active{{end}}" href="/admin/maintenance">
+          <span>存储维护</span>
         </a>
         <a class="nav-item {{if eq .ActiveNav "account"}}active{{end}}" href="/admin/account">
           <span>管理员账号</span>
@@ -86,6 +89,7 @@
     </div>
   </div>
 
+  <div id="ui-popover-tooltip" class="ui-popover-tooltip" role="tooltip" aria-hidden="true"></div>
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
   <script src="/static/app.js?v={{assetVersion}}"></script>
 </body>

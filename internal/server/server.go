@@ -25,6 +25,7 @@ import (
 	"github.com/yunge-org/yunge/internal/discovery"
 	"github.com/yunge-org/yunge/internal/globalsearch"
 	"github.com/yunge-org/yunge/internal/logging"
+	"github.com/yunge-org/yunge/internal/maintenance"
 	"github.com/yunge-org/yunge/internal/mcp"
 	"github.com/yunge-org/yunge/internal/queue"
 	"github.com/yunge-org/yunge/internal/server/api"
@@ -58,6 +59,7 @@ type Server struct {
 	tenants      *tenant.Manager
 	scheduler    *queue.Scheduler
 	runner       *queue.Runner
+	maint        *maintenance.Manager
 	assets       *ui.SharedAssets
 	loginLimiter *auth.LoginLimiter
 	startedAt    time.Time
@@ -149,6 +151,7 @@ func New(
 	mux.Handle("PATCH /api/v1/articles/{id}/highlights/{hl_id}", s.requireAPIAuth(http.HandlerFunc(apiH.UpdateArticleHighlight)))
 	mux.Handle("DELETE /api/v1/articles/{id}/highlights/{hl_id}", s.requireAPIAuth(http.HandlerFunc(apiH.DeleteArticleHighlight)))
 	mux.Handle("POST /api/v1/articles/{id}/recapture", s.requireAPIAuth(http.HandlerFunc(apiH.RecaptureArticle)))
+	mux.Handle("POST /api/v1/articles/{id}/dismiss-warning", s.requireAPIAuth(http.HandlerFunc(apiH.DismissArticleWarning)))
 	mux.Handle("POST /api/v1/articles/{id}/localize-images", s.requireAPIAuth(http.HandlerFunc(apiH.LocalizeArticleImages)))
 	mux.Handle("POST /api/v1/articles/{id}/check-origin", s.requireAPIAuth(http.HandlerFunc(apiH.CheckArticleOrigin)))
 	mux.Handle("POST /api/v1/articles/{id}/watch-check", s.requireAPIAuth(http.HandlerFunc(apiH.TriggerArticleWatchCheck)))
@@ -275,6 +278,7 @@ func New(
 	mux.Handle("POST /articles/{id}/sync-siyuan", s.requireUIAuth(http.HandlerFunc(uiH.SyncArticleSiYuanSubmit)))
 	mux.Handle("POST /articles/{id}/delete", s.requireUIAuth(http.HandlerFunc(uiH.ArticleDeleteSubmit)))
 	mux.Handle("POST /articles/{id}/recapture", s.requireUIAuth(http.HandlerFunc(uiH.RecaptureSubmit)))
+	mux.Handle("POST /articles/{id}/dismiss-warning", s.requireUIAuth(http.HandlerFunc(uiH.DismissArticleWarningSubmit)))
 	mux.Handle("POST /articles/{id}/localize-images", s.requireUIAuth(http.HandlerFunc(uiH.LocalizeImagesSubmit)))
 	mux.Handle("POST /articles/{id}/check-origin", s.requireUIAuth(http.HandlerFunc(uiH.CheckOriginSubmit)))
 	mux.Handle("POST /articles/{id}/watch-check", s.requireUIAuth(http.HandlerFunc(uiH.WatchCheckSubmit)))
@@ -319,6 +323,7 @@ func New(
 	mux.Handle("POST /manage/collections/{id}/update", s.requireUIAuth(http.HandlerFunc(uiH.UpdateCollectionSubmit)))
 	mux.Handle("POST /manage/collections/{id}/delete", s.requireUIAuth(http.HandlerFunc(uiH.DeleteCollectionSubmit)))
 	mux.Handle("POST /manage/sites/{id}", s.requireUIAuth(http.HandlerFunc(uiH.UpdateSiteSubmit)))
+	mux.Handle("POST /manage/sites/{id}/recapture", s.requireUIAuth(http.HandlerFunc(uiH.RecaptureSiteSubmit)))
 	mux.Handle("POST /manage/sites/{id}/migrate", s.requireUIAuth(http.HandlerFunc(uiH.MigrateSiteSubmit)))
 	mux.Handle("POST /manage/sites/{id}/delete", s.requireUIAuth(http.HandlerFunc(uiH.DeleteSiteSubmit)))
 	mux.Handle("POST /manage/triage/rules", s.requireUIAuth(http.HandlerFunc(uiH.CreateTriageRuleSubmit)))

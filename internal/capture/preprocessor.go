@@ -1,7 +1,13 @@
 package capture
 
 import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"fmt"
+	"io"
+	"net"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -9,7 +15,35 @@ import (
 
 	"github.com/PuerkitoBio/goquery"
 	"golang.org/x/net/html"
+
+	"github.com/yunge-org/yunge/internal/security"
+	"github.com/yunge-org/yunge/internal/vault"
 )
+
+// InlineImageHost is the synthetic host assigned to rescued non-SVG Base64 images
+// so they pass through go-trafilatura's extension-based image check without hitting the network.
+const InlineImageHost = "yunge-inline.invalid"
+
+const minInlineRasterBytes = 128
+
+// InlineImageData holds decoded raster image bytes rescued from a data: URI in PreprocessHTML.
+type InlineImageData struct {
+	Data     []byte
+	MimeType string
+	Ext      string
+}
+
+// MediaFallbackToken stores a rescued <video>, <audio>, or allowlisted <iframe> sentinel.
+type MediaFallbackToken struct {
+	Token     string
+	ID        string
+	Kind      string // "video" | "audio" | "embed"
+	OrigTag   string // "video" | "audio" | "iframe"
+	Platform  string
+	Title     string
+	URL       string
+	PosterURL string
+}
 
 // FormulaToken stores a rescued KaTeX or MathJax expression and its sentinel key.
 type FormulaToken struct {
@@ -18,11 +52,15 @@ type FormulaToken struct {
 	Display bool
 }
 
-// PreprocessResult holds the normalized DOM string and rescued formula/task tokens.
+// PreprocessResult holds the normalized DOM string and rescued formula/task/inline-media tokens.
 type PreprocessResult struct {
-	HTML           string
-	Formulas       []FormulaToken
-	HasTaskMarkers bool
+	HTML                string
+	Nonce               string
+	Formulas            []FormulaToken
+	InlineImages        map[string]InlineImageData
+	DroppedInlineImages int
+	MediaFallbacks      []MediaFallbackToken
+	HasTaskMarkers      bool
 }
 
 var (
@@ -61,22 +99,27 @@ func PreprocessHTML(rawHTML string, baseURL string) (PreprocessResult, error) {
 		return PreprocessResult{}, fmt.Errorf("parse html for preprocessing: %w", err)
 	}
 	base, _ := url.Parse(baseURL)
+	nonce := generateRandomNonce()
 
-	// 1. Unwrap <noscript> blocks that contain real <img> tags.
+	// 1. Unwrap <noscript> blocks that contain real <picture> or <img> tags.
+	// Preserve <picture> intact so step 2a can still pick the best non-AVIF <source>.
 	// golang.org/x/net/html parses children of <noscript> directly as DOM nodes without scripting.
 	doc.Find("noscript").Each(func(_ int, ns *goquery.Selection) {
+		pics := ns.Find("picture")
 		imgs := ns.Find("img")
-		if imgs.Length() == 0 {
+		if pics.Length() == 0 && imgs.Length() == 0 {
 			inner := strings.TrimSpace(ns.Text())
-			if !strings.Contains(strings.ToLower(inner), "<img") {
+			lowerInner := strings.ToLower(inner)
+			if !strings.Contains(lowerInner, "<img") && !strings.Contains(lowerInner, "<picture") {
 				return
 			}
 			frag, parseErr := goquery.NewDocumentFromReader(strings.NewReader(inner))
 			if parseErr != nil {
 				return
 			}
+			pics = frag.Find("picture")
 			imgs = frag.Find("img")
-			if imgs.Length() == 0 {
+			if pics.Length() == 0 && imgs.Length() == 0 {
 				return
 			}
 		}
@@ -87,40 +130,64 @@ func PreprocessHTML(rawHTML string, baseURL string) (PreprocessResult, error) {
 				return
 			}
 		}
+		if pics.Length() > 0 {
+			ns.ReplaceWithSelection(pics.Clone())
+			return
+		}
 		ns.ReplaceWithSelection(imgs.Clone())
 	})
 
-	// 2a. Resolve <picture><source srcset> when the fallback <img> lacks a usable URL.
-	// Skip AVIF sources because Go's image.DecodeConfig cannot decode AVIF.
+	// 2a. Upgrade/resolve <picture><source srcset> while protecting desktop high-res <img>
+	// from narrow mobile crops, dark-mode overrides, and undecodable AVIF sources.
 	doc.Find("picture").Each(func(_ int, pic *goquery.Selection) {
 		imgs := pic.Find("img")
 		if imgs.Length() != 1 {
 			return
 		}
 		img := imgs.First()
-		if best := pickBestImageURL(img); best != "" && !isPlaceholderImageURL(best) {
-			return
-		}
-		pic.Find("source").EachWithBreak(func(_ int, srcSel *goquery.Selection) bool {
+		imgBestURL, imgScore, imgHasSrcset := evaluateImgBestCandidate(img)
+		imgNeedsFallback := imgBestURL == "" || isPlaceholderImageURL(imgBestURL) || isAVIFURL(imgBestURL)
+
+		bestSourceURL := ""
+		bestSourceScore := -1.0
+		pic.Find("source").Each(func(_ int, srcSel *goquery.Selection) {
 			typ := strings.ToLower(strings.TrimSpace(srcSel.AttrOr("type", "")))
 			if strings.Contains(typ, "avif") {
-				return true
+				return
 			}
 			if typ != "" && typ != "image/webp" && typ != "image/png" && typ != "image/jpeg" && typ != "image/jpg" && typ != "image/gif" {
-				return true
+				return
+			}
+			if isSkippedPictureMedia(srcSel.AttrOr("media", "")) {
+				return
 			}
 			srcset := strings.TrimSpace(srcSel.AttrOr("srcset", ""))
 			if srcset == "" {
 				srcset = strings.TrimSpace(srcSel.AttrOr("data-srcset", ""))
 			}
 			if srcset == "" {
-				return true
+				return
 			}
-			candidate := pickHighestSrcset(srcset)
-			if candidate == "" || isPlaceholderImageURL(candidate) || isAVIFURL(candidate) {
-				return true
+			candidate, score, ok := pickHighestNonAVIFSrcset(srcset)
+			if !ok {
+				return
 			}
-			if abs := resolveURL(base, candidate); abs != "" {
+			if bestSourceURL == "" || score > bestSourceScore {
+				bestSourceURL = candidate
+				bestSourceScore = score
+			}
+		})
+
+		shouldReplace := false
+		if bestSourceURL != "" {
+			if imgNeedsFallback {
+				shouldReplace = true
+			} else if imgHasSrcset && imgScore > 0 && bestSourceScore > imgScore {
+				shouldReplace = true
+			}
+		}
+		if shouldReplace {
+			if abs := resolveURL(base, bestSourceURL); abs != "" {
 				img.SetAttr("src", abs)
 				// Clear placeholder srcset/lazy attrs immediately so step 2b cannot overwrite src.
 				img.RemoveAttr("srcset")
@@ -128,10 +195,10 @@ func PreprocessHTML(rawHTML string, baseURL string) (PreprocessResult, error) {
 				for _, attr := range lazyImageAttrs {
 					img.RemoveAttr(attr)
 				}
-				return false
 			}
-			return true
-		})
+		}
+		pic.Find("source").Remove()
+		pic.ReplaceWithSelection(img.Clone())
 	})
 
 	// 2b. Restore lazy-loaded images and resolve relative URLs.
@@ -154,12 +221,42 @@ func PreprocessHTML(rawHTML string, baseURL string) (PreprocessResult, error) {
 		img.RemoveAttr("loading")
 	})
 
+	// 2c. Rescue valid non-SVG raster Base64 images before go-trafilatura strips data: URIs.
+	// Disguised SVGs, pixel bombs, tiny placeholders (< 128 B), and unsupported data:image/* URIs
+	// are removed outright so they never bloat article.md or lock partial status.
+	var inlineImages map[string]InlineImageData
+	droppedInline := 0
+	doc.Find("img").Each(func(_ int, img *goquery.Selection) {
+		src := strings.TrimSpace(img.AttrOr("src", ""))
+		if !strings.HasPrefix(strings.ToLower(src), "data:") {
+			return
+		}
+		rescued, ok := decodeAndValidateBase64Image(src)
+		if !ok {
+			droppedInline++
+			img.Remove()
+			return
+		}
+		if inlineImages == nil {
+			inlineImages = make(map[string]InlineImageData)
+		}
+		idx := len(inlineImages)
+		synthURL := fmt.Sprintf("https://%s/%s/%d.%s", InlineImageHost, nonce, idx, rescued.Ext)
+		inlineImages[synthURL] = rescued
+		img.SetAttr("src", synthURL)
+	})
+
 	doc.Find("a[href]").Each(func(_ int, a *goquery.Selection) {
 		href, _ := a.Attr("href")
 		if abs := resolveURL(base, href); abs != "" {
 			a.SetAttr("href", abs)
 		}
 	})
+
+	// 2d. Remove hidden nodes early, then convert <video>, <audio>, and allowlisted <iframe>
+	// embeds into random-nonce sentinels so they survive go-trafilatura and SanitizeHTML.
+	doc.Find("[hidden], .sr-only, .visually-hidden, .screen-reader-text").Remove()
+	mediaFallbacks := replaceMediaWithSentinels(doc, base, nonce)
 
 	// 3. Rescue KaTeX and MathJax formulas into sentinel tokens.
 	var formulas []FormulaToken
@@ -214,8 +311,7 @@ func PreprocessHTML(rawHTML string, baseURL string) (PreprocessResult, error) {
 		}
 	})
 
-	// 3b. Strip explicitly hidden/screen-reader-only nodes and heading permalink anchors.
-	doc.Find("[hidden], .sr-only, .visually-hidden, .screen-reader-text").Remove()
+	// 3b. Strip heading permalink anchors (hidden nodes were already removed before step 2d).
 	doc.Find("h1 a, h2 a, h3 a, h4 a, h5 a, h6 a").Each(func(_ int, a *goquery.Selection) {
 		if isCaptureHeadingAnchor(a, base) {
 			a.Remove()
@@ -360,9 +456,13 @@ func PreprocessHTML(rawHTML string, baseURL string) (PreprocessResult, error) {
 		return PreprocessResult{}, fmt.Errorf("render preprocessed html: %w", err)
 	}
 	return PreprocessResult{
-		HTML:           rendered,
-		Formulas:       formulas,
-		HasTaskMarkers: hasTaskMarkers,
+		HTML:                rendered,
+		Nonce:               nonce,
+		Formulas:            formulas,
+		InlineImages:        inlineImages,
+		DroppedInlineImages: droppedInline,
+		MediaFallbacks:      mediaFallbacks,
+		HasTaskMarkers:      hasTaskMarkers,
 	}, nil
 }
 
@@ -588,10 +688,50 @@ func pickBestImageURL(img *goquery.Selection) string {
 
 func isAVIFURL(raw string) bool {
 	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return false
+	}
+	if strings.Contains(s, "f_avif") || strings.Contains(s, "format=avif") || strings.Contains(s, "fm=avif") {
+		return true
+	}
 	if idx := strings.IndexAny(s, "?#"); idx >= 0 {
+		q := s[idx+1:]
+		if strings.Contains(q, "format=avif") || strings.Contains(q, "fm=avif") || strings.Contains(q, "type=avif") {
+			return true
+		}
 		s = s[:idx]
 	}
 	return strings.HasSuffix(s, ".avif")
+}
+
+func isSkippedPictureMedia(media string) bool {
+	m := strings.ToLower(strings.TrimSpace(media))
+	if m == "" {
+		return false
+	}
+	compact := strings.ReplaceAll(m, " ", "")
+	return strings.Contains(compact, "prefers-color-scheme:dark") ||
+		strings.Contains(compact, "max-width") ||
+		strings.Contains(compact, "max-device-width") ||
+		strings.Contains(compact, "prefers-reduced-motion") ||
+		strings.Contains(compact, "print")
+}
+
+func evaluateImgBestCandidate(img *goquery.Selection) (bestURL string, score float64, hasSrcset bool) {
+	for _, attr := range lazyImageAttrs {
+		if v := strings.TrimSpace(img.AttrOr(attr, "")); isLikelyLazyImageURL(attr, v) {
+			return v, 0, false
+		}
+	}
+	for _, attr := range []string{"data-srcset", "srcset"} {
+		if v := strings.TrimSpace(img.AttrOr(attr, "")); v != "" {
+			if u, s, ok := pickHighestNonAVIFSrcset(v); ok {
+				return u, s, true
+			}
+			// If srcset exists solely with AVIF/placeholder entries, fall through so <source> can rescue it.
+		}
+	}
+	return strings.TrimSpace(img.AttrOr("src", "")), 0, false
 }
 
 func isSrcsetSpace(b byte) bool {
@@ -601,6 +741,14 @@ func isSrcsetSpace(b byte) bool {
 // pickHighestSrcset parses srcset per the WHATWG image-candidate-string algorithm so
 // commas embedded in CDN transform paths (e.g. Substack/Cloudinary) stay intact.
 func pickHighestSrcset(srcset string) string {
+	u, _, ok := pickHighestNonAVIFSrcset(srcset)
+	if !ok {
+		return ""
+	}
+	return u
+}
+
+func pickHighestNonAVIFSrcset(srcset string) (string, float64, bool) {
 	bestURL := ""
 	bestScore := -1.0
 	i := 0
@@ -633,28 +781,279 @@ func pickHighestSrcset(srcset string) string {
 				i++
 			}
 		}
-		if candidate == "" {
+		if candidate == "" || isPlaceholderImageURL(candidate) || isAVIFURL(candidate) {
 			continue
 		}
-		score := 1.0
+		score := 0.0
 		if fields := strings.Fields(descriptor); len(fields) > 0 {
 			desc := strings.ToLower(fields[0])
 			if strings.HasSuffix(desc, "w") {
-				if v, err := strconv.ParseFloat(strings.TrimSuffix(desc, "w"), 64); err == nil {
+				if v, err := strconv.ParseFloat(strings.TrimSuffix(desc, "w"), 64); err == nil && v > 0 {
 					score = v
 				}
 			} else if strings.HasSuffix(desc, "x") {
-				if v, err := strconv.ParseFloat(strings.TrimSuffix(desc, "x"), 64); err == nil {
+				if v, err := strconv.ParseFloat(strings.TrimSuffix(desc, "x"), 64); err == nil && v > 0 {
 					score = v * 1000
 				}
 			}
 		}
-		if score > bestScore {
+		if bestURL == "" || score > bestScore {
 			bestScore = score
 			bestURL = candidate
 		}
 	}
-	return bestURL
+	if bestURL == "" {
+		return "", -1, false
+	}
+	return bestURL, bestScore, true
+}
+
+func generateRandomNonce() string {
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		// Fallback should never happen in Go on modern OSes.
+		return "000000000000000000000000"
+	}
+	return hex.EncodeToString(b[:])
+}
+
+var allowedInlineRasterMIMEs = map[string]struct {
+	mime string
+	ext  string
+}{
+	"image/png":  {mime: "image/png", ext: "png"},
+	"image/jpeg": {mime: "image/jpeg", ext: "jpg"},
+	"image/jpg":  {mime: "image/jpeg", ext: "jpg"},
+	"image/gif":  {mime: "image/gif", ext: "gif"},
+	"image/webp": {mime: "image/webp", ext: "webp"},
+}
+
+func decodeAndValidateBase64Image(dataURI string) (InlineImageData, bool) {
+	comma := strings.IndexByte(dataURI, ',')
+	if comma < 6 {
+		return InlineImageData{}, false
+	}
+	header := dataURI[5:comma]
+	parts := strings.Split(header, ";")
+	if len(parts) < 2 {
+		return InlineImageData{}, false
+	}
+	if !strings.EqualFold(strings.TrimSpace(parts[len(parts)-1]), "base64") {
+		return InlineImageData{}, false
+	}
+	rawMIME := strings.ToLower(strings.TrimSpace(parts[0]))
+	spec, allowed := allowedInlineRasterMIMEs[rawMIME]
+	if !allowed {
+		return InlineImageData{}, false
+	}
+
+	payload := strings.Map(func(r rune) rune {
+		switch r {
+		case ' ', '\t', '\r', '\n', '\f':
+			return -1
+		default:
+			return r
+		}
+	}, dataURI[comma+1:])
+	payload = strings.TrimRight(payload, "=")
+	if payload == "" {
+		return InlineImageData{}, false
+	}
+	// Quick upper-bound check before allocating decoder buffers.
+	if int64((len(payload)*3)/4) > security.MaxImageBytes+4 {
+		return InlineImageData{}, false
+	}
+	dec := base64.NewDecoder(base64.RawStdEncoding, strings.NewReader(payload))
+	raw, err := io.ReadAll(io.LimitReader(dec, security.MaxImageBytes+1))
+	if err != nil {
+		return InlineImageData{}, false
+	}
+	if int64(len(raw)) > security.MaxImageBytes || len(raw) < minInlineRasterBytes {
+		return InlineImageData{}, false
+	}
+	// Guard against SVG payloads disguised under raster MIME headers and pixel bombs.
+	if _, _, _, dimErr := security.CheckImageDimensions(raw); dimErr != nil {
+		return InlineImageData{}, false
+	}
+	return InlineImageData{
+		Data:     raw,
+		MimeType: spec.mime,
+		Ext:      spec.ext,
+	}, true
+}
+
+var iframePlatformAllowlist = map[string]string{
+	"www.youtube.com":          "YouTube 视频",
+	"youtube.com":              "YouTube 视频",
+	"www.youtube-nocookie.com": "YouTube 视频",
+	"youtube-nocookie.com":     "YouTube 视频",
+	"youtu.be":                 "YouTube 视频",
+	"player.bilibili.com":      "哔哩哔哩视频",
+	"player.vimeo.com":         "Vimeo 视频",
+	"vimeo.com":                "Vimeo 视频",
+	"asciinema.org":            "Asciinema 终端录屏",
+	"codepen.io":               "CodePen 代码演示",
+	"codesandbox.io":           "CodeSandbox 代码沙盒",
+}
+
+func isHiddenOrZeroMedia(sel *goquery.Selection) bool {
+	if _, hasHidden := sel.Attr("hidden"); hasHidden {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(sel.AttrOr("aria-hidden", "")), "true") {
+		return true
+	}
+	style := strings.ToLower(strings.ReplaceAll(sel.AttrOr("style", ""), " ", ""))
+	if strings.Contains(style, "display:none") || strings.Contains(style, "visibility:hidden") {
+		return true
+	}
+	isZeroDim := func(val string) bool {
+		v := strings.ToLower(strings.TrimSpace(val))
+		v = strings.TrimSuffix(v, "px")
+		return v == "0"
+	}
+	if w, ok := sel.Attr("width"); ok && isZeroDim(w) {
+		return true
+	}
+	if h, ok := sel.Attr("height"); ok && isZeroDim(h) {
+		return true
+	}
+	return false
+}
+
+func isNoiseMediaContainer(sel *goquery.Selection) bool {
+	return sel.ParentsFiltered("nav, aside, footer, header, .sidebar, .comments, #comments").Length() > 0
+}
+
+func isPublicRemoteMediaURL(raw string) bool {
+	if !vault.IsSafeRemoteHTTPURL(raw) {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+			return false
+		}
+	}
+	return true
+}
+
+func replaceMediaWithSentinels(doc *goquery.Document, base *url.URL, nonce string) []MediaFallbackToken {
+	var out []MediaFallbackToken
+	addToken := func(el *goquery.Selection, kind, origTag, platform, title, mediaURL, posterURL string) {
+		idx := len(out)
+		// Omit underscores so html-to-markdown never escapes them as \_.
+		tok := fmt.Sprintf("YUNGEMEDIA%sX%dEND", nonce, idx)
+		sum := sha256.Sum256([]byte(kind + ":" + mediaURL + ":" + strconv.Itoa(idx)))
+		id := fmt.Sprintf("m_%d_%s", idx, hex.EncodeToString(sum[:4]))
+		out = append(out, MediaFallbackToken{
+			Token:     tok,
+			ID:        id,
+			Kind:      kind,
+			OrigTag:   origTag,
+			Platform:  platform,
+			Title:     vault.SanitizeMarkerText(title, 120),
+			URL:       mediaURL,
+			PosterURL: posterURL,
+		})
+		el.ReplaceWithHtml(`<p data-yunge-media-tag="` + origTag + `">` + tok + `</p>`)
+	}
+
+	doc.Find("video, audio").Each(func(_ int, el *goquery.Selection) {
+		origTag := strings.ToLower(goquery.NodeName(el))
+		if isHiddenOrZeroMedia(el) || isNoiseMediaContainer(el) {
+			el.Remove()
+			return
+		}
+		rawSrc := strings.TrimSpace(el.AttrOr("src", ""))
+		if rawSrc == "" {
+			rawSrc = strings.TrimSpace(el.Find("source[src]").First().AttrOr("src", ""))
+		}
+		if rawSrc == "" {
+			rawSrc = strings.TrimSpace(el.AttrOr("data-src", ""))
+		}
+		if strings.HasPrefix(strings.ToLower(rawSrc), "blob:") || rawSrc == "" {
+			el.Remove()
+			return
+		}
+		absURL := resolveURL(base, rawSrc)
+		if !isPublicRemoteMediaURL(absURL) {
+			el.Remove()
+			return
+		}
+		kind := "video"
+		platform := "视频内容"
+		if origTag == "audio" {
+			kind = "audio"
+			platform = "音频内容"
+		}
+		posterURL := ""
+		if origTag == "video" {
+			rawPoster := strings.TrimSpace(el.AttrOr("poster", ""))
+			if rawPoster == "" {
+				rawPoster = strings.TrimSpace(el.AttrOr("data-poster", ""))
+			}
+			if rawPoster != "" {
+				if absPoster := resolveURL(base, rawPoster); isPublicRemoteMediaURL(absPoster) {
+					posterURL = absPoster
+				}
+			}
+		}
+		title := el.AttrOr("title", "")
+		if strings.TrimSpace(title) == "" {
+			title = el.AttrOr("aria-label", "")
+		}
+		addToken(el, kind, origTag, platform, title, absURL, posterURL)
+	})
+
+	doc.Find("iframe").Each(func(_ int, el *goquery.Selection) {
+		if isHiddenOrZeroMedia(el) || isNoiseMediaContainer(el) {
+			el.Remove()
+			return
+		}
+		if _, hasSrcdoc := el.Attr("srcdoc"); hasSrcdoc {
+			el.Remove()
+			return
+		}
+		rawSrc := strings.TrimSpace(el.AttrOr("src", ""))
+		if rawSrc == "" {
+			rawSrc = strings.TrimSpace(el.AttrOr("data-src", ""))
+		}
+		if rawSrc == "" || strings.HasPrefix(strings.ToLower(rawSrc), "blob:") {
+			el.Remove()
+			return
+		}
+		absURL := resolveURL(base, rawSrc)
+		if !isPublicRemoteMediaURL(absURL) {
+			el.Remove()
+			return
+		}
+		u, err := url.Parse(absURL)
+		if err != nil {
+			el.Remove()
+			return
+		}
+		host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+		platform, ok := iframePlatformAllowlist[host]
+		if !ok {
+			el.Remove()
+			return
+		}
+		title := el.AttrOr("title", "")
+		if strings.TrimSpace(title) == "" {
+			title = el.AttrOr("aria-label", "")
+		}
+		addToken(el, "embed", "iframe", platform, title, absURL, "")
+	})
+
+	return out
 }
 
 func isPlaceholderImageURL(raw string) bool {

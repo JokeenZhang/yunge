@@ -218,7 +218,7 @@
       {{range .Jobs}}
       <tr>
         <td>#{{.ID}}</td>
-        <td>{{jobTypeLabel .JobType}}</td>
+        <td>{{jobTypeLabel .JobType}}{{if .ForceOverwrite}} <span class="badge badge-warn">强制覆写</span>{{end}}</td>
         <td style="max-width:360px; word-break:break-all;">{{.TargetURL}}</td>
         <td>
           <span class="badge {{jobStatusBadge .Status}}"{{if eq .Status "dead_letter"}} title="自动重试已达上限（默认 3 次）仍失败，排查后可手动重试"{{else if eq .Status "done"}} title="执行成功，历史记录保留 7 天后自动清理"{{end}}>{{jobStatusLabel .Status}}</span>

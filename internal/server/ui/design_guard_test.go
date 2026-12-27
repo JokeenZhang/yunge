@@ -132,4 +132,55 @@ func TestDesignSystemRegressionGuards(t *testing.T) {
 			checkJSDialogs(extPath, extText)
 		}
 	}
+
+	// 6. Verify shared jobTypeLabel mapping covers localize_images and new remediation blocks use zero inline styles.
+	if got := jobTypeLabelText("localize_images"); got != "重试保存配图" {
+		t.Errorf("jobTypeLabelText(localize_images) = %q, want %q", got, "重试保存配图")
+	}
+	for _, tplName := range []string{"layout.html", "article.html", "sites.html", "list.html"} {
+		raw, rErr := fs.ReadFile(embeddedFS, "templates/"+tplName)
+		if rErr != nil {
+			t.Fatalf("read template %s: %v", tplName, rErr)
+		}
+		txt := string(raw)
+		for _, marker := range []string{`id="bulk-repair-modal"`, `id="degradation-banner"`, `class="manage-recapture-banner"`} {
+			idx := strings.Index(txt, marker)
+			if idx < 0 {
+				continue
+			}
+			end := idx + 1200
+			if end > len(txt) {
+				end = len(txt)
+			}
+			if strings.Contains(txt[idx:end], `style="`) {
+				t.Errorf("template %s block %s must not contain inline style attributes", tplName, marker)
+			}
+		}
+	}
+
+	// 7. Guard admin_maintenance.html against inline styles, engineering jargon, and raw enums.
+	maintRaw, err := fs.ReadFile(embeddedFS, "templates/admin_maintenance.html")
+	if err != nil {
+		t.Fatalf("read admin_maintenance.html: %v", err)
+	}
+	maintTxt := string(maintRaw)
+	if strings.Contains(maintTxt, `style="`) {
+		t.Errorf("admin_maintenance.html must not contain inline style attributes")
+	}
+	gcWordRE := regexp.MustCompile(`\bGC\b`)
+	for _, forbidden := range []string{"Dry-Run", ".staging/", ".vpack", "dead_letter"} {
+		if strings.Contains(maintTxt, forbidden) {
+			t.Errorf("admin_maintenance.html must not expose engineering jargon %q", forbidden)
+		}
+	}
+	if gcWordRE.MatchString(maintTxt) {
+		t.Errorf("admin_maintenance.html must not expose bare GC jargon")
+	}
+	if FormatBytes(512) != "512 B" || FormatBytes(2048) != "2.0 KB" || FormatBytes(3*1024*1024) != "3.0 MB" ||
+		FormatBytes(2*1024*1024*1024) != "2.00 GB" || FormatBytes(2*1024*1024*1024*1024) != "2.00 TB" {
+		t.Errorf("FormatBytes returned unexpected unit formatting")
+	}
+	if MaintHealthLabel("healthy") != "健康" || MaintTaskTypeLabel("pack_cold") != "冷归档" || MaintTaskStatusBadge("running") != "badge-accent" {
+		t.Errorf("maintenance UI label helpers returned unexpected values")
+	}
 }

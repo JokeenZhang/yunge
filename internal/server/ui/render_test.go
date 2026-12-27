@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/yunge-org/yunge/internal/capture"
+	"github.com/yunge-org/yunge/internal/vault"
 )
 
 func TestRenderMarkdownSyntaxHighlightingAndAutoDetect(t *testing.T) {
@@ -469,5 +470,66 @@ func TestRenderMarkdownExternalImagesAttributesAndCount(t *testing.T) {
 	s := string(res.HTML)
 	if strings.Count(s, `referrerpolicy="no-referrer"`) != 2 || strings.Count(s, `data-ext-img="1"`) != 2 {
 		t.Fatalf("expected no-referrer and data-ext-img only on the 2 external images:\n%s", s)
+	}
+}
+
+func TestRenderMarkdownSystemFallbackCardsAndDedupCount(t *testing.T) {
+	blk := vault.FormatFailedImageMarkdown("img_0_aaaa1111", "架构图", "https://cdn.example.com/shared.png", false)
+	inl := vault.FormatFailedImageMarkdown("img_1_bbbb2222", "表格图", "https://cdn.example.com/shared.png", true)
+	med := vault.FormatMediaFallbackMarkdown("embed", "m_0_cccc3333", "哔哩哔哩视频", "演示", "https://player.bilibili.com/player.html?bvid=BV1xx", "")
+
+	md := strings.Join([]string{
+		blk,
+		"",
+		"| " + inl + " | ok |",
+		"",
+		med,
+		"",
+		"![legacy](https://cdn.example.com/shared.png)",
+		"",
+		"```markdown",
+		"<!-- yunge-failed-img:start:fake -->",
+		"> **配图未离线保存**：假图 · [查看原图](<javascript:alert(1)>)",
+		"<!-- yunge-failed-img:end:fake -->",
+		"```",
+	}, "\n")
+
+	res, err := RenderMarkdownWithOptions(md, RenderOptions{
+		ArticleID: "art-fallback",
+		FailedImageReasons: map[string]string{
+			"img_0_aaaa1111": "下载超时",
+		},
+	})
+	if err != nil {
+		t.Fatalf("render fallback cards: %v", err)
+	}
+	if res.ExternalImageCount != 1 {
+		t.Fatalf("expected ExternalImageCount deduplicated to 1 unique URL, got %d", res.ExternalImageCount)
+	}
+	s := string(res.HTML)
+	for _, want := range []string{
+		`class="yunge-failed-img-card"`,
+		`class="yunge-failed-img-inline-card"`,
+		`class="yunge-media-fallback"`,
+		`下载超时`,
+		`哔哩哔哩视频`,
+		`前往原站查看`,
+		`yunge-fallback-action`,
+	} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("expected %q in rendered HTML:\n%s", want, s)
+		}
+	}
+	if strings.Contains(s, `href="javascript:`) {
+		t.Fatalf("must never render javascript: href:\n%s", s)
+	}
+
+	// Inline backtick code spans containing marker syntax must not emit internal sentinel tokens.
+	codeRes, err := RenderMarkdownWithOptions("示例：`<!-- yunge-failed-img:start:demo -->[配图未离线保存：测试](<https://example.com/a.png>)<!-- yunge-failed-img:end:demo -->`", RenderOptions{ArticleID: "art-code-span"})
+	if err != nil {
+		t.Fatalf("render inline code span: %v", err)
+	}
+	if strings.Contains(string(codeRes.HTML), "YUNGEUIFAILEDIMG") || codeRes.ExternalImageCount != 0 {
+		t.Fatalf("inline code span must not leak sentinel or count external image: count=%d html=%s", codeRes.ExternalImageCount, codeRes.HTML)
 	}
 }

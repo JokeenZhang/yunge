@@ -22,6 +22,9 @@ import (
 
 const maxLocalizeImagesPerRun = 60
 
+// ErrArticleNoVaultPath is returned when LocalizeExternalImages targets an article without offline files.
+var ErrArticleNoVaultPath = errors.New("article has no offline vault path")
+
 // LocalizeImageFailure reports a single external image that could not be localized.
 type LocalizeImageFailure struct {
 	URL    string `json:"url"`
@@ -34,6 +37,8 @@ type LocalizeImagesResult struct {
 	TotalExternal  int                    `json:"total_external"`
 	LocalizedCount int                    `json:"localized_count"`
 	FailedCount    int                    `json:"failed_count"`
+	RemainingCount int                    `json:"remaining_count"`
+	Truncated      bool                   `json:"truncated,omitempty"`
 	Failures       []LocalizeImageFailure `json:"failures,omitempty"`
 	PromotedToHot  bool                   `json:"promoted_to_hot,omitempty"`
 }
@@ -63,7 +68,7 @@ func (p *Pipeline) LocalizeExternalImages(ctx context.Context, articleID string)
 		return LocalizeImagesResult{}, err
 	}
 	if art.VaultRelPath == "" {
-		return LocalizeImagesResult{}, fmt.Errorf("article has no offline vault path")
+		return LocalizeImagesResult{}, ErrArticleNoVaultPath
 	}
 
 	isCold := art.StorageTier == "cold" || vault.IsColdPath(art.VaultRelPath)
@@ -94,23 +99,85 @@ func (p *Pipeline) LocalizeExternalImages(ctx context.Context, articleID string)
 		return LocalizeImagesResult{}, fmt.Errorf("read meta.json: %w", err)
 	}
 
-	externalURLs, truncated := collectArticleExternalImageURLs(rawMD, rawClean, maxLocalizeImagesPerRun)
-	if len(externalURLs) == 0 && !truncated {
-		if canPromoteToArchived(art) {
-			art.ArchiveStatus = "archived"
-			art.ArchiveDetail = ""
-			art.UpdatedAt = meta.NowRFC3339()
-			if updated, uErr := p.metaDB.UpsertArticle(ctx, art); uErr != nil {
-				return LocalizeImagesResult{}, fmt.Errorf("update article status after empty scan: %w", uErr)
-			} else {
-				art = updated
-			}
-			if !isCold {
-				if sErr := vault.SyncArticleMeta(p.vaultDir, art); sErr != nil {
-					p.logger.Warn("sync meta.json after clearing partial status failed", "article_id", art.ID, "err", sErr)
-				}
+	// Collect recoverable unique remote URLs from:
+	// 1. meta.json FailedImages (keeping per-ID anchor metadata),
+	// 2. any failed-image anchors parsed from article.md missing from meta.json,
+	// 3. legacy raw http/https image links inside article.md / clean.html.
+	anchorsByID := make(map[string]vault.FailedImageAnchor)
+	for _, anc := range vault.ParseFailedImageAnchors(rawMD) {
+		anchorsByID[anc.ID] = anc
+	}
+	failedByID := make(map[string]vault.FailedImageEntry, len(am.FailedImages))
+	for _, fe := range am.FailedImages {
+		if !vault.IsSafeRemoteHTTPURL(fe.URL) || !vault.IsSafeMarkerID(fe.ID) {
+			continue
+		}
+		failedByID[fe.ID] = fe
+	}
+	// Backfill any valid article.md anchor missing from am.FailedImages.
+	for id, anc := range anchorsByID {
+		if _, exists := failedByID[id]; !exists && vault.IsSafeRemoteHTTPURL(anc.URL) {
+			failedByID[id] = vault.FailedImageEntry{
+				ID:  anc.ID,
+				URL: anc.URL,
+				Alt: anc.Alt,
 			}
 		}
+	}
+
+	seenURL := make(map[string]struct{})
+	externalURLs := make([]string, 0, len(failedByID))
+	idsByURL := make(map[string][]string)
+	truncated := false
+	addURL := func(u string) {
+		u = strings.TrimSpace(u)
+		if !vault.IsSafeRemoteHTTPURL(u) {
+			return
+		}
+		if _, exists := seenURL[u]; exists {
+			return
+		}
+		if maxLocalizeImagesPerRun > 0 && len(externalURLs) >= maxLocalizeImagesPerRun {
+			truncated = true
+			return
+		}
+		seenURL[u] = struct{}{}
+		externalURLs = append(externalURLs, u)
+	}
+	// Keep deterministic order by traversing am.FailedImages first, then any parsed anchor fallback.
+	for _, fe := range am.FailedImages {
+		if _, ok := failedByID[fe.ID]; !ok {
+			continue
+		}
+		idsByURL[fe.URL] = append(idsByURL[fe.URL], fe.ID)
+		addURL(fe.URL)
+	}
+	for _, anc := range vault.ParseFailedImageAnchors(rawMD) {
+		if _, ok := failedByID[anc.ID]; !ok {
+			continue
+		}
+		alreadyListed := false
+		for _, eid := range idsByURL[anc.URL] {
+			if eid == anc.ID {
+				alreadyListed = true
+				break
+			}
+		}
+		if !alreadyListed {
+			idsByURL[anc.URL] = append(idsByURL[anc.URL], anc.ID)
+		}
+		addURL(anc.URL)
+	}
+	legacyURLs, legacyTrunc := collectArticleExternalImageURLs(rawMD, rawClean, 0)
+	if legacyTrunc {
+		truncated = true
+	}
+	for _, lu := range legacyURLs {
+		addURL(lu)
+	}
+
+	// Never falsely promote a partial/needs_manual article when zero recoverable URLs exist.
+	if len(externalURLs) == 0 && !truncated {
 		return LocalizeImagesResult{
 			Article:       art,
 			TotalExternal: 0,
@@ -134,44 +201,55 @@ func (p *Pipeline) LocalizeExternalImages(ctx context.Context, articleID string)
 
 	referer := firstNonEmpty(art.OriginalURL, art.CanonicalURL)
 	rewrites := make(map[string]string)
+	failureReasonByURL := make(map[string]string)
 	var failures []LocalizeImageFailure
 	for _, imgURL := range externalURLs {
 		if fetchCtx.Err() != nil {
+			reason := "请求已取消或超时"
+			failureReasonByURL[imgURL] = reason
 			failures = append(failures, LocalizeImageFailure{
 				URL:    logging.RedactURL(imgURL),
-				Reason: "请求已取消或超时",
+				Reason: reason,
 			})
 			continue
 		}
 		if totalBytes >= security.MaxArticleTotalBytes {
+			reason := "文章媒体总大小已达安全上限（50 MB）"
+			failureReasonByURL[imgURL] = reason
 			failures = append(failures, LocalizeImageFailure{
 				URL:    logging.RedactURL(imgURL),
-				Reason: "文章媒体总大小已达安全上限（50 MB）",
+				Reason: reason,
 			})
 			continue
 		}
 
 		rawImg, mimeType, fetchErr := fetchImageWithRefererFallback(fetchCtx, p.httpClient, imgURL, referer, p.userAgent)
 		if fetchErr != nil {
+			reason := classifyImageFetchError(fetchErr)
+			failureReasonByURL[imgURL] = reason
 			failures = append(failures, LocalizeImageFailure{
 				URL:    logging.RedactURL(imgURL),
-				Reason: classifyImageFetchError(fetchErr),
+				Reason: reason,
 			})
 			continue
 		}
 		if totalBytes+int64(len(rawImg)) > security.MaxArticleTotalBytes {
+			reason := "文章媒体总大小已达安全上限（50 MB）"
+			failureReasonByURL[imgURL] = reason
 			failures = append(failures, LocalizeImageFailure{
 				URL:    logging.RedactURL(imgURL),
-				Reason: "文章媒体总大小已达安全上限（50 MB）",
+				Reason: reason,
 			})
 			continue
 		}
 
 		blob, _, ingestErr := p.mediaStore.Ingest(ctx, rawImg, mimeType, imgURL)
 		if ingestErr != nil {
+			reason := classifyImageFetchError(ingestErr)
+			failureReasonByURL[imgURL] = reason
 			failures = append(failures, LocalizeImageFailure{
 				URL:    logging.RedactURL(imgURL),
-				Reason: classifyImageFetchError(ingestErr),
+				Reason: reason,
 			})
 			continue
 		}
@@ -192,32 +270,82 @@ func (p *Pipeline) LocalizeExternalImages(ctx context.Context, articleID string)
 		}
 	}
 
+	// Build updated FailedImages list using differential removal by ID so untouched items (#61..N) survive.
+	succeededIDs := make(map[string]struct{})
+	for imgURL := range rewrites {
+		for _, id := range idsByURL[imgURL] {
+			succeededIDs[id] = struct{}{}
+		}
+	}
+	remainingFailed := make([]vault.FailedImageEntry, 0, len(am.FailedImages))
+	remainingURLSet := make(map[string]struct{})
+	addedFailedID := make(map[string]struct{})
+	for _, fe := range am.FailedImages {
+		if _, done := succeededIDs[fe.ID]; done {
+			continue
+		}
+		if reason, ok := failureReasonByURL[fe.URL]; ok {
+			fe.Reason = reason
+		}
+		remainingFailed = append(remainingFailed, fe)
+		addedFailedID[fe.ID] = struct{}{}
+		if vault.IsSafeRemoteHTTPURL(fe.URL) {
+			remainingURLSet[fe.URL] = struct{}{}
+		}
+	}
+	for _, anc := range vault.ParseFailedImageAnchors(rawMD) {
+		if _, done := succeededIDs[anc.ID]; done {
+			continue
+		}
+		if _, already := addedFailedID[anc.ID]; already {
+			continue
+		}
+		fe := vault.FailedImageEntry{
+			ID:  anc.ID,
+			URL: anc.URL,
+			Alt: anc.Alt,
+		}
+		if reason, ok := failureReasonByURL[anc.URL]; ok {
+			fe.Reason = reason
+		}
+		remainingFailed = append(remainingFailed, fe)
+		addedFailedID[anc.ID] = struct{}{}
+		if vault.IsSafeRemoteHTTPURL(anc.URL) {
+			remainingURLSet[anc.URL] = struct{}{}
+		}
+	}
+	for _, lu := range legacyURLs {
+		if _, done := rewrites[lu]; !done && vault.IsSafeRemoteHTTPURL(lu) {
+			remainingURLSet[lu] = struct{}{}
+		}
+	}
+
 	localizedCount := len(rewrites)
-	remaining := len(externalURLs) - localizedCount
+	remaining := len(remainingURLSet)
 	nextStatus := art.ArchiveStatus
 	nextDetail := art.ArchiveDetail
-	if remaining == 0 && !truncated {
+	if remaining == 0 && len(remainingFailed) == 0 && !truncated && localizedCount > 0 {
 		if canPromoteToArchived(art) {
 			nextStatus = "archived"
 			nextDetail = ""
 		}
-	} else if truncated && remaining == 0 {
+	} else if truncated && len(failures) == 0 {
 		if art.ArchiveStatus == "archived" || art.ArchiveStatus == "partial" {
 			nextStatus = "partial"
-			nextDetail = fmt.Sprintf("本批已本地化 %d 张，仍有超出单次上限的外链配图待处理，请再次点击本地化", localizedCount)
+			nextDetail = fmt.Sprintf("本批已保存 %d 张配图，仍有 %d 张待处理，请再次点击「重试保存配图」", localizedCount, remaining)
 		}
 	} else {
 		switch art.ArchiveStatus {
 		case "archived", "partial":
 			nextStatus = "partial"
 			if truncated {
-				nextDetail = fmt.Sprintf("本批仍有 %d / %d 张外链配图失败（另有多余外链图待下次处理）", remaining, len(externalURLs))
+				nextDetail = fmt.Sprintf("本批已保存 %d 张，仍有 %d 张待处理或失败（单批上限 %d 张）", localizedCount, remaining, maxLocalizeImagesPerRun)
 			} else {
-				nextDetail = fmt.Sprintf("仍有 %d / 共 %d 张外链配图本地化失败，可稍后重试", remaining, len(externalURLs))
+				nextDetail = fmt.Sprintf("仍有 %d 张配图未离线保存，可稍后点击「重试保存配图」", remaining)
 			}
 		case "needs_manual":
 			if strings.Contains(art.ArchiveDetail, "配图") {
-				nextDetail = fmt.Sprintf("仍有 %d / 共 %d 张外链配图本地化失败，可稍后重试", remaining, len(externalURLs))
+				nextDetail = fmt.Sprintf("仍有 %d 张配图未离线保存，可稍后点击「重试保存配图」", remaining)
 			}
 		}
 	}
@@ -227,41 +355,66 @@ func (p *Pipeline) LocalizeExternalImages(ctx context.Context, articleID string)
 	if localizedCount > 0 {
 		newMD := rewriteMarkdownExternalImages(rawMD, rewrites)
 		newClean := rawClean
-		if rawClean != "" {
-			newClean = rewriteCleanHTMLExternalImages(rawClean, rewrites)
-		}
-
-		relDir := art.VaultRelPath
-		if isCold {
-			site, sErr := p.metaDB.GetSite(ctx, art.SiteID)
-			if sErr != nil {
-				return LocalizeImagesResult{}, fmt.Errorf("load site for cold promotion: %w", sErr)
+		for imgURL, blobRel := range rewrites {
+			for _, id := range idsByURL[imgURL] {
+				alt := ""
+				if fe, ok := failedByID[id]; ok {
+					alt = fe.Alt
+				} else if anc, ok := anchorsByID[id]; ok {
+					alt = anc.Alt
+				}
+				newMD, _ = vault.ReplaceFailedImageAnchor(newMD, id, alt, blobRel)
+				if newClean != "" {
+					newClean = replaceCleanHTMLFailedImage(newClean, id, alt, blobRel)
+				}
 			}
-			relDir = vault.ArticleRelDir(site.Mode, site.SiteKey, art.PublishedAt, art.URLHash, art.Title)
-			promoted = true
+		}
+		if newClean != "" {
+			newClean = rewriteCleanHTMLExternalImages(newClean, rewrites)
 		}
 
+		oldColdRef := ""
+		var sitePtr *meta.Site
+		relDir := art.VaultRelPath
+		var stagedRevFiles map[string]vault.RevisionSnapshot
+		var updatedDBRevFiles map[int]string
+		if site, sErr := p.metaDB.GetSite(ctx, art.SiteID); sErr == nil {
+			sitePtr = &site
+			if isCold {
+				oldColdRef = art.VaultRelPath
+				if vErr := vault.ValidateColdIndexReadable(p.vaultDir, oldColdRef); vErr != nil {
+					return LocalizeImagesResult{}, fmt.Errorf("validate cold index before localize promotion: %w", vErr)
+				}
+				relDir = vault.ArticleRelDir(site.Mode, site.SiteKey, art.PublishedAt, art.URLHash, art.Title)
+				promoted = true
+			}
+		} else if isCold {
+			return LocalizeImagesResult{}, fmt.Errorf("load site for cold promotion: %w", sErr)
+		}
+
+		if promoted && len(oldColdRevs) > 0 {
+			rf, uf, rErr := vault.ResolveColdRevisionFiles(ctx, p.metaDB, art.ID, oldColdRevs)
+			if rErr != nil {
+				return LocalizeImagesResult{}, rErr
+			}
+			stagedRevFiles = rf
+			updatedDBRevFiles = uf
+		}
+
+		// Overlay all DB personal, governance, and latest site metadata before updating image fields
+		// so cold promotion never overwrites user edits with stale cold-pack metadata.
+		vault.OverlayArticleMetaFromDB(&am, art, sitePtr)
 		am.Blobs = mergedBlobs
+		am.FailedImages = remainingFailed
 		am.ArchiveStatus = nextStatus
 		am.ArchiveDetail = nextDetail
 		am.TotalSize = int64(len(newMD)+len(newClean)) + totalBytes
 		am.ContentSHA256 = ""
 		am.UpdatedAt = now
-		am.Highlights = vault.CleanHighlightsForMeta(art.Highlights)
-		if art.ShortID != "" {
-			am.ShortID = art.ShortID
-		}
 
-		contentSHA, wErr := vault.WriteArticleAtomic(p.vaultDir, "localize_"+art.ID+"_"+meta.NewID(), relDir, am, newMD, newClean)
+		contentSHA, wErr := vault.WriteArticleWithRevisionsAtomic(p.vaultDir, "loc_"+meta.NewID(), relDir, am, newMD, newClean, stagedRevFiles)
 		if wErr != nil {
 			return LocalizeImagesResult{}, fmt.Errorf("write localized article atomically: %w", wErr)
-		}
-		if promoted {
-			for _, crev := range oldColdRevs {
-				if _, rErr := vault.WriteRevisionSnapshot(p.vaultDir, relDir, crev); rErr != nil {
-					return LocalizeImagesResult{}, fmt.Errorf("migrate cold revision rev=%d: %w", crev.RevNo, rErr)
-				}
-			}
 		}
 
 		art.ArchiveStatus = nextStatus
@@ -270,12 +423,41 @@ func (p *Pipeline) LocalizeExternalImages(ctx context.Context, articleID string)
 		art.VaultRelPath = relDir
 		art.ContentSHA256 = contentSHA
 		art.TotalSizeBytes = am.TotalSize
+		art.FTSIndexed = false
 		art.UpdatedAt = now
+		// Clear any active anti-degradation guard warning once images recover and article promotes to archived.
+		if nextStatus == "archived" {
+			art.GuardIssueCode = ""
+			art.GuardIssueDetail = ""
+			art.GuardEngine = ""
+			art.GuardAt = ""
+		}
 		saved, uErr := p.metaDB.UpsertArticle(ctx, art)
 		if uErr != nil {
 			return LocalizeImagesResult{}, fmt.Errorf("update localized article in meta db: %w", uErr)
 		}
 		art = saved
+
+		for revNo, fname := range updatedDBRevFiles {
+			if uErr := p.metaDB.UpdateArticleRevisionSnapshotFile(ctx, art.ID, revNo, fname); uErr != nil {
+				p.logger.Warn("update localized revision snapshot_file failed", "article_id", art.ID, "rev_no", revNo, "err", uErr)
+			}
+		}
+		if oldColdRef != "" {
+			if pErr := vault.PruneColdIndexEntry(p.vaultDir, oldColdRef); pErr != nil {
+				p.logger.Error("prune cold index after image localization promotion failed", "article_id", art.ID, "cold_ref", oldColdRef, "err", pErr)
+				return LocalizeImagesResult{
+					Article:        art,
+					TotalExternal:  len(externalURLs),
+					LocalizedCount: localizedCount,
+					FailedCount:    len(failures),
+					RemainingCount: remaining,
+					Truncated:      truncated,
+					Failures:       failures,
+					PromotedToHot:  promoted,
+				}, fmt.Errorf("prune cold index after image localization promotion: %w", pErr)
+			}
+		}
 
 		refs := make([]meta.ArticleBlobRef, 0, len(mergedBlobs))
 		for _, be := range mergedBlobs {
@@ -291,6 +473,9 @@ func (p *Pipeline) LocalizeExternalImages(ctx context.Context, articleID string)
 		if bErr := p.metaDB.ReplaceArticleBlobs(ctx, art.ID, refs); bErr != nil {
 			return LocalizeImagesResult{}, fmt.Errorf("replace article_blobs after localization: %w", bErr)
 		}
+		if p.onArchived != nil {
+			p.onArchived()
+		}
 	} else if nextStatus != art.ArchiveStatus || nextDetail != art.ArchiveDetail {
 		art.ArchiveStatus = nextStatus
 		art.ArchiveDetail = nextDetail
@@ -300,10 +485,21 @@ func (p *Pipeline) LocalizeExternalImages(ctx context.Context, articleID string)
 			return LocalizeImagesResult{}, fmt.Errorf("update archive status after failed localization: %w", uErr)
 		}
 		art = saved
+		// Do not promote cold-tier articles when zero images succeeded; API failures return latest reasons.
 		if !isCold {
-			if sErr := vault.SyncArticleMeta(p.vaultDir, art); sErr != nil {
-				p.logger.Warn("sync meta.json after localization status update failed", "article_id", art.ID, "err", sErr)
+			am.FailedImages = remainingFailed
+			am.ArchiveStatus = art.ArchiveStatus
+			am.ArchiveDetail = art.ArchiveDetail
+			am.UpdatedAt = now
+			if _, wErr := vault.WriteArticleAtomic(p.vaultDir, "localize_meta_"+art.ID+"_"+meta.NewID(), art.VaultRelPath, am, rawMD, rawClean); wErr != nil {
+				p.logger.Warn("write meta.json after failed localization failed", "article_id", art.ID, "err", wErr)
 			}
+		}
+	} else if !isCold && len(failureReasonByURL) > 0 {
+		am.FailedImages = remainingFailed
+		am.UpdatedAt = now
+		if _, wErr := vault.WriteArticleAtomic(p.vaultDir, "localize_meta_"+art.ID+"_"+meta.NewID(), art.VaultRelPath, am, rawMD, rawClean); wErr != nil {
+			p.logger.Warn("write meta.json failure reasons failed", "article_id", art.ID, "err", wErr)
 		}
 	}
 
@@ -312,6 +508,8 @@ func (p *Pipeline) LocalizeExternalImages(ctx context.Context, articleID string)
 		"total_external", len(externalURLs),
 		"localized", localizedCount,
 		"failed", len(failures),
+		"remaining", remaining,
+		"truncated", truncated,
 		"promoted_to_hot", promoted,
 	)
 
@@ -320,6 +518,8 @@ func (p *Pipeline) LocalizeExternalImages(ctx context.Context, articleID string)
 		TotalExternal:  len(externalURLs),
 		LocalizedCount: localizedCount,
 		FailedCount:    len(failures),
+		RemainingCount: remaining,
+		Truncated:      truncated,
 		Failures:       failures,
 		PromotedToHot:  promoted,
 	}, nil
@@ -436,6 +636,32 @@ func rewriteMarkdownExternalImages(rawMD string, rewrites map[string]string) str
 		})
 		return line
 	})
+}
+
+func replaceCleanHTMLFailedImage(rawClean, id, alt, blobRel string) string {
+	if rawClean == "" || !vault.IsSafeMarkerID(id) || blobRel == "" {
+		return rawClean
+	}
+	doc, err := goquery.NewDocumentFromReader(strings.NewReader(rawClean))
+	if err != nil {
+		return rawClean
+	}
+	target := doc.Find("#yunge-failed-img-" + id).First()
+	if target.Length() == 0 {
+		return rawClean
+	}
+	escAlt := stdhtml.EscapeString(vault.EscapeMarkdownAlt(alt))
+	escSrc := stdhtml.EscapeString(blobRel)
+	target.ReplaceWithHtml(`<img src="` + escSrc + `" alt="` + escAlt + `">`)
+	out, err := doc.Html()
+	if err != nil {
+		return rawClean
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(rawClean)), "<!doctype html>") &&
+		!strings.HasPrefix(strings.ToLower(strings.TrimSpace(out)), "<!doctype html>") {
+		return "<!doctype html>\n" + out
+	}
+	return out
 }
 
 func rewriteCleanHTMLExternalImages(rawClean string, rewrites map[string]string) string {

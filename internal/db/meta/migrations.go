@@ -499,4 +499,55 @@ CREATE INDEX IF NOT EXISTS idx_discovery_tasks_status_created
 	ON discovery_tasks(status, created_at DESC, id DESC);
 `,
 	},
+	{
+		version: 21,
+		sql: `
+-- Runtime-only anti-degradation guard warnings (not persisted in vault meta.json).
+ALTER TABLE articles ADD COLUMN guard_issue_code TEXT NOT NULL DEFAULT '';
+ALTER TABLE articles ADD COLUMN guard_issue_detail TEXT NOT NULL DEFAULT '';
+ALTER TABLE articles ADD COLUMN guard_engine TEXT NOT NULL DEFAULT '';
+ALTER TABLE articles ADD COLUMN guard_at TEXT NOT NULL DEFAULT '';
+
+-- Rebuild crawl_jobs preserving user_id, CASCADE foreign keys, and all 4 indexes,
+-- adding localize_images job_type and force_overwrite column.
+CREATE TABLE crawl_jobs_new (
+	id               INTEGER PRIMARY KEY AUTOINCREMENT,
+	user_id          TEXT NOT NULL DEFAULT '',
+	job_type         TEXT NOT NULL CHECK (job_type IN ('capture_static', 'capture_browser', 'discover_site', 'check_origin', 'check_watch', 'localize_images')),
+	article_id       TEXT REFERENCES articles(id) ON DELETE CASCADE,
+	site_id          TEXT REFERENCES sites(id) ON DELETE CASCADE,
+	target_url       TEXT NOT NULL,
+	target_host      TEXT NOT NULL,
+	priority         INTEGER NOT NULL DEFAULT 50,
+	status           TEXT NOT NULL DEFAULT 'queued'
+	                 CHECK (status IN ('queued', 'running', 'retrying', 'done', 'dead_letter', 'canceled')),
+	attempt          INTEGER NOT NULL DEFAULT 0,
+	max_attempts     INTEGER NOT NULL DEFAULT 3,
+	force_overwrite  INTEGER NOT NULL DEFAULT 0,
+	run_after        TEXT NOT NULL,
+	locked_by        TEXT,
+	lease_expires_at TEXT,
+	last_http_status INTEGER,
+	last_error       TEXT NOT NULL DEFAULT '',
+	created_at       TEXT NOT NULL,
+	finished_at      TEXT
+);
+INSERT INTO crawl_jobs_new (
+	id, user_id, job_type, article_id, site_id, target_url, target_host,
+	priority, status, attempt, max_attempts, force_overwrite, run_after, locked_by,
+	lease_expires_at, last_http_status, last_error, created_at, finished_at
+)
+SELECT
+	id, user_id, job_type, article_id, site_id, target_url, target_host,
+	priority, status, attempt, max_attempts, 0, run_after, locked_by,
+	lease_expires_at, last_http_status, last_error, created_at, finished_at
+FROM crawl_jobs;
+DROP TABLE crawl_jobs;
+ALTER TABLE crawl_jobs_new RENAME TO crawl_jobs;
+CREATE INDEX IF NOT EXISTS idx_jobs_dispatch ON crawl_jobs(status, run_after, priority, id);
+CREATE INDEX IF NOT EXISTS idx_jobs_status_id ON crawl_jobs(status, id DESC);
+CREATE INDEX IF NOT EXISTS idx_jobs_host_status_id ON crawl_jobs(target_host, status, id);
+CREATE INDEX IF NOT EXISTS idx_jobs_user_status_id ON crawl_jobs(user_id, status, id DESC);
+`,
+	},
 }

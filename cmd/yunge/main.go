@@ -27,6 +27,7 @@ import (
 	"github.com/yunge-org/yunge/internal/discovery"
 	"github.com/yunge-org/yunge/internal/globalsearch"
 	"github.com/yunge-org/yunge/internal/logging"
+	"github.com/yunge-org/yunge/internal/maintenance"
 	"github.com/yunge-org/yunge/internal/mcp"
 	"github.com/yunge-org/yunge/internal/media"
 	"github.com/yunge-org/yunge/internal/queue"
@@ -53,6 +54,8 @@ func main() {
 		err = runDiscover(args)
 	case "rebuild-index":
 		err = runRebuildIndex(args)
+	case "verify":
+		err = runVerify(args)
 	case "gc":
 		err = runGC(args)
 	case "pack-cold":
@@ -90,7 +93,8 @@ func printUsage() {
 	fmt.Println("  reset-admin-password  Reset the singleton administrator password and revoke admin sessions & API tokens")
 	fmt.Println("  capture <url>         Capture a single article immediately via L1 static pipeline")
 	fmt.Println("  discover <url>        Run Dry-Run site or GitHub repo article discovery")
-	fmt.Println("  rebuild-index         Rebuild meta.sqlite and search.sqlite from vault/ (hot + cold)")
+	fmt.Println("  rebuild-index         Rebuild meta.sqlite and search.sqlite from vault/ (hot + cold; stop serve first or use /admin/maintenance)")
+	fmt.Println("  verify                Run read-only vault integrity check (--verify-hashes for full blob SHA-256)")
 	fmt.Println("  gc                    Garbage-collect unreferenced CAS blobs under vault/_blobs/")
 	fmt.Println("  pack-cold             Pack older hot articles into seekable Zstd .vpack cold storage")
 	fmt.Println("  import-bookmarks      Enqueue URLs from a Netscape bookmarks.html file")
@@ -184,6 +188,9 @@ func runServe(args []string) error {
 	})
 	tenantMgr.SetRunner(runner)
 
+	maintMgr := maintenance.NewManager(sysDB, tenantMgr, sched, runner, logger)
+	maintMgr.RecoverOnStartup(context.Background())
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -191,9 +198,11 @@ func runServe(args []string) error {
 
 	srv, err := server.NewMultiUser(sysDB, tenantMgr, sched, runner, server.MultiUserConfig{
 		MCPReadOnly: cfg.MCPReadOnly,
+		Maintenance: maintMgr,
 	}, logger)
 	if err != nil {
 		stop()
+		maintMgr.Shutdown(context.Background())
 		runner.Wait()
 		tenantMgr.Close()
 		return err
@@ -220,6 +229,9 @@ func runServe(args []string) error {
 	select {
 	case serveErr := <-errCh:
 		stop()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		maintMgr.Shutdown(shutCtx)
 		runner.Wait()
 		tenantMgr.Close()
 		return serveErr
@@ -230,6 +242,7 @@ func runServe(args []string) error {
 		if err := httpSrv.Shutdown(shutCtx); err != nil {
 			logger.Warn("http shutdown error", "err", err)
 		}
+		maintMgr.Shutdown(shutCtx)
 		runner.Wait()
 		tenantMgr.Close()
 		return nil
@@ -332,6 +345,10 @@ func (tw targetWorkspace) metaDBPath() string   { return filepath.Join(tw.dbDir,
 func (tw targetWorkspace) searchDBPath() string { return filepath.Join(tw.dbDir, "search.sqlite") }
 
 func resolveCLIWorkspace(cfg config.Config, userSelector string) (targetWorkspace, error) {
+	return resolveCLIWorkspaceWithOptions(cfg, userSelector, false)
+}
+
+func resolveCLIWorkspaceWithOptions(cfg config.Config, userSelector string, allowDisabled bool) (targetWorkspace, error) {
 	sel := strings.TrimSpace(userSelector)
 	if sel == "" {
 		// Fall back to legacy root paths when --user is omitted and root meta.sqlite exists.
@@ -360,7 +377,7 @@ func resolveCLIWorkspace(cfg config.Config, userSelector string) (targetWorkspac
 		_ = sysDB.Close()
 		return targetWorkspace{}, fmt.Errorf("user %q is an admin account and has no archive workspace", u.Username)
 	}
-	if u.Disabled {
+	if u.Disabled && !allowDisabled {
 		_ = sysDB.Close()
 		return targetWorkspace{}, fmt.Errorf("user %q is disabled", u.Username)
 	}
@@ -391,6 +408,7 @@ func resolveAllUserWorkspaces(cfg config.Config) ([]targetWorkspace, func(), err
 			userID:   u.ID,
 			dbDir:    filepath.Join(cfg.DBDir, "users", u.ID),
 			vaultDir: filepath.Join(cfg.DataDir, "users", u.ID),
+			sysDB:    sysDB,
 		})
 	}
 	return out, func() { _ = sysDB.Close() }, nil
@@ -559,7 +577,7 @@ func runGC(args []string) error {
 		}
 		return nil
 	}
-	tw, err := resolveCLIWorkspace(cfg, *userSel)
+	tw, err := resolveCLIWorkspaceWithOptions(cfg, *userSel, true)
 	if err != nil {
 		return err
 	}
@@ -568,6 +586,13 @@ func runGC(args []string) error {
 }
 
 func gcOneWorkspace(tw targetWorkspace, graceHours int, dryRun bool) error {
+	if !dryRun {
+		unlockMaint, lErr := vault.TryLockMaintenance(tw.vaultDir)
+		if lErr != nil {
+			return fmt.Errorf("cannot run gc while another maintenance process is active: %w", lErr)
+		}
+		defer unlockMaint()
+	}
 	metaDB, err := meta.Open(tw.metaDBPath())
 	if err != nil {
 		return err
@@ -587,6 +612,85 @@ func gcOneWorkspace(tw targetWorkspace, graceHours int, dryRun bool) error {
 	return nil
 }
 
+func runVerify(args []string) error {
+	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
+	cfgFile := fs.String("config", "", "optional YAML config file path")
+	userSel := fs.String("user", "", "target username or user ID")
+	allUsers := fs.Bool("all-users", false, "verify all normal user workspaces")
+	verifyHashes := fs.Bool("verify-hashes", false, "stream-verify SHA-256 content of every blob under _blobs/")
+	graceHours := fs.Int("grace-hours", 24, "minimum age in hours for stale staging / unreferenced blob warnings")
+	verbose := fs.Bool("verbose", false, "print sample relative paths for detected issues")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *graceHours < 1 {
+		return fmt.Errorf("grace-hours must be >= 1")
+	}
+	cfg, _, closer, err := loadRuntime(*cfgFile)
+	if err != nil {
+		return err
+	}
+	if closer != nil {
+		defer func() { _ = closer.Close() }()
+	}
+	if *allUsers {
+		targets, cleanup, err := resolveAllUserWorkspaces(cfg)
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+		for _, tw := range targets {
+			if err := verifyOneWorkspace(tw, *verifyHashes, *graceHours, *verbose); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	tw, err := resolveCLIWorkspaceWithOptions(cfg, *userSel, true)
+	if err != nil {
+		return err
+	}
+	defer tw.close()
+	return verifyOneWorkspace(tw, *verifyHashes, *graceHours, *verbose)
+}
+
+func verifyOneWorkspace(tw targetWorkspace, verifyHashes bool, graceHours int, verbose bool) error {
+	var mdb *meta.DB
+	if _, statErr := os.Stat(tw.metaDBPath()); statErr == nil {
+		opened, oErr := meta.OpenReadOnly(tw.metaDBPath())
+		if oErr != nil {
+			return oErr
+		}
+		mdb = opened
+		defer func() { _ = mdb.Close() }()
+	}
+	rep, err := vault.Verify(context.Background(), tw.vaultDir, tw.dbDir, mdb, vault.VerifyOptions{
+		VerifyBlobHash:    verifyHashes,
+		StagingGraceHours: graceHours,
+		IncludePaths:      verbose,
+	})
+	if err != nil {
+		return err
+	}
+	label := "root"
+	if tw.userID != "" {
+		label = tw.userID
+	}
+	fmt.Printf("[%s] Verify status=%s hot=%d cold=%d db=%d hot_bytes=%d cold_bytes=%d blobs_bytes=%d db_bytes=%d stale_staging=%d unref_blobs=%d issues=%d\n",
+		label, rep.Status, rep.HotArticles, rep.ColdArticles, rep.DBArticles,
+		rep.HotBytes, rep.ColdBytes, rep.BlobsBytes, rep.DBBytes,
+		rep.StaleStagingItems, rep.UnreferencedBlobs, len(rep.Issues))
+	for _, iss := range rep.Issues {
+		fmt.Printf("  - [%s] %s: %d\n", iss.Severity, iss.Code, iss.Count)
+	}
+	if verbose {
+		for _, sp := range rep.SampleRelPaths {
+			fmt.Printf("    path: %s\n", sp)
+		}
+	}
+	return nil
+}
+
 func runPackCold(args []string) error {
 	fs := flag.NewFlagSet("pack-cold", flag.ContinueOnError)
 	cfgFile := fs.String("config", "", "optional YAML config file path")
@@ -603,11 +707,18 @@ func runPackCold(args []string) error {
 	if closer != nil {
 		defer func() { _ = closer.Close() }()
 	}
-	tw, err := resolveCLIWorkspace(cfg, *userSel)
+	tw, err := resolveCLIWorkspaceWithOptions(cfg, *userSel, true)
 	if err != nil {
 		return err
 	}
 	defer tw.close()
+	if !*dryRun {
+		unlockMaint, lErr := vault.TryLockMaintenance(tw.vaultDir)
+		if lErr != nil {
+			return fmt.Errorf("cannot run pack-cold while another maintenance process is active: %w", lErr)
+		}
+		defer unlockMaint()
+	}
 	metaDB, err := meta.Open(tw.metaDBPath())
 	if err != nil {
 		return err
@@ -709,7 +820,7 @@ func runRebuildIndex(args []string) error {
 		}
 		return nil
 	}
-	tw, err := resolveCLIWorkspace(cfg, *userSel)
+	tw, err := resolveCLIWorkspaceWithOptions(cfg, *userSel, true)
 	if err != nil {
 		return err
 	}
@@ -718,62 +829,18 @@ func runRebuildIndex(args []string) error {
 }
 
 func rebuildOneWorkspace(tw targetWorkspace, logger *slog.Logger) error {
-	if err := vault.Init(tw.vaultDir); err != nil {
-		return fmt.Errorf("init vault: %w", err)
+	unlockMaint, lErr := vault.TryLockMaintenance(tw.vaultDir)
+	if lErr != nil {
+		return fmt.Errorf("cannot run rebuild-index while another maintenance process is active: %w", lErr)
 	}
-	if err := os.MkdirAll(tw.dbDir, 0o755); err != nil {
-		return fmt.Errorf("create db dir: %w", err)
-	}
+	defer unlockMaint()
 
-	// Build into temporary databases so a failed rebuild never wipes existing indexes.
-	tmpMetaPath := tw.metaDBPath() + ".rebuild"
-	tmpSearchPath := tw.searchDBPath() + ".rebuild"
-	removeSQLiteFiles(tmpMetaPath)
-	removeSQLiteFiles(tmpSearchPath)
-
-	metaDB, err := meta.Open(tmpMetaPath)
+	stats, maxConcurrent, err := vault.RebuildWorkspaceIndexes(context.Background(), tw.vaultDir, tw.dbDir, logger)
 	if err != nil {
-		return fmt.Errorf("open temp meta db: %w", err)
-	}
-	searchDB, err := search.Open(tmpSearchPath)
-	if err != nil {
-		_ = metaDB.Close()
-		removeSQLiteFiles(tmpMetaPath)
-		return fmt.Errorf("open temp search db: %w", err)
-	}
-
-	stats, err := vault.RebuildIndex(context.Background(), tw.vaultDir, metaDB, searchDB, logger)
-	if err != nil {
-		_ = searchDB.Close()
-		_ = metaDB.Close()
-		removeSQLiteFiles(tmpMetaPath)
-		removeSQLiteFiles(tmpSearchPath)
 		return err
 	}
-
-	rebuiltPrefs, prefsErr := metaDB.GetCrawlPrefs(context.Background())
-	if prefsErr != nil {
-		logger.Warn("rebuild: read crawl prefs after rebuild failed", "user_id", tw.userID, "err", prefsErr)
-	}
-
-	_, _ = metaDB.WritePool().Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
-	_, _ = searchDB.WritePool().Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
-	if err := searchDB.Close(); err != nil {
-		_ = metaDB.Close()
-		return fmt.Errorf("close temp search db: %w", err)
-	}
-	if err := metaDB.Close(); err != nil {
-		return fmt.Errorf("close temp meta db: %w", err)
-	}
-
-	if err := replaceSQLiteFile(tmpMetaPath, tw.metaDBPath()); err != nil {
-		return fmt.Errorf("swap rebuilt meta db: %w", err)
-	}
-	if err := replaceSQLiteFile(tmpSearchPath, tw.searchDBPath()); err != nil {
-		return fmt.Errorf("swap rebuilt search db: %w", err)
-	}
-	if tw.sysDB != nil && tw.userID != "" && prefsErr == nil {
-		if err := queue.NewScheduler(tw.sysDB).WithUser(tw.userID).SetMaxConcurrentSites(context.Background(), rebuiltPrefs.MaxConcurrentSites); err != nil {
+	if tw.sysDB != nil && tw.userID != "" {
+		if err := queue.NewScheduler(tw.sysDB).WithUser(tw.userID).SetMaxConcurrentSites(context.Background(), maxConcurrent); err != nil {
 			return fmt.Errorf("sync rebuilt crawl prefs to system db: %w", err)
 		}
 	}
@@ -784,23 +851,6 @@ func rebuildOneWorkspace(tw targetWorkspace, logger *slog.Logger) error {
 	}
 	fmt.Printf("[%s] Rebuild complete: groups=%d sites=%d articles=%d blobs=%d collections=%d skipped=%d\n",
 		label, stats.Groups, stats.Sites, stats.Articles, stats.Blobs, stats.Collections, stats.Skipped)
-	return nil
-}
-
-func removeSQLiteFiles(base string) {
-	_ = os.Remove(base)
-	_ = os.Remove(base + "-wal")
-	_ = os.Remove(base + "-shm")
-}
-
-func replaceSQLiteFile(src, dst string) error {
-	_ = os.Remove(dst + "-wal")
-	_ = os.Remove(dst + "-shm")
-	if err := os.Rename(src, dst); err != nil {
-		return err
-	}
-	_ = os.Remove(src + "-wal")
-	_ = os.Remove(src + "-shm")
 	return nil
 }
 

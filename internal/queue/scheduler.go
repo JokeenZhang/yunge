@@ -20,6 +20,9 @@ import (
 const (
 	// PriorityManual is assigned to user-submitted single/batch URLs.
 	PriorityManual = 10
+	// PriorityBatchRemediation is assigned to bulk remediation and selector-change recapture jobs,
+	// running in ClaimBulk so they never starve the single-goroutine manual fast lane.
+	PriorityBatchRemediation = 50
 	// PrioritySiteHarvest is assigned to bulk whole-site harvest jobs.
 	PrioritySiteHarvest = 80
 	// PriorityContentWatch is assigned to periodic content-change monitoring checks.
@@ -43,14 +46,20 @@ type JobDB interface {
 	SetSetting(ctx context.Context, key, value string) error
 }
 
+// EnqueueOptions configures optional scheduling modifiers when enqueueing a crawl job.
+type EnqueueOptions struct {
+	ForceOverwrite bool
+}
+
 // EnqueueItem describes a single job entry passed to EnqueueBatch.
 type EnqueueItem struct {
-	UserID    string
-	JobType   string
-	TargetURL string
-	SiteID    string
-	ArticleID string
-	Priority  int
+	UserID         string
+	JobType        string
+	TargetURL      string
+	SiteID         string
+	ArticleID      string
+	Priority       int
+	ForceOverwrite bool
 }
 
 type schedulerState struct {
@@ -296,14 +305,29 @@ func (s *Scheduler) ListPausedHostsForUser(ctx context.Context, userID string) (
 // ErrLeaseLost is returned when Complete/Fail is called by a worker that no longer owns the job lease.
 var ErrLeaseLost = errors.New("job lease lost")
 
+// ErrTenantMaintenance is returned when a tenant workspace is temporarily locked for storage maintenance.
+var ErrTenantMaintenance = errors.New("tenant workspace under maintenance")
+
 // Enqueue inserts a new job into crawl_jobs if an active duplicate does not already exist
 // for the same (user_id, job_type, target_url).
 func (s *Scheduler) Enqueue(ctx context.Context, jobType, targetURL, siteID, articleID string, priority int) (meta.CrawlJob, error) {
-	return s.EnqueueForUser(ctx, s.scopeUserID, jobType, targetURL, siteID, articleID, priority)
+	return s.EnqueueWithOptions(ctx, jobType, targetURL, siteID, articleID, priority, EnqueueOptions{})
+}
+
+// EnqueueWithOptions inserts a job with optional modifiers such as ForceOverwrite.
+func (s *Scheduler) EnqueueWithOptions(ctx context.Context, jobType, targetURL, siteID, articleID string, priority int, opts EnqueueOptions) (meta.CrawlJob, error) {
+	return s.EnqueueForUserWithOptions(ctx, s.scopeUserID, jobType, targetURL, siteID, articleID, priority, opts)
 }
 
 // EnqueueForUser inserts a job attributed to userID (overridden by scopeUserID when scoped).
 func (s *Scheduler) EnqueueForUser(ctx context.Context, userID, jobType, targetURL, siteID, articleID string, priority int) (meta.CrawlJob, error) {
+	return s.EnqueueForUserWithOptions(ctx, userID, jobType, targetURL, siteID, articleID, priority, EnqueueOptions{})
+}
+
+// EnqueueForUserWithOptions inserts a job for userID using 3-state force_overwrite deduplication:
+// active force=1 jobs never downgrade; force=1 upgrades queued/retrying jobs in place;
+// force=1 behind a running non-force job queues a new serial follow-up job.
+func (s *Scheduler) EnqueueForUserWithOptions(ctx context.Context, userID, jobType, targetURL, siteID, articleID string, priority int, opts EnqueueOptions) (meta.CrawlJob, error) {
 	if s.scopeUserID != "" {
 		userID = s.scopeUserID
 	}
@@ -316,6 +340,10 @@ func (s *Scheduler) EnqueueForUser(ctx context.Context, userID, jobType, targetU
 		priority = PriorityManual
 	}
 	nowStr := s.nowFn().Format(queueTimeLayout)
+	forceInt := 0
+	if opts.ForceOverwrite {
+		forceInt = 1
+	}
 
 	tx, err := s.metaDB.WritePool().BeginTx(ctx, nil)
 	if err != nil {
@@ -323,29 +351,86 @@ func (s *Scheduler) EnqueueForUser(ctx context.Context, userID, jobType, targetU
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var existingID int64
-	err = tx.QueryRowContext(
+	rows, err := tx.QueryContext(
 		ctx,
-		`SELECT id FROM crawl_jobs
+		`SELECT id, status, force_overwrite, priority FROM crawl_jobs
 		 WHERE user_id = ? AND job_type = ? AND target_url = ? AND status IN ('queued', 'running', 'retrying')
-		 ORDER BY id ASC LIMIT 1`,
+		 ORDER BY id ASC`,
 		userID, jobType, targetURL,
-	).Scan(&existingID)
-	if err == nil {
-		_ = tx.Commit()
-		return s.GetJob(ctx, existingID)
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
+	)
+	if err != nil {
 		return meta.CrawlJob{}, fmt.Errorf("check duplicate job: %w", err)
+	}
+	type activeRow struct {
+		id       int64
+		status   string
+		force    int
+		priority int
+	}
+	var actives []activeRow
+	for rows.Next() {
+		var ar activeRow
+		if sErr := rows.Scan(&ar.id, &ar.status, &ar.force, &ar.priority); sErr != nil {
+			_ = rows.Close()
+			return meta.CrawlJob{}, fmt.Errorf("scan duplicate job: %w", sErr)
+		}
+		actives = append(actives, ar)
+	}
+	rErr := rows.Err()
+	_ = rows.Close()
+	if rErr != nil {
+		return meta.CrawlJob{}, fmt.Errorf("iterate duplicate jobs: %w", rErr)
+	}
+
+	if len(actives) > 0 {
+		// Case 1: Existing active force_overwrite=1 job is never downgraded.
+		for _, ar := range actives {
+			if ar.force != 0 {
+				if (ar.status == "queued" || ar.status == "retrying") && priority < ar.priority {
+					if _, uErr := tx.ExecContext(ctx, `UPDATE crawl_jobs SET priority = ? WHERE id = ?`, priority, ar.id); uErr != nil {
+						return meta.CrawlJob{}, fmt.Errorf("boost active force job priority: %w", uErr)
+					}
+				}
+				if cErr := tx.Commit(); cErr != nil {
+					return meta.CrawlJob{}, fmt.Errorf("commit enqueue tx: %w", cErr)
+				}
+				return s.GetJob(ctx, ar.id)
+			}
+		}
+		// Case 2: Force request upgrades queued/retrying job in place, or queues behind running non-force job.
+		if opts.ForceOverwrite {
+			for _, ar := range actives {
+				if ar.status == "queued" || ar.status == "retrying" {
+					if _, uErr := tx.ExecContext(
+						ctx,
+						`UPDATE crawl_jobs SET force_overwrite = 1, priority = MIN(priority, ?) WHERE id = ?`,
+						priority, ar.id,
+					); uErr != nil {
+						return meta.CrawlJob{}, fmt.Errorf("upgrade job to force_overwrite: %w", uErr)
+					}
+					if cErr := tx.Commit(); cErr != nil {
+						return meta.CrawlJob{}, fmt.Errorf("commit enqueue tx: %w", cErr)
+					}
+					return s.GetJob(ctx, ar.id)
+				}
+			}
+			// Only running non-force row exists; fall through to INSERT a new queued force_overwrite=1 row.
+		} else {
+			// Case 3: Non-force request dedups against earliest active row.
+			if cErr := tx.Commit(); cErr != nil {
+				return meta.CrawlJob{}, fmt.Errorf("commit enqueue tx: %w", cErr)
+			}
+			return s.GetJob(ctx, actives[0].id)
+		}
 	}
 
 	res, err := tx.ExecContext(
 		ctx,
 		`INSERT INTO crawl_jobs (
 			user_id, job_type, article_id, site_id, target_url, target_host,
-			priority, status, attempt, max_attempts, run_after, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0, 3, ?, ?)`,
-		userID, jobType, nullStr(articleID), nullStr(siteID), targetURL, host, priority, nowStr, nowStr,
+			priority, status, attempt, max_attempts, force_overwrite, run_after, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0, 3, ?, ?, ?)`,
+		userID, jobType, nullStr(articleID), nullStr(siteID), targetURL, host, priority, forceInt, nowStr, nowStr,
 	)
 	if err != nil {
 		return meta.CrawlJob{}, fmt.Errorf("enqueue job: %w", err)
@@ -368,19 +453,20 @@ func (s *Scheduler) EnqueueBatch(ctx context.Context, items []EnqueueItem) (int,
 		return 0, nil
 	}
 	type preparedItem struct {
-		userID    string
-		jobType   string
-		targetURL string
-		host      string
-		siteID    string
-		articleID string
-		priority  int
+		userID         string
+		jobType        string
+		targetURL      string
+		host           string
+		siteID         string
+		articleID      string
+		priority       int
+		forceOverwrite bool
 	}
 	type groupKey struct {
 		userID  string
 		jobType string
 	}
-	dedup := make(map[string]struct{}, len(items))
+	dedupIdx := make(map[string]int, len(items))
 	valid := make([]preparedItem, 0, len(items))
 	byGroup := make(map[groupKey][]string)
 
@@ -398,23 +484,37 @@ func (s *Scheduler) EnqueueBatch(ctx context.Context, items []EnqueueItem) (int,
 		if jt == "" {
 			jt = "capture_static"
 		}
-		key := uid + "\x00" + jt + "\x00" + trimmed
-		if _, dup := dedup[key]; dup {
-			continue
-		}
-		dedup[key] = struct{}{}
 		prio := it.Priority
 		if prio <= 0 {
 			prio = PriorityManual
 		}
+		key := uid + "\x00" + jt + "\x00" + trimmed
+		// Merge duplicate entries in the same batch: OR ForceOverwrite and keep minimum Priority.
+		if idx, dup := dedupIdx[key]; dup {
+			if it.ForceOverwrite {
+				valid[idx].forceOverwrite = true
+			}
+			if prio < valid[idx].priority {
+				valid[idx].priority = prio
+			}
+			if valid[idx].articleID == "" && it.ArticleID != "" {
+				valid[idx].articleID = it.ArticleID
+			}
+			if valid[idx].siteID == "" && it.SiteID != "" {
+				valid[idx].siteID = it.SiteID
+			}
+			continue
+		}
+		dedupIdx[key] = len(valid)
 		valid = append(valid, preparedItem{
-			userID:    uid,
-			jobType:   jt,
-			targetURL: trimmed,
-			host:      strings.ToLower(u.Hostname()),
-			siteID:    it.SiteID,
-			articleID: it.ArticleID,
-			priority:  prio,
+			userID:         uid,
+			jobType:        jt,
+			targetURL:      trimmed,
+			host:           strings.ToLower(u.Hostname()),
+			siteID:         it.SiteID,
+			articleID:      it.ArticleID,
+			priority:       prio,
+			forceOverwrite: it.ForceOverwrite,
 		})
 		gk := groupKey{userID: uid, jobType: jt}
 		byGroup[gk] = append(byGroup[gk], trimmed)
@@ -431,7 +531,15 @@ func (s *Scheduler) EnqueueBatch(ctx context.Context, items []EnqueueItem) (int,
 	defer func() { _ = tx.Rollback() }()
 
 	// Query existing active jobs in chunks of 200 per (user_id, job_type).
-	activeKeys := make(map[string]struct{})
+	type activeInfo struct {
+		hasAny              bool
+		hasForce            bool
+		forceUpgradeableID  int64
+		forceUpgradeablePri int
+		upgradeableID       int64
+		upgradeablePri      int
+	}
+	activeByKey := make(map[string]activeInfo)
 	const chunk = 200
 	for gk, urls := range byGroup {
 		for i := 0; i < len(urls); i += chunk {
@@ -449,7 +557,7 @@ func (s *Scheduler) EnqueueBatch(ctx context.Context, items []EnqueueItem) (int,
 			}
 			rows, err := tx.QueryContext(
 				ctx,
-				`SELECT target_url FROM crawl_jobs
+				`SELECT id, target_url, status, force_overwrite, priority FROM crawl_jobs
 				 WHERE user_id = ? AND job_type = ? AND status IN ('queued', 'running', 'retrying')
 				   AND target_url IN (`+ph+`)`,
 				args...,
@@ -458,12 +566,27 @@ func (s *Scheduler) EnqueueBatch(ctx context.Context, items []EnqueueItem) (int,
 				return 0, fmt.Errorf("check active batch duplicates: %w", err)
 			}
 			for rows.Next() {
-				var existingURL string
-				if err := rows.Scan(&existingURL); err != nil {
+				var rowID int64
+				var existingURL, st string
+				var forceInt, prio int
+				if err := rows.Scan(&rowID, &existingURL, &st, &forceInt, &prio); err != nil {
 					_ = rows.Close()
 					return 0, fmt.Errorf("scan active duplicate url: %w", err)
 				}
-				activeKeys[gk.userID+"\x00"+gk.jobType+"\x00"+existingURL] = struct{}{}
+				k := gk.userID + "\x00" + gk.jobType + "\x00" + existingURL
+				info := activeByKey[k]
+				info.hasAny = true
+				if forceInt != 0 {
+					info.hasForce = true
+					if (st == "queued" || st == "retrying") && (info.forceUpgradeableID == 0 || prio > info.forceUpgradeablePri) {
+						info.forceUpgradeableID = rowID
+						info.forceUpgradeablePri = prio
+					}
+				} else if (st == "queued" || st == "retrying") && info.upgradeableID == 0 {
+					info.upgradeableID = rowID
+					info.upgradeablePri = prio
+				}
+				activeByKey[k] = info
 			}
 			_ = rows.Close()
 			if err := rows.Err(); err != nil {
@@ -476,8 +599,8 @@ func (s *Scheduler) EnqueueBatch(ctx context.Context, items []EnqueueItem) (int,
 		ctx,
 		`INSERT INTO crawl_jobs (
 			user_id, job_type, article_id, site_id, target_url, target_host,
-			priority, status, attempt, max_attempts, run_after, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0, 3, ?, ?)`,
+			priority, status, attempt, max_attempts, force_overwrite, run_after, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0, 3, ?, ?, ?)`,
 	)
 	if err != nil {
 		return 0, fmt.Errorf("prepare batch enqueue insert: %w", err)
@@ -486,13 +609,45 @@ func (s *Scheduler) EnqueueBatch(ctx context.Context, items []EnqueueItem) (int,
 
 	inserted := 0
 	for _, it := range valid {
-		if _, exists := activeKeys[it.userID+"\x00"+it.jobType+"\x00"+it.targetURL]; exists {
-			continue
+		k := it.userID + "\x00" + it.jobType + "\x00" + it.targetURL
+		info := activeByKey[k]
+		if info.hasAny {
+			if info.hasForce {
+				if info.forceUpgradeableID > 0 && it.priority < info.forceUpgradeablePri {
+					if _, uErr := tx.ExecContext(
+						ctx,
+						`UPDATE crawl_jobs SET priority = MIN(priority, ?) WHERE id = ?`,
+						it.priority, info.forceUpgradeableID,
+					); uErr != nil {
+						return 0, fmt.Errorf("batch boost active force job priority: %w", uErr)
+					}
+				}
+				continue
+			}
+			if it.forceOverwrite {
+				if info.upgradeableID > 0 {
+					if _, uErr := tx.ExecContext(
+						ctx,
+						`UPDATE crawl_jobs SET force_overwrite = 1, priority = MIN(priority, ?) WHERE id = ?`,
+						it.priority, info.upgradeableID,
+					); uErr != nil {
+						return 0, fmt.Errorf("batch upgrade job to force_overwrite: %w", uErr)
+					}
+					continue
+				}
+				// Only running non-force job exists; fall through to insert queued force_overwrite=1 job.
+			} else {
+				continue
+			}
+		}
+		forceInt := 0
+		if it.forceOverwrite {
+			forceInt = 1
 		}
 		if _, err := stmt.ExecContext(
 			ctx,
 			it.userID, it.jobType, nullStr(it.articleID), nullStr(it.siteID), it.targetURL, it.host,
-			it.priority, nowStr, nowStr,
+			it.priority, forceInt, nowStr, nowStr,
 		); err != nil {
 			return 0, fmt.Errorf("batch enqueue insert: %w", err)
 		}
@@ -538,7 +693,7 @@ func (s *Scheduler) ClaimManual(ctx context.Context, workerID string) (*meta.Cra
 SELECT
 	j.id, j.user_id, j.job_type, COALESCE(j.article_id, ''), COALESCE(j.site_id, ''),
 	j.target_url, j.target_host, j.priority, j.status,
-	j.attempt, j.max_attempts, j.run_after, j.created_at
+	j.attempt, j.max_attempts, j.force_overwrite, j.run_after, j.created_at
 FROM crawl_jobs j
 LEFT JOIN host_rate_limits h ON h.host = j.target_host
 LEFT JOIN paused_hosts p ON p.user_id = j.user_id AND p.host = j.target_host
@@ -581,7 +736,7 @@ func (s *Scheduler) ClaimBulk(ctx context.Context, workerID string) (*meta.Crawl
 SELECT
 	j.id, j.user_id, j.job_type, COALESCE(j.article_id, ''), COALESCE(j.site_id, ''),
 	j.target_url, j.target_host, j.priority, j.status,
-	j.attempt, j.max_attempts, j.run_after, j.created_at
+	j.attempt, j.max_attempts, j.force_overwrite, j.run_after, j.created_at
 FROM crawl_jobs j
 INNER JOIN eligible_hosts e ON e.user_id = j.user_id AND e.target_host = j.target_host
 LEFT JOIN host_rate_limits h ON h.host = j.target_host
@@ -615,11 +770,13 @@ func (s *Scheduler) claimWithQuery(ctx context.Context, workerID, selectQ string
 	args = append(args, nowStr, nowStr)
 
 	var job meta.CrawlJob
+	var forceInt int
 	err = tx.QueryRowContext(ctx, selectQ, args...).Scan(
 		&job.ID, &job.UserID, &job.JobType, &job.ArticleID, &job.SiteID,
 		&job.TargetURL, &job.TargetHost, &job.Priority, &job.Status,
-		&job.Attempt, &job.MaxAttempts, &job.RunAfter, &job.CreatedAt,
+		&job.Attempt, &job.MaxAttempts, &forceInt, &job.RunAfter, &job.CreatedAt,
 	)
+	job.ForceOverwrite = forceInt != 0
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -939,6 +1096,63 @@ func (s *Scheduler) FailWithCooldown(ctx context.Context, job meta.CrawlJob, htt
 	return tx.Commit()
 }
 
+// DeferForMaintenance releases a claimed job back to queued/retrying without burning an attempt
+// or setting last_error, releases the host in_flight lock without increasing backoff penalties,
+// and pushes other ready jobs for the same user forward to prevent tight-loop claim storms.
+func (s *Scheduler) DeferForMaintenance(ctx context.Context, job meta.CrawlJob, delay time.Duration) error {
+	if delay <= 0 {
+		delay = 15 * time.Second
+	}
+	now := s.nowFn()
+	nowStr := now.Format(queueTimeLayout)
+	runAfter := now.Add(delay).Format(queueTimeLayout)
+
+	tx, err := s.metaDB.WritePool().BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(
+		ctx,
+		`UPDATE crawl_jobs
+		 SET status = CASE WHEN attempt > 1 THEN 'retrying' ELSE 'queued' END,
+		     attempt = CASE WHEN attempt > 0 THEN attempt - 1 ELSE 0 END,
+		     run_after = ?,
+		     locked_by = NULL,
+		     lease_expires_at = NULL
+		 WHERE id = ? AND status = 'running' AND locked_by = ?`,
+		runAfter, job.ID, job.LockedBy,
+	)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrLeaseLost
+	}
+	if _, err := tx.ExecContext(
+		ctx,
+		`UPDATE host_rate_limits
+		 SET in_flight = 0, updated_at = ?
+		 WHERE host = ?`,
+		nowStr, job.TargetHost,
+	); err != nil {
+		return err
+	}
+	if job.UserID != "" {
+		if _, err := tx.ExecContext(
+			ctx,
+			`UPDATE crawl_jobs
+			 SET run_after = ?
+			 WHERE user_id = ? AND status IN ('queued', 'retrying') AND run_after < ?`,
+			runAfter, job.UserID, runAfter,
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 // RecoverAllRunningOnStartup immediately reclaims all running jobs left behind by a
 // previous process instance and releases every stale host in_flight lock.
 // Call this once at startup before launching worker goroutines.
@@ -1105,8 +1319,9 @@ func (s *Scheduler) RetryJob(ctx context.Context, id int64) (meta.CrawlJob, erro
 func (s *Scheduler) GetJob(ctx context.Context, id int64) (meta.CrawlJob, error) {
 	var j meta.CrawlJob
 	var statusCode sql.NullInt64
+	var forceInt int
 	q := `SELECT id, user_id, job_type, COALESCE(article_id, ''), COALESCE(site_id, ''),
-		        target_url, target_host, priority, status, attempt, max_attempts,
+		        target_url, target_host, priority, status, attempt, max_attempts, force_overwrite,
 		        run_after, COALESCE(locked_by, ''), COALESCE(lease_expires_at, ''),
 		        last_http_status, last_error, created_at, COALESCE(finished_at, '')
 		 FROM crawl_jobs WHERE id = ?`
@@ -1118,9 +1333,10 @@ func (s *Scheduler) GetJob(ctx context.Context, id int64) (meta.CrawlJob, error)
 	err := s.metaDB.ReadPool().QueryRowContext(ctx, q, args...).Scan(
 		&j.ID, &j.UserID, &j.JobType, &j.ArticleID, &j.SiteID,
 		&j.TargetURL, &j.TargetHost, &j.Priority, &j.Status,
-		&j.Attempt, &j.MaxAttempts, &j.RunAfter, &j.LockedBy,
+		&j.Attempt, &j.MaxAttempts, &forceInt, &j.RunAfter, &j.LockedBy,
 		&j.LeaseExpiresAt, &statusCode, &j.LastError, &j.CreatedAt, &j.FinishedAt,
 	)
+	j.ForceOverwrite = forceInt != 0
 	if errors.Is(err, sql.ErrNoRows) {
 		return j, meta.ErrNotFound
 	}
@@ -1546,7 +1762,7 @@ func (s *Scheduler) ListJobsPage(ctx context.Context, f JobFilter) (JobListPage,
 SELECT j.id, j.user_id, j.job_type,
        ` + articleIDExpr + `,
        COALESCE(j.site_id, ''),
-       j.target_url, j.target_host, j.priority, j.status, j.attempt, j.max_attempts,
+       j.target_url, j.target_host, j.priority, j.status, j.attempt, j.max_attempts, j.force_overwrite,
        j.run_after, COALESCE(j.locked_by, ''), COALESCE(j.lease_expires_at, ''),
        j.last_http_status, j.last_error, j.created_at, COALESCE(j.finished_at, '')
 FROM crawl_jobs j`
@@ -1636,14 +1852,16 @@ FROM crawl_jobs j`
 		for rows.Next() {
 			var j meta.CrawlJob
 			var statusCode sql.NullInt64
+			var forceInt int
 			if err := rows.Scan(
 				&j.ID, &j.UserID, &j.JobType, &j.ArticleID, &j.SiteID,
 				&j.TargetURL, &j.TargetHost, &j.Priority, &j.Status,
-				&j.Attempt, &j.MaxAttempts, &j.RunAfter, &j.LockedBy,
+				&j.Attempt, &j.MaxAttempts, &forceInt, &j.RunAfter, &j.LockedBy,
 				&j.LeaseExpiresAt, &statusCode, &j.LastError, &j.CreatedAt, &j.FinishedAt,
 			); err != nil {
 				return JobListPage{}, err
 			}
+			j.ForceOverwrite = forceInt != 0
 			if statusCode.Valid {
 				j.LastHTTPStatus = int(statusCode.Int64)
 			}
@@ -1693,14 +1911,16 @@ FROM crawl_jobs j`
 	for rows.Next() {
 		var j meta.CrawlJob
 		var statusCode sql.NullInt64
+		var forceInt int
 		if err := rows.Scan(
 			&j.ID, &j.UserID, &j.JobType, &j.ArticleID, &j.SiteID,
 			&j.TargetURL, &j.TargetHost, &j.Priority, &j.Status,
-			&j.Attempt, &j.MaxAttempts, &j.RunAfter, &j.LockedBy,
+			&j.Attempt, &j.MaxAttempts, &forceInt, &j.RunAfter, &j.LockedBy,
 			&j.LeaseExpiresAt, &statusCode, &j.LastError, &j.CreatedAt, &j.FinishedAt,
 		); err != nil {
 			return JobListPage{}, err
 		}
+		j.ForceOverwrite = forceInt != 0
 		if statusCode.Valid {
 			j.LastHTTPStatus = int(statusCode.Int64)
 		}

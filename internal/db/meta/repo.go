@@ -291,6 +291,7 @@ const articleSelectColumns = `
 	a.revision_count, COALESCE(a.last_changed_at, ''),
 	a.watch_enabled, a.watch_etag, a.watch_last_modified, COALESCE(a.watch_last_checked_at, ''),
 	a.ad_clean_enabled, a.source_host, a.is_new_origin,
+	a.guard_issue_code, a.guard_issue_detail, a.guard_engine, a.guard_at,
 	COALESCE(a.archived_at, ''), a.created_at, a.updated_at`
 
 const siteSelectQuery = `
@@ -812,8 +813,9 @@ func (d *DB) UpsertArticle(ctx context.Context, a Article) (Article, error) {
 			fts_indexed, revision_count, last_changed_at,
 			watch_enabled, watch_etag, watch_last_modified, watch_last_checked_at,
 			ad_clean_enabled, source_host, is_new_origin,
+			guard_issue_code, guard_issue_detail, guard_engine, guard_at,
 			archived_at, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(url_hash) DO UPDATE SET
 			short_id = CASE WHEN articles.short_id != '' THEN articles.short_id ELSE excluded.short_id END,
 			title = excluded.title,
@@ -841,6 +843,10 @@ func (d *DB) UpsertArticle(ctx context.Context, a Article) (Article, error) {
 			watch_last_checked_at = COALESCE(excluded.watch_last_checked_at, articles.watch_last_checked_at),
 			source_host = CASE WHEN excluded.source_host != '' THEN excluded.source_host ELSE articles.source_host END,
 			is_new_origin = CASE WHEN excluded.is_new_origin = 1 THEN 1 ELSE articles.is_new_origin END,
+			guard_issue_code = excluded.guard_issue_code,
+			guard_issue_detail = excluded.guard_issue_detail,
+			guard_engine = excluded.guard_engine,
+			guard_at = excluded.guard_at,
 			archived_at = COALESCE(excluded.archived_at, articles.archived_at),
 			updated_at = excluded.updated_at`,
 		a.ID, a.ShortID, a.SiteID, a.OriginalURL, a.CanonicalURL, a.URLHash, a.Title, a.Author, a.Excerpt,
@@ -852,6 +858,7 @@ func (d *DB) UpsertArticle(ctx context.Context, a Article) (Article, error) {
 		boolToInt(a.FTSIndexed), a.RevisionCount, nullIfEmpty(a.LastChangedAt),
 		boolToInt(a.WatchEnabled), a.WatchETag, a.WatchLastModified, nullIfEmpty(a.WatchLastCheckedAt),
 		1, strings.ToLower(strings.TrimSpace(a.SourceHost)), boolToInt(a.IsNewOrigin),
+		strings.TrimSpace(a.GuardIssueCode), strings.TrimSpace(a.GuardIssueDetail), strings.TrimSpace(a.GuardEngine), strings.TrimSpace(a.GuardAt),
 		nullIfEmpty(a.ArchivedAt), a.CreatedAt, a.UpdatedAt,
 	)
 	if err != nil {
@@ -1267,20 +1274,51 @@ func (d *DB) MutateArticleRelations(ctx context.Context, id string, delta Articl
 	return d.GetArticle(ctx, canonicalID)
 }
 
-// DeleteArticle removes an article record and returns the removed row metadata for vault/FTS cleanup.
+// DeleteArticle atomically reads the latest article metadata and deletes the row inside one write transaction
+// so vault cleanup always observes the true post-promotion or cold path.
 func (d *DB) DeleteArticle(ctx context.Context, id string) (Article, error) {
-	art, err := d.GetArticle(ctx, id)
+	tx, err := d.write.BeginTx(ctx, nil)
+	if err != nil {
+		return Article{}, fmt.Errorf("begin delete article tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	q := `SELECT` + articleSelectColumns + `
+FROM articles a
+JOIN sites s ON s.id = a.site_id
+WHERE a.id = ? OR a.short_id = ? LIMIT 1`
+	art, err := scanArticleRow(tx.QueryRowContext(ctx, q, id, strings.ToLower(strings.TrimSpace(id))))
 	if err != nil {
 		return Article{}, err
 	}
-	res, err := d.write.ExecContext(ctx, `DELETE FROM articles WHERE id = ?`, art.ID)
+	res, err := tx.ExecContext(ctx, `DELETE FROM articles WHERE id = ?`, art.ID)
 	if err != nil {
 		return Article{}, fmt.Errorf("delete article: %w", err)
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return Article{}, ErrNotFound
 	}
+	if err := tx.Commit(); err != nil {
+		return Article{}, fmt.Errorf("commit delete article tx: %w", err)
+	}
 	return art, nil
+}
+
+// PromoteArticleToHot atomically flips an article row from a specific cold .vpack path to a hot directory.
+// Returns false when the article was deleted or concurrently moved/promoted.
+func (d *DB) PromoteArticleToHot(ctx context.Context, id, expectedColdRelPath, newHotRelPath, updatedAt string) (bool, error) {
+	res, err := d.write.ExecContext(
+		ctx,
+		`UPDATE articles
+		 SET storage_tier = 'hot', vault_rel_path = ?, updated_at = ?
+		 WHERE id = ? AND storage_tier = 'cold' AND vault_rel_path = ?`,
+		newHotRelPath, updatedAt, id, expectedColdRelPath,
+	)
+	if err != nil {
+		return false, fmt.Errorf("promote article to hot: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return n == 1, nil
 }
 
 // ListArticles executes a keyset-paginated article query ordered by published_at (default) or archived_at DESC, id DESC.
@@ -1362,11 +1400,20 @@ func (d *DB) ListArticles(ctx context.Context, f ArticleFilter) (ArticleListPage
 	if f.OnlyNewOrigin {
 		where = append(where, "a.is_new_origin = 1")
 	}
-	if f.NeedsManual {
+	switch f.IssueScope {
+	case "all":
+		where = append(where, "a.archive_status IN ('needs_manual', 'failed', 'partial')")
+	case "needs_manual":
 		where = append(where, "a.archive_status IN ('needs_manual', 'failed')")
-	} else if f.ArchiveStatus != "" {
-		where = append(where, "a.archive_status = ?")
-		args = append(args, f.ArchiveStatus)
+	case "partial":
+		where = append(where, "a.archive_status = 'partial'")
+	default:
+		if f.NeedsManual {
+			where = append(where, "a.archive_status IN ('needs_manual', 'failed')")
+		} else if f.ArchiveStatus != "" {
+			where = append(where, "a.archive_status = ?")
+			args = append(args, f.ArchiveStatus)
+		}
 	}
 	if f.ArticleIDs != nil {
 		if len(f.ArticleIDs) == 0 {
@@ -1582,6 +1629,7 @@ func scanArticleRowWithSortTime(rows *sql.Rows) (Article, string, error) {
 		&a.RevisionCount, &a.LastChangedAt,
 		&watchInt, &a.WatchETag, &a.WatchLastModified, &a.WatchLastCheckedAt,
 		&adCleanInt, &a.SourceHost, &newOriginInt,
+		&a.GuardIssueCode, &a.GuardIssueDetail, &a.GuardEngine, &a.GuardAt,
 		&a.ArchivedAt, &a.CreatedAt, &a.UpdatedAt, &sortTime,
 	)
 	if err != nil {
@@ -2587,12 +2635,29 @@ func (d *DB) ListCollections(ctx context.Context) ([]Collection, error) {
 	return out, rows.Err()
 }
 
-// UpdateCollection updates a topic collection.
+// UpdateCollection updates a topic collection and touches affected articles' updated_at when renamed
+// so PackCold optimistic concurrency detects concurrent hot metadata changes.
 func (d *DB) UpdateCollection(ctx context.Context, id string, name, description *string, sortOrder *int) (Collection, error) {
-	c, err := d.GetCollection(ctx, id)
+	tx, err := d.write.BeginTx(ctx, nil)
+	if err != nil {
+		return Collection{}, fmt.Errorf("begin update collection tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var c Collection
+	err = tx.QueryRowContext(
+		ctx,
+		`SELECT id, name, description, sort_order, created_at, updated_at
+		 FROM collections WHERE id = ?`,
+		id,
+	).Scan(&c.ID, &c.Name, &c.Description, &c.SortOrder, &c.CreatedAt, &c.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return c, ErrNotFound
+	}
 	if err != nil {
 		return c, err
 	}
+	oldName := c.Name
 	if name != nil {
 		trimmed := strings.TrimSpace(*name)
 		if trimmed == "" {
@@ -2607,17 +2672,47 @@ func (d *DB) UpdateCollection(ctx context.Context, id string, name, description 
 		c.SortOrder = *sortOrder
 	}
 	c.UpdatedAt = NowRFC3339()
-	_, err = d.write.ExecContext(
+	if _, err := tx.ExecContext(
 		ctx,
 		`UPDATE collections SET name = ?, description = ?, sort_order = ?, updated_at = ? WHERE id = ?`,
 		c.Name, c.Description, c.SortOrder, c.UpdatedAt, c.ID,
-	)
-	return c, err
+	); err != nil {
+		return c, err
+	}
+	if oldName != c.Name {
+		if _, err := tx.ExecContext(
+			ctx,
+			`UPDATE articles SET updated_at = ?
+			 WHERE id IN (SELECT article_id FROM collection_articles WHERE collection_id = ?)`,
+			c.UpdatedAt, c.ID,
+		); err != nil {
+			return c, fmt.Errorf("touch articles after collection rename: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return c, fmt.Errorf("commit update collection tx: %w", err)
+	}
+	return c, nil
 }
 
-// DeleteCollection removes a collection and its membership rows.
+// DeleteCollection removes a collection and its membership rows, touching affected articles' updated_at
+// inside the same write transaction so PackCold detects the concurrent collection change.
 func (d *DB) DeleteCollection(ctx context.Context, id string) error {
-	res, err := d.write.ExecContext(ctx, `DELETE FROM collections WHERE id = ?`, id)
+	tx, err := d.write.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin delete collection tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(
+		ctx,
+		`UPDATE articles SET updated_at = ?
+		 WHERE id IN (SELECT article_id FROM collection_articles WHERE collection_id = ?)`,
+		NowRFC3339(), id,
+	); err != nil {
+		return fmt.Errorf("touch articles before collection delete: %w", err)
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM collections WHERE id = ?`, id)
 	if err != nil {
 		return err
 	}
@@ -2625,36 +2720,85 @@ func (d *DB) DeleteCollection(ctx context.Context, id string) error {
 	if n == 0 {
 		return ErrNotFound
 	}
-	return nil
+	return tx.Commit()
 }
 
-// AddArticleToCollection links an article to a collection.
+// ListCollectionArticleIDs returns all article IDs belonging to a collection without hydrating full article rows.
+func (d *DB) ListCollectionArticleIDs(ctx context.Context, collectionID string) ([]string, error) {
+	rows, err := d.read.QueryContext(
+		ctx,
+		`SELECT article_id FROM collection_articles WHERE collection_id = ? ORDER BY article_id ASC`,
+		collectionID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list collection article ids: %w", err)
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan collection article id: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// AddArticleToCollection links an article to a collection and bumps articles.updated_at atomically.
 func (d *DB) AddArticleToCollection(ctx context.Context, collectionID, articleID string) error {
 	resolvedID, err := d.ResolveArticleID(ctx, articleID)
 	if err != nil {
 		return err
 	}
-	_, err = d.write.ExecContext(
+	tx, err := d.write.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin add article to collection tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	now := NowRFC3339()
+	res, err := tx.ExecContext(
 		ctx,
 		`INSERT OR IGNORE INTO collection_articles (collection_id, article_id, sort_order, added_at)
 		 VALUES (?, ?, 0, ?)`,
-		collectionID, resolvedID, NowRFC3339(),
+		collectionID, resolvedID, now,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		if _, err := tx.ExecContext(ctx, `UPDATE articles SET updated_at = ? WHERE id = ?`, now, resolvedID); err != nil {
+			return fmt.Errorf("touch article updated_at on collection add: %w", err)
+		}
+	}
+	return tx.Commit()
 }
 
-// RemoveArticleFromCollection unlinks an article from a collection.
+// RemoveArticleFromCollection unlinks an article from a collection and bumps articles.updated_at atomically.
 func (d *DB) RemoveArticleFromCollection(ctx context.Context, collectionID, articleID string) error {
 	resolvedID := articleID
 	if rID, err := d.ResolveArticleID(ctx, articleID); err == nil {
 		resolvedID = rID
 	}
-	_, err := d.write.ExecContext(
+	tx, err := d.write.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin remove article from collection tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(
 		ctx,
 		`DELETE FROM collection_articles WHERE collection_id = ? AND article_id = ?`,
 		collectionID, resolvedID,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		if _, err := tx.ExecContext(ctx, `UPDATE articles SET updated_at = ? WHERE id = ?`, NowRFC3339(), resolvedID); err != nil {
+			return fmt.Errorf("touch article updated_at on collection remove: %w", err)
+		}
+	}
+	return tx.Commit()
 }
 
 // LookupBlobByRawSHA256 returns an existing blob matched via blob_ingest_map.
@@ -2943,13 +3087,59 @@ func (d *DB) GetViewCounts(ctx context.Context) (ViewCounts, error) {
 			(SELECT COUNT(*) FROM articles WHERE triage_status = 'normal' AND origin_status IN ('dead_404', 'dead_dns')),
 			(SELECT COUNT(*) FROM articles a JOIN sites s ON s.id = a.site_id WHERE a.triage_status = 'normal' AND s.mode = 'adhoc'),
 			(SELECT COUNT(*) FROM articles WHERE triage_status = 'normal' AND archive_status IN ('needs_manual', 'failed')),
+			(SELECT COUNT(*) FROM articles WHERE triage_status = 'normal' AND archive_status = 'partial'),
 			(SELECT COUNT(*) FROM articles WHERE triage_status = 'low_value'),
 			(SELECT COUNT(*) FROM articles WHERE triage_status = 'normal' AND COALESCE(NULLIF(last_changed_at, ''), archived_at, created_at) >= ?),
 			(SELECT COUNT(*) FROM article_highlights h JOIN articles a ON a.id = h.article_id WHERE a.triage_status = 'normal'),
 			(SELECT COUNT(*) FROM crawl_jobs WHERE status IN ('queued', 'running', 'retrying'))`,
 		since7d,
-	).Scan(&vc.All, &vc.Starred, &vc.Unread, &vc.OriginDead, &vc.Adhoc, &vc.NeedsManual, &vc.LowValue, &vc.RecentActivity, &vc.Highlights, &vc.QueuedJobs)
+	).Scan(&vc.All, &vc.Starred, &vc.Unread, &vc.OriginDead, &vc.Adhoc, &vc.NeedsManual, &vc.Partial, &vc.LowValue, &vc.RecentActivity, &vc.Highlights, &vc.QueuedJobs)
 	return vc, err
+}
+
+// SetArticleGuardWarning records a runtime-only anti-degradation recapture warning in meta.sqlite
+// without altering updated_at, archive_status, or vault meta.json.
+func (d *DB) SetArticleGuardWarning(ctx context.Context, articleID, code, detail, engine, at string) error {
+	resolvedID := strings.TrimSpace(articleID)
+	if id, err := d.ResolveArticleID(ctx, resolvedID); err == nil {
+		resolvedID = id
+	}
+	res, err := d.write.ExecContext(
+		ctx,
+		`UPDATE articles
+		 SET guard_issue_code = ?, guard_issue_detail = ?, guard_engine = ?, guard_at = ?
+		 WHERE id = ?`,
+		strings.TrimSpace(code), strings.TrimSpace(detail), strings.TrimSpace(engine), strings.TrimSpace(at), resolvedID,
+	)
+	if err != nil {
+		return fmt.Errorf("set article guard warning: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ClearArticleGuardWarning clears any active anti-degradation recapture warning for an article.
+func (d *DB) ClearArticleGuardWarning(ctx context.Context, articleID string) error {
+	resolvedID := strings.TrimSpace(articleID)
+	if id, err := d.ResolveArticleID(ctx, resolvedID); err == nil {
+		resolvedID = id
+	}
+	res, err := d.write.ExecContext(
+		ctx,
+		`UPDATE articles
+		 SET guard_issue_code = '', guard_issue_detail = '', guard_engine = '', guard_at = ''
+		 WHERE id = ?`,
+		resolvedID,
+	)
+	if err != nil {
+		return fmt.Errorf("clear article guard warning: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func scanArticleRow(row *sql.Row) (Article, error) {
@@ -2967,6 +3157,7 @@ func scanArticleRow(row *sql.Row) (Article, error) {
 		&a.RevisionCount, &a.LastChangedAt,
 		&watchInt, &a.WatchETag, &a.WatchLastModified, &a.WatchLastCheckedAt,
 		&adCleanInt, &a.SourceHost, &newOriginInt,
+		&a.GuardIssueCode, &a.GuardIssueDetail, &a.GuardEngine, &a.GuardAt,
 		&a.ArchivedAt, &a.CreatedAt, &a.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -2998,6 +3189,7 @@ func scanArticleRows(rows *sql.Rows) (Article, error) {
 		&a.RevisionCount, &a.LastChangedAt,
 		&watchInt, &a.WatchETag, &a.WatchLastModified, &a.WatchLastCheckedAt,
 		&adCleanInt, &a.SourceHost, &newOriginInt,
+		&a.GuardIssueCode, &a.GuardIssueDetail, &a.GuardEngine, &a.GuardAt,
 		&a.ArchivedAt, &a.CreatedAt, &a.UpdatedAt,
 	)
 	if err != nil {

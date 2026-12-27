@@ -78,8 +78,36 @@ type SidebarData struct {
 	ActiveTag        string
 	AuthEnabled      bool
 	MultiUser        bool
+	RendererEnabled  bool
 	Username         string
 	DisplayName      string
+}
+
+// SiteRecapturePrompt carries validated counts for the post-selector-change recapture banner.
+type SiteRecapturePrompt struct {
+	SiteID       string
+	SitePublicID string
+	SiteTitle    string
+	IssuesCount  int
+	AllCount     int
+}
+
+// IssueViewCounts carries mutually exclusive degraded archive sub-tab counts.
+type IssueViewCounts struct {
+	All         int
+	NeedsManual int
+	Partial     int
+}
+
+func normalizeIssueFilter(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "needs_manual":
+		return "needs_manual"
+	case "partial":
+		return "partial"
+	default:
+		return "all"
+	}
 }
 
 // SearchItem pairs an article with an optional FTS snippet and cover thumbnail URL.
@@ -287,6 +315,7 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 	includeLowValue := q.Get("include_low_value") == "1"
 	hiddenLowValue := 0
 	activityMode := ""
+	issueFilter := ""
 	if view == "recent_activity" {
 		switch strings.TrimSpace(q.Get("activity")) {
 		case "changed", "annotated", "30d":
@@ -294,6 +323,8 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 		default:
 			activityMode = "7d"
 		}
+	} else if view == "needs_manual" {
+		issueFilter = normalizeIssueFilter(q.Get("issue"))
 	}
 
 	if searchQ != "" {
@@ -446,8 +477,15 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 			f.Mode = "adhoc"
 			heading = "零散单篇"
 		case view == "needs_manual":
-			f.NeedsManual = true
-			heading = "待处理异常"
+			f.IssueScope = issueFilter
+			switch issueFilter {
+			case "needs_manual":
+				heading = "待处理异常 · 抓取异常"
+			case "partial":
+				heading = "待处理异常 · 部分缺图"
+			default:
+				heading = "待处理异常"
+			}
 		case view == "low_value":
 			f.TriageStatus = "low_value"
 			heading = "不重要"
@@ -562,11 +600,32 @@ func (h *Handler) Home(w http.ResponseWriter, r *http.Request) {
 		return "/?" + ap.Encode()
 	}
 
+	buildIssueURL := func(issue string) string {
+		ip := url.Values{}
+		ip.Set("view", "needs_manual")
+		if issue != "" && issue != "all" {
+			ip.Set("issue", issue)
+		}
+		if limit != 25 {
+			ip.Set("limit", strconv.Itoa(limit))
+		}
+		return "/?" + ip.Encode()
+	}
+
 	h.exec(w, "list.html", map[string]any{
 		"Title":               heading + " · 芸阁",
 		"Sidebar":             sidebar,
 		"Heading":             heading,
 		"ActiveView":          view,
+		"IssueFilter":         issueFilter,
+		"IssueAllURL":         buildIssueURL("all"),
+		"IssueNeedsManualURL": buildIssueURL("needs_manual"),
+		"IssuePartialURL":     buildIssueURL("partial"),
+		"IssueCounts": IssueViewCounts{
+			All:         sidebar.Counts.IssuesTotal(),
+			NeedsManual: sidebar.Counts.NeedsManual,
+			Partial:     sidebar.Counts.Partial,
+		},
 		"ActivityMode":        activityMode,
 		"Activity7dURL":       buildActivityURL("7d"),
 		"ActivityChangedURL":  buildActivityURL("changed"),
@@ -1337,9 +1396,28 @@ func (h *Handler) ArticlePage(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		h.logger.Warn("ui read article.md failed", "article_id", id, "err", err)
 	}
+	var failedReasons map[string]string
+	if art.VaultRelPath != "" {
+		if am, mErr := vault.ReadArticleMeta(h.vaultDir, art.VaultRelPath); mErr != nil {
+			h.logger.Warn("ui read meta.json for failed image reasons failed", "article_id", id, "err", mErr)
+		} else if len(am.FailedImages) > 0 {
+			failedReasons = make(map[string]string, len(am.FailedImages)*2)
+			for _, fe := range am.FailedImages {
+				if r := strings.TrimSpace(fe.Reason); r != "" {
+					if fe.ID != "" {
+						failedReasons[fe.ID] = r
+					}
+					if fe.URL != "" {
+						failedReasons[fe.URL] = r
+					}
+				}
+			}
+		}
+	}
 	renderRes, err := RenderMarkdownWithOptions(string(rawMD), RenderOptions{
-		ArticleID:    art.ID,
-		ArticleTitle: art.Title,
+		ArticleID:          art.ID,
+		ArticleTitle:       art.Title,
+		FailedImageReasons: failedReasons,
 		ResolveLinks: func(hashes []string) map[string]ArticleLinkTarget {
 			found, lErr := h.metaDB.LookupArticleLinksByURLHashes(ctx, hashes)
 			if lErr != nil {
@@ -1463,26 +1541,118 @@ func safeBackURL(raw, fallback string) string {
 // RecaptureSubmit handles POST /articles/{id}/recapture from the reader page.
 func (h *Handler) RecaptureSubmit(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	wantsJSON := strings.Contains(r.Header.Get("Accept"), "application/json") || r.Header.Get("X-Requested-With") == "fetch"
 	art, err := h.metaDB.GetArticle(r.Context(), id)
 	if err != nil {
+		if wantsJSON {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "文章不存在"})
+			return
+		}
 		http.NotFound(w, r)
 		return
 	}
 	_ = r.ParseForm()
+	engine := strings.ToLower(strings.TrimSpace(r.FormValue("engine")))
+	rawForce := strings.ToLower(strings.TrimSpace(r.FormValue("force")))
+	force := rawForce == "1" || rawForce == "true"
 	jobType := "capture_static"
 	label := "已加入重新抓取队列"
-	if r.FormValue("engine") == "browser" {
+	if engine == "browser" {
+		if h.pipeline == nil || !h.pipeline.RendererEnabled() {
+			msg := "未启用浏览器渲染服务，请在部署配置中启用后使用，或改用扩展剪藏"
+			if wantsJSON {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": msg})
+				return
+			}
+			http.Redirect(w, r, appendQueryMsg("/articles/"+art.PublicID(), "err", msg), http.StatusSeeOther)
+			return
+		}
 		jobType = "capture_browser"
-		label = "已加入 L2 浏览器重抓队列"
+		label = "已加入浏览器重抓队列"
 	}
-	if _, err := h.scheduler.Enqueue(r.Context(), jobType, art.CanonicalURL, art.SiteID, art.ID, queue.PriorityManual); err != nil {
-		http.Redirect(w, r, "/articles/"+art.PublicID()+"?msg="+urlQueryEscape("重抓入队失败："+err.Error()), http.StatusSeeOther)
+	if force {
+		label = "已加入强制覆写重抓队列"
+	}
+	if h.scheduler == nil {
+		if wantsJSON {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "抓取队列暂不可用"})
+			return
+		}
+		http.Redirect(w, r, appendQueryMsg("/articles/"+art.PublicID(), "err", "抓取队列暂不可用"), http.StatusSeeOther)
+		return
+	}
+	targetURL := strings.TrimSpace(art.CanonicalURL)
+	if targetURL == "" {
+		targetURL = strings.TrimSpace(art.OriginalURL)
+	}
+	job, err := h.scheduler.EnqueueWithOptions(
+		r.Context(), jobType, targetURL, art.SiteID, art.ID, queue.PriorityManual,
+		queue.EnqueueOptions{ForceOverwrite: force},
+	)
+	if err != nil {
+		if wantsJSON {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "重抓入队失败：" + err.Error()})
+			return
+		}
+		http.Redirect(w, r, appendQueryMsg("/articles/"+art.PublicID(), "msg", "重抓入队失败："+err.Error()), http.StatusSeeOther)
 		return
 	}
 	if h.runner != nil {
 		h.runner.NotifyManualJob()
 	}
-	http.Redirect(w, r, "/articles/"+art.PublicID()+"?msg="+urlQueryEscape(label), http.StatusSeeOther)
+	if wantsJSON {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":      true,
+			"job":     job,
+			"message": label,
+		})
+		return
+	}
+	http.Redirect(w, r, appendQueryMsg("/articles/"+art.PublicID(), "msg", label), http.StatusSeeOther)
+}
+
+// DismissArticleWarningSubmit handles POST /articles/{id}/dismiss-warning from the reader page.
+func (h *Handler) DismissArticleWarningSubmit(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	wantsJSON := strings.Contains(r.Header.Get("Accept"), "application/json") || r.Header.Get("X-Requested-With") == "fetch"
+	art, err := h.metaDB.GetArticle(r.Context(), id)
+	if err != nil {
+		if wantsJSON {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "文章不存在"})
+			return
+		}
+		http.NotFound(w, r)
+		return
+	}
+	if err := h.metaDB.ClearArticleGuardWarning(r.Context(), art.ID); err != nil {
+		h.logger.Error("ui dismiss article guard warning failed", "article_id", art.ID, "err", err)
+		if wantsJSON {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "忽略提示失败，请稍后重试"})
+			return
+		}
+		http.Redirect(w, r, appendQueryMsg("/articles/"+art.PublicID(), "err", "忽略提示失败，请稍后重试"), http.StatusSeeOther)
+		return
+	}
+	if wantsJSON {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		return
+	}
+	http.Redirect(w, r, appendQueryMsg("/articles/"+art.PublicID(), "msg", "已忽略拦截提示"), http.StatusSeeOther)
 }
 
 // LocalizeImagesSubmit handles POST /articles/{id}/localize-images from the reader UI.
@@ -1524,14 +1694,18 @@ func (h *Handler) LocalizeImagesSubmit(w http.ResponseWriter, r *http.Request) {
 
 	var msg string
 	switch {
+	case res.TotalExternal == 0 && res.Article.ArchiveStatus != "archived":
+		msg = "未发现可原地恢复的原图链接（可能为旧版归档），请点击「重新抓取」恢复配图"
 	case res.TotalExternal == 0:
-		msg = "本文已无需要本地化的外链图片"
-	case res.FailedCount == 0:
-		msg = fmt.Sprintf("已将 %d 张外链图片全部保存到本地", res.LocalizedCount)
+		msg = "本文已无需要保存的配图"
+	case res.FailedCount == 0 && res.RemainingCount == 0 && !res.Truncated:
+		msg = fmt.Sprintf("已将 %d 张配图全部保存到本地", res.LocalizedCount)
+	case res.FailedCount == 0 && (res.RemainingCount > 0 || res.Truncated):
+		msg = fmt.Sprintf("本批已保存 %d 张配图，仍有 %d 张待下批处理", res.LocalizedCount, res.RemainingCount)
 	case res.LocalizedCount > 0:
-		msg = fmt.Sprintf("已本地化 %d 张图片，仍有 %d 张失败", res.LocalizedCount, res.FailedCount)
+		msg = fmt.Sprintf("已保存 %d 张配图，仍有 %d 张未完成", res.LocalizedCount, res.RemainingCount)
 	default:
-		msg = fmt.Sprintf("共 %d 张外链图片本地化失败", res.FailedCount)
+		msg = fmt.Sprintf("共 %d 张配图保存失败", res.FailedCount)
 	}
 	if wantsJSON {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -1541,6 +1715,8 @@ func (h *Handler) LocalizeImagesSubmit(w http.ResponseWriter, r *http.Request) {
 			"total_external":  res.TotalExternal,
 			"localized_count": res.LocalizedCount,
 			"failed_count":    res.FailedCount,
+			"remaining_count": res.RemainingCount,
+			"truncated":       res.Truncated,
 			"failures":        res.Failures,
 			"archive_status":  res.Article.ArchiveStatus,
 			"archive_detail":  res.Article.ArchiveDetail,
@@ -1561,9 +1737,17 @@ func (h *Handler) CheckOriginSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	status, code, _ := h.pipeline.CheckOrigin(r.Context(), art.OriginalURL)
-	_ = h.metaDB.UpdateArticleOriginStatus(r.Context(), art.ID, status, meta.NowRFC3339())
+	if uErr := h.metaDB.UpdateArticleOriginStatus(r.Context(), art.ID, status, meta.NowRFC3339()); uErr != nil {
+		h.logger.Warn("update origin status after ui check-origin failed", "article_id", art.ID, "err", uErr)
+	}
 	if updated, gErr := h.metaDB.GetArticle(r.Context(), art.ID); gErr == nil {
-		_ = vault.SyncArticleMeta(h.vaultDir, updated)
+		if !vault.IsColdPath(updated.VaultRelPath) && updated.StorageTier != "cold" {
+			if syncErr := vault.SyncArticleMeta(h.vaultDir, updated); syncErr != nil {
+				h.logger.Warn("sync meta.json after ui check-origin failed", "article_id", art.ID, "err", syncErr)
+			}
+		}
+	} else {
+		h.logger.Warn("reload article after ui check-origin failed", "article_id", art.ID, "err", gErr)
 	}
 	http.Redirect(w, r, "/articles/"+art.PublicID()+"?msg="+urlQueryEscape(fmt.Sprintf("原站检测结果：%s (HTTP %d)", status, code)), http.StatusSeeOther)
 }
@@ -1649,7 +1833,8 @@ func (h *Handler) ArticleUpdate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if err := vault.SyncArticleMeta(h.vaultDir, updated); err != nil {
+	updated, err = vault.SyncArticleMetaWithDB(r.Context(), h.vaultDir, h.metaDB, updated)
+	if err != nil {
 		h.logger.Error("ui sync meta.json failed", "article_id", id, "err", err)
 		http.Error(w, "failed syncing meta.json", http.StatusInternalServerError)
 		return
@@ -2327,6 +2512,24 @@ func (h *Handler) SitesPage(w http.ResponseWriter, r *http.Request) {
 		}
 		yearBars = append(yearBars, yearBarItem{Year: yc.Year, Count: yc.Count, Percent: pct})
 	}
+	var recapturePrompt *SiteRecapturePrompt
+	if rawSite := strings.TrimSpace(r.URL.Query().Get("recapture_site")); rawSite != "" {
+		if targetSite, sErr := h.metaDB.GetSite(ctx, rawSite); sErr == nil {
+			issuesCnt, allCnt, cErr := h.countSiteRecapturableArticles(ctx, targetSite.ID)
+			if cErr != nil {
+				h.logger.Warn("count recapturable site articles failed", "site_id", targetSite.ID, "err", cErr)
+			} else if allCnt > 0 {
+				recapturePrompt = &SiteRecapturePrompt{
+					SiteID:       targetSite.ID,
+					SitePublicID: targetSite.PublicID(),
+					SiteTitle:    targetSite.Title,
+					IssuesCount:  issuesCnt,
+					AllCount:     allCnt,
+				}
+			}
+		}
+	}
+
 	h.exec(w, "sites.html", map[string]any{
 		"Title":              "管理台 · 芸阁",
 		"Sidebar":            sidebar,
@@ -2345,12 +2548,13 @@ func (h *Handler) SitesPage(w http.ResponseWriter, r *http.Request) {
 		"AdCleanRules":       adCleanRules,
 		"Stats":              stats,
 		"YearBars":           yearBars,
+		"RecapturePrompt":    recapturePrompt,
 		"Flash":              strings.TrimSpace(r.URL.Query().Get("msg")),
 		"FlashError":         strings.TrimSpace(r.URL.Query().Get("err")),
 	})
 }
 
-// ArticleDeleteSubmit handles POST /articles/{id}/delete removing DB row, FTS entry, and hot vault dir.
+// ArticleDeleteSubmit handles POST /articles/{id}/delete removing DB row, FTS entry, and hot/cold vault storage.
 func (h *Handler) ArticleDeleteSubmit(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	_ = r.ParseForm()
@@ -2358,7 +2562,36 @@ func (h *Handler) ArticleDeleteSubmit(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(back, "/articles/") {
 		back = "/"
 	}
-	art, err := h.metaDB.DeleteArticle(r.Context(), id)
+	preArt, err := h.metaDB.GetArticle(r.Context(), id)
+	if errors.Is(err, meta.ErrNotFound) {
+		http.Redirect(w, r, appendQueryMsg(back, "err", "文章不存在或已被删除"), http.StatusSeeOther)
+		return
+	}
+	if err != nil {
+		http.Redirect(w, r, appendQueryMsg(back, "err", "删除失败："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	unlock := vault.LockArticle(h.vaultDir, preArt.URLHash)
+	defer unlock()
+
+	latest, err := h.metaDB.GetArticle(r.Context(), preArt.ID)
+	if errors.Is(err, meta.ErrNotFound) {
+		http.Redirect(w, r, appendQueryMsg(back, "err", "文章不存在或已被删除"), http.StatusSeeOther)
+		return
+	}
+	if err != nil {
+		http.Redirect(w, r, appendQueryMsg(back, "err", "删除失败："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	if vault.IsColdPath(latest.VaultRelPath) {
+		if vErr := vault.ValidateColdIndexReadable(h.vaultDir, latest.VaultRelPath); vErr != nil {
+			h.logger.Error("ui validate cold index before delete failed", "article_id", latest.ID, "path", latest.VaultRelPath, "err", vErr)
+			http.Redirect(w, r, appendQueryMsg(back, "err", "冷归档索引损坏，已阻止删除以防数据不一致"), http.StatusSeeOther)
+			return
+		}
+	}
+
+	art, err := h.metaDB.DeleteArticle(r.Context(), latest.ID)
 	if errors.Is(err, meta.ErrNotFound) {
 		http.Redirect(w, r, appendQueryMsg(back, "err", "文章不存在或已被删除"), http.StatusSeeOther)
 		return
@@ -2372,8 +2605,10 @@ func (h *Handler) ArticleDeleteSubmit(w http.ResponseWriter, r *http.Request) {
 			h.logger.Warn("delete fts entry failed", "article_id", art.ID, "err", delErr)
 		}
 	}
-	if delErr := vault.DeleteArticleDir(h.vaultDir, art.VaultRelPath); delErr != nil {
-		h.logger.Warn("delete vault dir failed", "article_id", art.ID, "path", art.VaultRelPath, "err", delErr)
+	if delErr := vault.DeleteArticleStorage(h.vaultDir, art); delErr != nil {
+		h.logger.Error("delete vault storage failed", "article_id", art.ID, "path", art.VaultRelPath, "err", delErr)
+		http.Redirect(w, r, appendQueryMsg(back, "err", "文章记录已删除，但清理离线归档失败："+delErr.Error()), http.StatusSeeOther)
+		return
 	}
 	http.Redirect(w, r, appendQueryMsg(back, "msg", "已删除文章："+art.Title), http.StatusSeeOther)
 }
@@ -2434,12 +2669,23 @@ func (h *Handler) UpdateCollectionSubmit(w http.ResponseWriter, r *http.Request)
 	_ = r.ParseForm()
 	name := strings.TrimSpace(r.FormValue("name"))
 	desc := strings.TrimSpace(r.FormValue("description"))
-	if _, err := h.metaDB.UpdateCollection(r.Context(), id, &name, &desc, nil); err != nil {
+	oldCol, err := h.metaDB.GetCollection(r.Context(), id)
+	if err != nil {
 		http.Redirect(w, r, "/manage?tab=collections&err="+urlQueryEscape("更新合集失败："+err.Error()), http.StatusSeeOther)
 		return
 	}
-	if ids, lErr := h.listCollectionArticleIDs(r.Context(), id); lErr == nil {
-		h.syncArticlesMetaByIDs(r.Context(), ids)
+	updatedCol, err := h.metaDB.UpdateCollection(r.Context(), id, &name, &desc, nil)
+	if err != nil {
+		http.Redirect(w, r, "/manage?tab=collections&err="+urlQueryEscape("更新合集失败："+err.Error()), http.StatusSeeOther)
+		return
+	}
+	// Only synchronize article meta.json when the collection name actually changes (meta.json stores names only).
+	if oldCol.Name != updatedCol.Name {
+		if ids, lErr := h.metaDB.ListCollectionArticleIDs(r.Context(), id); lErr == nil {
+			h.syncArticlesMetaByIDs(r.Context(), ids)
+		} else {
+			h.logger.Warn("list collection article ids after ui rename failed", "collection_id", id, "err", lErr)
+		}
 	}
 	http.Redirect(w, r, "/manage?tab=collections&msg="+urlQueryEscape("已更新合集"), http.StatusSeeOther)
 }
@@ -2447,7 +2693,12 @@ func (h *Handler) UpdateCollectionSubmit(w http.ResponseWriter, r *http.Request)
 // DeleteCollectionSubmit handles POST /manage/collections/{id}/delete.
 func (h *Handler) DeleteCollectionSubmit(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	affectedIDs, _ := h.listCollectionArticleIDs(r.Context(), id)
+	affectedIDs, lErr := h.metaDB.ListCollectionArticleIDs(r.Context(), id)
+	if lErr != nil {
+		h.logger.Error("list collection article ids before ui delete failed", "collection_id", id, "err", lErr)
+		http.Redirect(w, r, "/manage?tab=collections&err="+urlQueryEscape("删除合集失败：读取合集成员失败"), http.StatusSeeOther)
+		return
+	}
 	if err := h.metaDB.DeleteCollection(r.Context(), id); err != nil {
 		http.Redirect(w, r, "/manage?tab=collections&err="+urlQueryEscape("删除合集失败："+err.Error()), http.StatusSeeOther)
 		return
@@ -2553,41 +2804,13 @@ func (h *Handler) syncGroupSitesMeta(ctx context.Context, groupID, groupName, gr
 	}
 }
 
-func (h *Handler) listCollectionArticleIDs(ctx context.Context, collectionID string) ([]string, error) {
-	var ids []string
-	ct, cid := "", ""
-	for {
-		page, err := h.metaDB.ListArticles(ctx, meta.ArticleFilter{
-			CollectionID:    collectionID,
-			IncludeLowValue: true,
-			CursorTime:      ct,
-			CursorID:        cid,
-			Limit:           100,
-		})
-		if err != nil {
-			return ids, err
-		}
-		for _, a := range page.Items {
-			ids = append(ids, a.ID)
-		}
-		if !page.HasMore || page.NextCursor == "" {
-			break
-		}
-		ct, cid, err = meta.DecodeCursor(page.NextCursor)
-		if err != nil {
-			break
-		}
-	}
-	return ids, nil
-}
-
 func (h *Handler) syncArticlesMetaByIDs(ctx context.Context, ids []string) {
 	for _, id := range ids {
 		art, err := h.metaDB.GetArticle(ctx, id)
 		if err != nil {
 			continue
 		}
-		if err := vault.SyncArticleMeta(h.vaultDir, art); err != nil {
+		if _, err := vault.SyncArticleMetaWithDB(ctx, h.vaultDir, h.metaDB, art); err != nil {
 			h.logger.Warn("sync article meta.json after collection change failed", "article_id", id, "err", err)
 		}
 	}
@@ -2692,7 +2915,198 @@ func (h *Handler) UpdateSiteSubmit(w http.ResponseWriter, r *http.Request) {
 	if ret == "" || !strings.HasPrefix(ret, "/") || strings.HasPrefix(ret, "//") || strings.HasPrefix(ret, "/\\") {
 		ret = "/manage"
 	}
-	http.Redirect(w, r, ret+"?msg="+urlQueryEscape("已更新博主设置"), http.StatusSeeOther)
+	target := appendQueryMsg(ret, "msg", "已保存站点设置")
+	if strings.TrimSpace(cfg.ContentSelector) != strings.TrimSpace(existing.Config.ContentSelector) {
+		_, allCnt, cErr := h.countSiteRecapturableArticles(r.Context(), updated.ID)
+		if cErr != nil {
+			h.logger.Warn("count recapturable articles after selector update failed", "site_id", updated.ID, "err", cErr)
+		} else if allCnt > 0 {
+			target = appendQueryMsg(target, "recapture_site", updated.PublicID())
+		}
+	}
+	http.Redirect(w, r, target, http.StatusSeeOther)
+}
+
+func (h *Handler) countSiteRecapturableArticles(ctx context.Context, siteID string) (issuesCount, allCount int, err error) {
+	cursorTime, cursorID := "", ""
+	for {
+		page, lErr := h.metaDB.ListArticles(ctx, meta.ArticleFilter{
+			SiteID:       siteID,
+			TriageStatus: "normal",
+			SortBy:       "archived",
+			CursorTime:   cursorTime,
+			CursorID:     cursorID,
+			Limit:        100,
+		})
+		if lErr != nil {
+			return 0, 0, lErr
+		}
+		for _, a := range page.Items {
+			if a.OriginStatus == "dead_404" || a.OriginStatus == "dead_dns" || a.CaptureEngine == "extension" {
+				continue
+			}
+			allCount++
+			if a.ArchiveStatus == "needs_manual" || a.ArchiveStatus == "failed" || a.ArchiveStatus == "partial" {
+				issuesCount++
+			}
+		}
+		if !page.HasMore || page.NextCursor == "" {
+			break
+		}
+		ct, cid, dErr := meta.DecodeCursor(page.NextCursor)
+		if dErr != nil {
+			break
+		}
+		cursorTime, cursorID = ct, cid
+	}
+	return issuesCount, allCount, nil
+}
+
+// RecaptureSiteSubmit handles POST /manage/sites/{id}/recapture (scope=issues|all)
+// using cursor pagination so large sites are never silently truncated.
+func (h *Handler) RecaptureSiteSubmit(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	wantsJSON := strings.Contains(r.Header.Get("Accept"), "application/json") || r.Header.Get("X-Requested-With") == "fetch"
+	site, err := h.metaDB.GetSite(r.Context(), id)
+	if err != nil {
+		if wantsJSON {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "站点不存在"})
+			return
+		}
+		http.NotFound(w, r)
+		return
+	}
+	if h.scheduler == nil {
+		if wantsJSON {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "抓取队列暂不可用"})
+			return
+		}
+		http.Redirect(w, r, appendQueryMsg("/manage", "err", "抓取队列暂不可用"), http.StatusSeeOther)
+		return
+	}
+	_ = r.ParseForm()
+	scope := strings.ToLower(strings.TrimSpace(r.FormValue("scope")))
+	if scope != "all" {
+		scope = "issues"
+	}
+
+	ctx := r.Context()
+	cursorTime, cursorID := "", ""
+	skipped := 0
+	uniqueTargets := make(map[string]struct{})
+	var items []queue.EnqueueItem
+	for {
+		f := meta.ArticleFilter{
+			SiteID:       site.ID,
+			TriageStatus: "normal",
+			SortBy:       "archived",
+			CursorTime:   cursorTime,
+			CursorID:     cursorID,
+			Limit:        100,
+		}
+		if scope == "issues" {
+			f.IssueScope = "all"
+		}
+		page, lErr := h.metaDB.ListArticles(ctx, f)
+		if lErr != nil {
+			h.logger.Error("site recapture list articles failed", "site_id", site.ID, "scope", scope, "err", lErr)
+			if wantsJSON {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusInternalServerError)
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "读取站点文章失败"})
+				return
+			}
+			http.Redirect(w, r, appendQueryMsg("/manage", "err", "读取站点文章失败"), http.StatusSeeOther)
+			return
+		}
+		for _, a := range page.Items {
+			if a.OriginStatus == "dead_404" || a.OriginStatus == "dead_dns" || a.CaptureEngine == "extension" {
+				skipped++
+				continue
+			}
+			targetURL := strings.TrimSpace(a.CanonicalURL)
+			if targetURL == "" {
+				targetURL = strings.TrimSpace(a.OriginalURL)
+			}
+			if targetURL == "" {
+				skipped++
+				continue
+			}
+			uniqueTargets[targetURL] = struct{}{}
+			items = append(items, queue.EnqueueItem{
+				JobType:   "capture_static",
+				TargetURL: targetURL,
+				SiteID:    site.ID,
+				ArticleID: a.ID,
+				Priority:  queue.PriorityBatchRemediation,
+			})
+		}
+		if !page.HasMore || page.NextCursor == "" {
+			break
+		}
+		ct, cid, dErr := meta.DecodeCursor(page.NextCursor)
+		if dErr != nil {
+			break
+		}
+		cursorTime, cursorID = ct, cid
+	}
+
+	enqueued := 0
+	if len(items) > 0 {
+		var eErr error
+		enqueued, eErr = h.scheduler.EnqueueBatch(ctx, items)
+		if eErr != nil {
+			h.logger.Error("site recapture batch enqueue failed", "site_id", site.ID, "scope", scope, "err", eErr)
+			if wantsJSON {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusInternalServerError)
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "重抓入队失败"})
+				return
+			}
+			http.Redirect(w, r, appendQueryMsg("/manage", "err", "重抓入队失败"), http.StatusSeeOther)
+			return
+		}
+	}
+	alreadyQueued := len(uniqueTargets) - enqueued
+	if alreadyQueued < 0 {
+		alreadyQueued = 0
+	}
+	if enqueued > 0 && h.runner != nil {
+		h.runner.NotifyAllJobs()
+	}
+	var msg string
+	switch {
+	case enqueued > 0 && alreadyQueued > 0:
+		msg = fmt.Sprintf("已将「%s」%d 篇文章加入重抓队列（%d 篇已在队列中）", site.Title, enqueued, alreadyQueued)
+	case enqueued > 0:
+		msg = fmt.Sprintf("已将「%s」%d 篇文章加入重抓队列", site.Title, enqueued)
+	case alreadyQueued > 0:
+		msg = fmt.Sprintf("「%s」所选 %d 篇文章已在队列中，无需重复入队", site.Title, alreadyQueued)
+	default:
+		msg = fmt.Sprintf("「%s」当前没有符合条件的可重抓文章", site.Title)
+	}
+	if skipped > 0 {
+		msg += fmt.Sprintf("（已跳过 %d 篇失联或扩展剪藏文章）", skipped)
+	}
+	if wantsJSON {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":             true,
+			"site_id":        site.ID,
+			"scope":          scope,
+			"enqueued":       enqueued,
+			"already_queued": alreadyQueued,
+			"skipped":        skipped,
+			"message":        msg,
+		})
+		return
+	}
+	http.Redirect(w, r, appendQueryMsg("/manage", "msg", msg), http.StatusSeeOther)
 }
 
 // MigrateSiteSubmit handles POST /manage/sites/{id}/migrate.
@@ -3388,6 +3802,7 @@ func (h *Handler) buildSidebar(ctx context.Context, view, siteID, colID, tag str
 		ActiveTag:        tag,
 		AuthEnabled:      h.authEnabled,
 		MultiUser:        h.multiUser,
+		RendererEnabled:  h.pipeline != nil && h.pipeline.RendererEnabled(),
 		Username:         username,
 		DisplayName:      displayName,
 	}, nil

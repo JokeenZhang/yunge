@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -78,13 +79,231 @@ func ParseColdPath(vaultRelPath string) (packRel string, offset int64, length in
 	return norm, offset, length, nil
 }
 
+// resolveSafeColdPath ensures packRel and its companion .idx resolve strictly inside real vaultDir/_cold/
+// without traversing or targeting any symlink.
+func resolveSafeColdPath(vaultDir, packRel string) (absPack string, absIdx string, err error) {
+	if !isSafeRelPath(packRel) {
+		return "", "", fmt.Errorf("unsafe cold pack path %q", packRel)
+	}
+	norm := filepath.ToSlash(filepath.Clean(packRel))
+	if !strings.HasPrefix(norm, "_cold/") || !strings.HasSuffix(norm, ".vpack") {
+		return "", "", fmt.Errorf("cold path outside _cold/*.vpack: %q", packRel)
+	}
+
+	baseAbs, err := filepath.Abs(vaultDir)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve vault root: %w", err)
+	}
+	baseReal, err := filepath.EvalSymlinks(baseAbs)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve real vault root: %w", err)
+	}
+	coldRealPrefix := filepath.Join(baseReal, "_cold")
+
+	absPack = filepath.Clean(filepath.Join(baseAbs, filepath.FromSlash(norm)))
+	absIdx = absPack + ".idx"
+	if !strings.HasPrefix(absPack, filepath.Join(baseAbs, "_cold")+string(filepath.Separator)) {
+		return "", "", fmt.Errorf("cold pack path escapes _cold: %q", packRel)
+	}
+
+	// Refuse symlink targets for both .vpack and .vpack.idx.
+	for _, target := range []string{absPack, absIdx} {
+		if info, lErr := os.Lstat(target); lErr == nil && info.Mode()&os.ModeSymlink != 0 {
+			return "", "", fmt.Errorf("refusing symlink cold file %q", target)
+		} else if lErr != nil && !os.IsNotExist(lErr) {
+			return "", "", fmt.Errorf("lstat cold file %q: %w", target, lErr)
+		}
+	}
+
+	// Walk upward until an existing ancestor directory is found and verify its real path stays inside vaultDir/_cold.
+	cur := filepath.Dir(absPack)
+	for {
+		info, lErr := os.Lstat(cur)
+		if lErr == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return "", "", fmt.Errorf("refusing symlink cold directory %q", cur)
+			}
+			curReal, rErr := filepath.EvalSymlinks(cur)
+			if rErr != nil {
+				return "", "", fmt.Errorf("resolve real cold directory %q: %w", cur, rErr)
+			}
+			if cur == baseAbs {
+				break
+			}
+			if curReal != coldRealPrefix && !strings.HasPrefix(curReal, coldRealPrefix+string(filepath.Separator)) {
+				return "", "", fmt.Errorf("cold directory escapes vault _cold root: %q", packRel)
+			}
+			break
+		}
+		if !os.IsNotExist(lErr) {
+			return "", "", fmt.Errorf("stat cold directory %q: %w", cur, lErr)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return absPack, absIdx, nil
+}
+
+// ValidateColdIndexReadable verifies that the .vpack.idx backing coldRef is safe (no symlink escape)
+// and parseable JSON. Missing .vpack.idx returns nil.
+func ValidateColdIndexReadable(vaultDir, coldRef string) error {
+	packRel, _, _, err := ParseColdPath(coldRef)
+	if err != nil {
+		return err
+	}
+	_, absIdx, err := resolveSafeColdPath(vaultDir, packRel)
+	if err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(absIdx)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read cold index %s: %w", absIdx, err)
+	}
+	var entries []ColdEntry
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		return fmt.Errorf("corrupt cold index %s: %w", absIdx, err)
+	}
+	return nil
+}
+
+// PruneColdIndexEntry atomically removes a single (offset, length) entry from its .vpack.idx under ColdLock.
+// Missing .vpack.idx or missing target entry is an idempotent no-op (never deletes .vpack when .idx is absent).
+// Corrupt JSON or symlink escapes fail closed with an error.
+func PruneColdIndexEntry(vaultDir, coldRef string) error {
+	packRel, offset, length, err := ParseColdPath(coldRef)
+	if err != nil {
+		return err
+	}
+	absPack, absIdx, err := resolveSafeColdPath(vaultDir, packRel)
+	if err != nil {
+		return err
+	}
+	unlock, err := LockCold(vaultDir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return pruneColdIndexLocked(vaultDir, absPack, absIdx, func(e ColdEntry) bool {
+		return e.Offset == offset && e.Length == length
+	})
+}
+
+// PruneColdIndexByURLHash removes all cold index entries matching urlHash across _cold/**/*.vpack.idx.
+// When _cold/ does not exist, it returns nil immediately without acquiring ColdLock.
+func PruneColdIndexByURLHash(vaultDir, urlHash string) error {
+	urlHash = strings.TrimSpace(urlHash)
+	if urlHash == "" {
+		return nil
+	}
+	if _, err := os.Stat(filepath.Join(vaultDir, "_cold")); os.IsNotExist(err) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("stat _cold dir: %w", err)
+	}
+	unlock, err := LockCold(vaultDir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return pruneColdIndexByURLHashLocked(vaultDir, map[string]struct{}{urlHash: {}}, "")
+}
+
+func pruneColdIndexByURLHashLocked(vaultDir string, hashes map[string]struct{}, skipAbsIdx string) error {
+	if len(hashes) == 0 {
+		return nil
+	}
+	coldRoot := filepath.Join(vaultDir, "_cold")
+	if _, err := os.Stat(coldRoot); os.IsNotExist(err) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("stat _cold dir: %w", err)
+	}
+	skipClean := ""
+	if skipAbsIdx != "" {
+		skipClean = filepath.Clean(skipAbsIdx)
+	}
+	return filepath.WalkDir(coldRoot, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() || !strings.HasSuffix(d.Name(), ".vpack.idx") {
+			return nil
+		}
+		relIdx, rErr := filepath.Rel(vaultDir, path)
+		if rErr != nil {
+			return rErr
+		}
+		packRel := filepath.ToSlash(strings.TrimSuffix(relIdx, ".idx"))
+		absPack, absIdx, sErr := resolveSafeColdPath(vaultDir, packRel)
+		if sErr != nil {
+			return sErr
+		}
+		if skipClean != "" && filepath.Clean(absIdx) == skipClean {
+			return nil
+		}
+		return pruneColdIndexLocked(vaultDir, absPack, absIdx, func(e ColdEntry) bool {
+			if e.URLHash == "" {
+				return false
+			}
+			_, match := hashes[e.URLHash]
+			return match
+		})
+	})
+}
+
+func pruneColdIndexLocked(vaultDir, absPack, absIdx string, shouldDrop func(ColdEntry) bool) error {
+	raw, err := os.ReadFile(absIdx)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read cold index %s: %w", absIdx, err)
+	}
+	var entries []ColdEntry
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		return fmt.Errorf("corrupt cold index %s: %w", absIdx, err)
+	}
+	remaining := make([]ColdEntry, 0, len(entries))
+	removed := 0
+	for _, e := range entries {
+		if shouldDrop(e) {
+			removed++
+			continue
+		}
+		remaining = append(remaining, e)
+	}
+	if removed == 0 {
+		return nil
+	}
+	if len(remaining) == 0 {
+		if err := os.Remove(absIdx); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove empty cold index %s: %w", absIdx, err)
+		}
+		if err := os.Remove(absPack); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove empty cold pack %s: %w", absPack, err)
+		}
+		_ = syncDir(filepath.Dir(absIdx))
+		return nil
+	}
+	return writeJSONAtomic(vaultDir, absIdx, remaining)
+}
+
 // ReadColdBundle performs an O(1) bounded seek + Zstd frame decompress for a single cold article.
 func ReadColdBundle(vaultDir, vaultRelPath string) (ColdBundle, error) {
 	packRel, offset, length, err := ParseColdPath(vaultRelPath)
 	if err != nil {
 		return ColdBundle{}, err
 	}
-	absPack := filepath.Join(vaultDir, filepath.FromSlash(packRel))
+	absPack, _, err := resolveSafeColdPath(vaultDir, packRel)
+	if err != nil {
+		return ColdBundle{}, err
+	}
 	f, err := os.Open(absPack)
 	if err != nil {
 		return ColdBundle{}, fmt.Errorf("open cold pack %s: %w", packRel, err)
@@ -130,13 +349,16 @@ func ReadColdBundle(vaultDir, vaultRelPath string) (ColdBundle, error) {
 // PackCold compresses hot articles older than olderThanDays into seekable per-site/year
 // Zstd .vpack files with companion .idx indexes, keeping reads O(1) and rebuild-index compatible.
 func PackCold(ctx context.Context, vaultDir string, metaDB *meta.DB, olderThanDays int, dryRun bool) (PackStats, error) {
+	if !dryRun && (metaDB == nil || metaDB.WritePool() == nil) {
+		return PackStats{}, fmt.Errorf("pack-cold requires writable meta db")
+	}
 	if olderThanDays <= 0 {
 		olderThanDays = 90
 	}
 	cutoff := time.Now().UTC().AddDate(0, 0, -olderThanDays).Format(time.RFC3339Nano)
 	rows, err := metaDB.ReadPool().QueryContext(
 		ctx,
-		`SELECT a.id, s.site_key, s.mode, COALESCE(a.published_at, a.created_at), a.vault_rel_path
+		`SELECT a.id, s.site_key, s.mode, COALESCE(a.published_at, a.created_at), a.vault_rel_path, a.updated_at, a.total_size_bytes
 		 FROM articles a
 		 JOIN sites s ON s.id = a.site_id
 		 WHERE a.storage_tier = 'hot'
@@ -149,16 +371,18 @@ func PackCold(ctx context.Context, vaultDir string, metaDB *meta.DB, olderThanDa
 		return PackStats{}, err
 	}
 	type candidate struct {
-		id       string
-		siteKey  string
-		mode     string
-		sortDate string
-		relPath  string
+		id             string
+		siteKey        string
+		mode           string
+		sortDate       string
+		relPath        string
+		updatedAt      string
+		totalSizeBytes int64
 	}
 	var cands []candidate
 	for rows.Next() {
 		var c candidate
-		if err := rows.Scan(&c.id, &c.siteKey, &c.mode, &c.sortDate, &c.relPath); err != nil {
+		if err := rows.Scan(&c.id, &c.siteKey, &c.mode, &c.sortDate, &c.relPath, &c.updatedAt, &c.totalSizeBytes); err != nil {
 			_ = rows.Close()
 			return PackStats{}, err
 		}
@@ -200,47 +424,45 @@ func PackCold(ctx context.Context, vaultDir string, metaDB *meta.DB, olderThanDa
 	defer func() { _ = enc.Close() }()
 
 	for packRel, items := range grouped {
+		if err := ctx.Err(); err != nil {
+			return stats, err
+		}
 		stats.Packs++
-		absPack := filepath.Join(vaultDir, filepath.FromSlash(packRel))
-		absIdx := absPack + ".idx"
-
 		if dryRun {
-			stats.PackedCount += len(items)
+			for _, c := range items {
+				if err := ctx.Err(); err != nil {
+					return stats, err
+				}
+				if !isSafeRelPath(c.relPath) {
+					stats.Skipped++
+					continue
+				}
+				metaPath := filepath.Join(vaultDir, filepath.FromSlash(c.relPath), "meta.json")
+				if _, sErr := os.Stat(metaPath); sErr != nil {
+					stats.Skipped++
+					continue
+				}
+				stats.PackedCount++
+				stats.BytesBefore += c.totalSizeBytes
+			}
 			continue
 		}
-		if err := os.MkdirAll(filepath.Dir(absPack), 0o755); err != nil {
-			return stats, err
-		}
 
-		// Fail closed if an existing .vpack.idx is unreadable or corrupt so we never clobber it.
-		var entries []ColdEntry
-		if idxRaw, readErr := os.ReadFile(absIdx); readErr == nil {
-			if err := json.Unmarshal(idxRaw, &entries); err != nil {
-				return stats, fmt.Errorf("corrupt existing cold index %s: %w", absIdx, err)
-			}
-		} else if !os.IsNotExist(readErr) {
-			return stats, fmt.Errorf("read existing cold index %s: %w", absIdx, readErr)
+		// Read hot files and compress frames outside ColdLock to keep lock hold times minimal.
+		type preparedItem struct {
+			id            string
+			urlHash       string
+			title         string
+			relPath       string
+			origUpdatedAt string
+			plainLen      int64
+			compressed    []byte
 		}
-
-		pf, err := os.OpenFile(absPack, os.O_CREATE|os.O_RDWR, 0o644)
-		if err != nil {
-			return stats, err
-		}
-		offset, err := pf.Seek(0, io.SeekEnd)
-		if err != nil {
-			_ = pf.Close()
-			return stats, err
-		}
-
-		type updateRec struct {
-			id      string
-			relPath string
-			coldRef string
-			hotDir  string
-		}
-		var updates []updateRec
-
+		prepared := make([]preparedItem, 0, len(items))
 		for _, c := range items {
+			if err := ctx.Err(); err != nil {
+				return stats, err
+			}
 			if !isSafeRelPath(c.relPath) {
 				stats.Skipped++
 				continue
@@ -278,77 +500,236 @@ func PackCold(ctx context.Context, vaultDir string, metaDB *meta.DB, olderThanDa
 				continue
 			}
 			compressed := enc.EncodeAll(plain, make([]byte, 0, len(plain)/2))
-			if _, err := pf.Write(compressed); err != nil {
-				_ = pf.Close()
-				return stats, err
-			}
-			frameLen := int64(len(compressed))
-			coldRef := fmt.Sprintf("%s#%d:%d", packRel, offset, frameLen)
-			entries = append(entries, ColdEntry{
-				ArticleID: c.id,
-				URLHash:   am.URLHash,
-				Offset:    offset,
-				Length:    frameLen,
-				Title:     am.Title,
+			prepared = append(prepared, preparedItem{
+				id:            c.id,
+				urlHash:       am.URLHash,
+				title:         am.Title,
+				relPath:       c.relPath,
+				origUpdatedAt: c.updatedAt,
+				plainLen:      int64(len(plain)),
+				compressed:    compressed,
 			})
-			updates = append(updates, updateRec{
-				id:      c.id,
-				relPath: c.relPath,
-				coldRef: coldRef,
-				hotDir:  filepath.Join(vaultDir, filepath.FromSlash(c.relPath)),
-			})
-			offset += frameLen
-			stats.BytesBefore += int64(len(plain))
-			stats.BytesAfter += frameLen
-			stats.PackedCount++
 		}
-		if err := pf.Sync(); err != nil {
-			_ = pf.Close()
-			return stats, err
-		}
-		if err := pf.Close(); err != nil {
-			return stats, err
-		}
-		if len(updates) == 0 {
+		if len(prepared) == 0 {
 			continue
 		}
 
-		// Verify every newly written frame before committing the index or touching hot directories.
+		absPack, absIdx, err := resolveSafeColdPath(vaultDir, packRel)
+		if err != nil {
+			return stats, err
+		}
+		if err := os.MkdirAll(filepath.Dir(absPack), 0o755); err != nil {
+			return stats, err
+		}
+		if _, _, err := resolveSafeColdPath(vaultDir, packRel); err != nil {
+			return stats, err
+		}
+
+		// Hold ColdLock across the entire per-pack critical section (index validation -> append ->
+		// verify -> DB optimistic UPDATE -> cross-pack dedupe & atomic index commit) so a concurrent
+		// empty-pack delete can never unlink a newly appended .vpack.
+		// Lock order DAG: ColdLock -> SQLite WriteTx (committed before release); PackCold never takes ArticleLock.
+		unlockCold, err := LockCold(vaultDir)
+		if err != nil {
+			return stats, err
+		}
+
+		var entries []ColdEntry
+		idxExisted := false
+		if idxRaw, readErr := os.ReadFile(absIdx); readErr == nil {
+			idxExisted = true
+			if err := json.Unmarshal(idxRaw, &entries); err != nil {
+				unlockCold()
+				return stats, fmt.Errorf("corrupt existing cold index %s: %w", absIdx, err)
+			}
+		} else if !os.IsNotExist(readErr) {
+			unlockCold()
+			return stats, fmt.Errorf("read existing cold index %s: %w", absIdx, readErr)
+		}
+
+		pf, err := os.OpenFile(absPack, os.O_CREATE|os.O_RDWR, 0o644)
+		if err != nil {
+			unlockCold()
+			return stats, err
+		}
+		startOffset, err := pf.Seek(0, io.SeekEnd)
+		if err != nil {
+			_ = pf.Close()
+			unlockCold()
+			return stats, err
+		}
+
+		rollbackPackFile := func() {
+			if !idxExisted && startOffset == 0 {
+				_ = os.Remove(absPack)
+			} else {
+				_ = os.Truncate(absPack, startOffset)
+			}
+		}
+
+		type updateRec struct {
+			id            string
+			urlHash       string
+			title         string
+			relPath       string
+			origUpdatedAt string
+			coldRef       string
+			offset        int64
+			length        int64
+			plainLen      int64
+		}
+		offset := startOffset
+		updates := make([]updateRec, 0, len(prepared))
+		for _, p := range prepared {
+			if _, err := pf.Write(p.compressed); err != nil {
+				_ = pf.Close()
+				rollbackPackFile()
+				unlockCold()
+				return stats, err
+			}
+			frameLen := int64(len(p.compressed))
+			updates = append(updates, updateRec{
+				id:            p.id,
+				urlHash:       p.urlHash,
+				title:         p.title,
+				relPath:       p.relPath,
+				origUpdatedAt: p.origUpdatedAt,
+				coldRef:       fmt.Sprintf("%s#%d:%d", packRel, offset, frameLen),
+				offset:        offset,
+				length:        frameLen,
+				plainLen:      p.plainLen,
+			})
+			offset += frameLen
+		}
+		if err := pf.Sync(); err != nil {
+			_ = pf.Close()
+			rollbackPackFile()
+			unlockCold()
+			return stats, err
+		}
+		if err := pf.Close(); err != nil {
+			rollbackPackFile()
+			unlockCold()
+			return stats, err
+		}
+
+		// Verify every newly written frame before committing DB or updating the index.
 		for _, u := range updates {
 			if _, err := ReadColdBundle(vaultDir, u.coldRef); err != nil {
+				rollbackPackFile()
+				unlockCold()
 				return stats, fmt.Errorf("verify cold frame %s: %w", u.coldRef, err)
 			}
 		}
 
-		if err := writeJSONAtomic(vaultDir, absIdx, entries); err != nil {
-			return stats, err
-		}
-
-		// Commit DB storage_tier + cold paths in a single transaction.
+		// Optimistically update DB rows only if unchanged since initial SELECT.
 		tx, err := metaDB.WritePool().BeginTx(ctx, nil)
 		if err != nil {
+			rollbackPackFile()
+			unlockCold()
 			return stats, err
 		}
 		now := meta.NowRFC3339()
+		committed := make([]updateRec, 0, len(updates))
 		for _, u := range updates {
-			if _, err := tx.ExecContext(
+			res, execErr := tx.ExecContext(
 				ctx,
-				`UPDATE articles SET storage_tier = 'cold', vault_rel_path = ?, updated_at = ? WHERE id = ?`,
-				u.coldRef, now, u.id,
-			); err != nil {
+				`UPDATE articles
+				 SET storage_tier = 'cold', vault_rel_path = ?, updated_at = ?
+				 WHERE id = ? AND storage_tier = 'hot' AND vault_rel_path = ? AND updated_at = ?`,
+				u.coldRef, now, u.id, u.relPath, u.origUpdatedAt,
+			)
+			if execErr != nil {
 				_ = tx.Rollback()
-				return stats, err
+				rollbackPackFile()
+				unlockCold()
+				return stats, execErr
+			}
+			if n, _ := res.RowsAffected(); n == 1 {
+				committed = append(committed, u)
+			} else {
+				stats.Skipped++
 			}
 		}
 		if err := tx.Commit(); err != nil {
+			rollbackPackFile()
+			unlockCold()
 			return stats, err
 		}
 
-		for _, u := range updates {
-			if isSafeRelPath(u.relPath) {
-				if err := os.RemoveAll(u.hotDir); err != nil {
-					return stats, fmt.Errorf("remove packed hot dir %s: %w", u.relPath, err)
+		if len(committed) == 0 {
+			rollbackPackFile()
+			unlockCold()
+			continue
+		}
+
+		compensateCommitted := func(cause error) {
+			compCtx, compCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer compCancel()
+			rTx, rErr := metaDB.WritePool().BeginTx(compCtx, nil)
+			if rErr != nil {
+				slog.Error("pack-cold compensate begin tx failed", "pack", packRel, "cause", cause, "err", rErr)
+				return
+			}
+			for _, u := range committed {
+				if _, execErr := rTx.ExecContext(
+					compCtx,
+					`UPDATE articles SET storage_tier = 'hot', vault_rel_path = ?, updated_at = ? WHERE id = ? AND vault_rel_path = ?`,
+					u.relPath, u.origUpdatedAt, u.id, u.coldRef,
+				); execErr != nil {
+					slog.Error("pack-cold compensate article failed", "article_id", u.id, "pack", packRel, "err", execErr)
 				}
+			}
+			if cErr := rTx.Commit(); cErr != nil {
+				slog.Error("pack-cold compensate commit failed", "pack", packRel, "err", cErr)
+			}
+		}
+
+		committedHashes := make(map[string]struct{}, len(committed))
+		for _, u := range committed {
+			if u.urlHash != "" {
+				committedHashes[u.urlHash] = struct{}{}
+			}
+		}
+		// Clean any stale duplicate entries in other cold packs using lock-free helper.
+		if err := pruneColdIndexByURLHashLocked(vaultDir, committedHashes, absIdx); err != nil {
+			slog.Warn("pack-cold cross-pack dedupe failed", "pack", packRel, "err", err)
+		}
+		// Dedupe entries inside the current pack index before appending committed frames.
+		deduped := make([]ColdEntry, 0, len(entries)+len(committed))
+		for _, e := range entries {
+			if e.URLHash != "" {
+				if _, dup := committedHashes[e.URLHash]; dup {
+					continue
+				}
+			}
+			deduped = append(deduped, e)
+		}
+		for _, u := range committed {
+			deduped = append(deduped, ColdEntry{
+				ArticleID: u.id,
+				URLHash:   u.urlHash,
+				Offset:    u.offset,
+				Length:    u.length,
+				Title:     u.title,
+			})
+		}
+
+		if err := writeJSONAtomic(vaultDir, absIdx, deduped); err != nil {
+			// Best-effort compensate DB rows and truncate/remove appended unindexed frames so nothing is lost.
+			compensateCommitted(err)
+			rollbackPackFile()
+			unlockCold()
+			return stats, err
+		}
+		unlockCold()
+
+		for _, u := range committed {
+			stats.BytesBefore += u.plainLen
+			stats.BytesAfter += u.length
+			stats.PackedCount++
+			if err := DeleteArticleDir(vaultDir, u.relPath); err != nil {
+				return stats, fmt.Errorf("remove packed hot dir %s: %w", u.relPath, err)
 			}
 		}
 	}

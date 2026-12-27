@@ -12,7 +12,6 @@ import (
 	"net/url"
 	"os"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -27,53 +26,22 @@ import (
 	"github.com/yunge-org/yunge/internal/vault"
 )
 
-type articleLockEntry struct {
-	mu   sync.Mutex
-	refs int
-}
-
 // Pipeline executes L1 static HTTP capture, L2 browser fallback, L3 extension ingest,
 // DOM preprocessing, dual-track extraction, quality gating, and atomic vault persistence.
 type Pipeline struct {
-	vaultDir     string
-	metaDB       *meta.DB
-	mediaStore   *media.Store
-	httpClient   *http.Client
-	renderer     *RendererClient
-	rendererURL  string
-	userAgent    string
-	logger       *slog.Logger
-	onArchived   func()
-	lockMu       sync.Mutex
-	articleLocks map[string]*articleLockEntry
+	vaultDir    string
+	metaDB      *meta.DB
+	mediaStore  *media.Store
+	httpClient  *http.Client
+	renderer    *RendererClient
+	rendererURL string
+	userAgent   string
+	logger      *slog.Logger
+	onArchived  func()
 }
 
 func (p *Pipeline) lockArticle(key string) func() {
-	if key == "" {
-		return func() {}
-	}
-	p.lockMu.Lock()
-	if p.articleLocks == nil {
-		p.articleLocks = make(map[string]*articleLockEntry)
-	}
-	entry, ok := p.articleLocks[key]
-	if !ok {
-		entry = &articleLockEntry{}
-		p.articleLocks[key] = entry
-	}
-	entry.refs++
-	p.lockMu.Unlock()
-
-	entry.mu.Lock()
-	return func() {
-		entry.mu.Unlock()
-		p.lockMu.Lock()
-		entry.refs--
-		if entry.refs == 0 {
-			delete(p.articleLocks, key)
-		}
-		p.lockMu.Unlock()
-	}
+	return vault.LockArticle(p.vaultDir, key)
 }
 
 // NewPipeline creates a capture pipeline backed by a safe SSRF-protected HTTP client.
@@ -134,6 +102,11 @@ func (p *Pipeline) SetOnArchived(fn func()) {
 	p.onArchived = fn
 }
 
+// CaptureOptions configures optional modifiers for capture operations.
+type CaptureOptions struct {
+	ForceOverwrite bool
+}
+
 // CaptureResult summarizes the outcome of a single capture execution.
 type CaptureResult struct {
 	Article              meta.Article
@@ -141,6 +114,7 @@ type CaptureResult struct {
 	QualityIssue         *QualityIssue
 	NeedsBrowserFallback bool
 	Unchanged            bool
+	OverwriteRejected    bool
 	RevisionCreated      bool
 }
 
@@ -155,6 +129,11 @@ type ClipIngestRequest struct {
 
 // CaptureURL fetches, extracts, stores, and indexes a single URL using the L1 static engine.
 func (p *Pipeline) CaptureURL(ctx context.Context, rawURL string, ingestSource string, stageID string) (CaptureResult, error) {
+	return p.CaptureURLWithOptions(ctx, rawURL, ingestSource, stageID, CaptureOptions{})
+}
+
+// CaptureURLWithOptions fetches, extracts, stores, and indexes a URL via L1 static engine with options.
+func (p *Pipeline) CaptureURLWithOptions(ctx context.Context, rawURL string, ingestSource string, stageID string, opts CaptureOptions) (CaptureResult, error) {
 	canonURL, host, err := CanonicalizeURL(rawURL)
 	if err != nil {
 		return CaptureResult{}, fmt.Errorf("invalid url %q: %w", rawURL, err)
@@ -164,6 +143,7 @@ func (p *Pipeline) CaptureURL(ctx context.Context, rawURL string, ingestSource s
 		"host", host,
 		"source", ingestSource,
 		"engine", "static",
+		"force_overwrite", opts.ForceOverwrite,
 	)
 	htmlBytes, _, status, finalURL, err := fetchBytes(ctx, p.httpClient, canonURL, "", p.userAgent, security.MaxHTMLBytes)
 	if err != nil {
@@ -172,11 +152,16 @@ func (p *Pipeline) CaptureURL(ctx context.Context, rawURL string, ingestSource s
 	if finalURL == "" {
 		finalURL = canonURL
 	}
-	return p.processAndStore(ctx, rawURL, canonURL, finalURL, host, string(htmlBytes), "", status, "static", ingestSource, stageID, nil)
+	return p.processAndStore(ctx, rawURL, canonURL, finalURL, host, string(htmlBytes), "", status, "static", ingestSource, stageID, nil, opts.ForceOverwrite)
 }
 
 // CaptureURLBrowser captures a dynamic/hotlink-protected URL via the isolated Playwright renderer.
 func (p *Pipeline) CaptureURLBrowser(ctx context.Context, rawURL string, ingestSource string, stageID string) (CaptureResult, error) {
+	return p.CaptureURLBrowserWithOptions(ctx, rawURL, ingestSource, stageID, CaptureOptions{})
+}
+
+// CaptureURLBrowserWithOptions captures a URL via the isolated Playwright renderer with options.
+func (p *Pipeline) CaptureURLBrowserWithOptions(ctx context.Context, rawURL string, ingestSource string, stageID string, opts CaptureOptions) (CaptureResult, error) {
 	if !p.RendererEnabled() {
 		return CaptureResult{}, fmt.Errorf("L2 browser renderer is not configured")
 	}
@@ -189,6 +174,7 @@ func (p *Pipeline) CaptureURLBrowser(ctx context.Context, rawURL string, ingestS
 		"host", host,
 		"source", ingestSource,
 		"engine", "browser",
+		"force_overwrite", opts.ForceOverwrite,
 	)
 	rResp, assets, err := p.renderer.Render(ctx, canonURL)
 	if err != nil {
@@ -198,7 +184,7 @@ func (p *Pipeline) CaptureURLBrowser(ctx context.Context, rawURL string, ingestS
 	if finalURL == "" {
 		finalURL = canonURL
 	}
-	return p.processAndStore(ctx, rawURL, canonURL, finalURL, host, rResp.HTML, "", rResp.HTTPStatus, "browser", ingestSource, stageID, assets)
+	return p.processAndStore(ctx, rawURL, canonURL, finalURL, host, rResp.HTML, "", rResp.HTTPStatus, "browser", ingestSource, stageID, assets, opts.ForceOverwrite)
 }
 
 // IngestClip processes a live DOM snapshot and image blobs pushed by the L3 browser extension.
@@ -213,7 +199,9 @@ func (p *Pipeline) IngestClip(ctx context.Context, req ClipIngestRequest) (Captu
 	if int64(len(req.HTML)) > security.MaxHTMLBytes {
 		return CaptureResult{}, fmt.Errorf("%w: html exceeded %d bytes", security.ErrResponseTooLarge, security.MaxHTMLBytes)
 	}
-	return p.processAndStore(ctx, req.URL, canonURL, canonURL, host, req.HTML, strings.TrimSpace(req.Title), http.StatusOK, "extension", "extension", req.StageID, req.Assets)
+	// Explicit manual live-DOM clip from the extension bypasses anti-degradation rejection
+	// while still archiving substantive prior revisions.
+	return p.processAndStore(ctx, req.URL, canonURL, canonURL, host, req.HTML, strings.TrimSpace(req.Title), http.StatusOK, "extension", "extension", req.StageID, req.Assets, true)
 }
 
 func (p *Pipeline) processAndStore(
@@ -222,6 +210,7 @@ func (p *Pipeline) processAndStore(
 	status int,
 	engine, ingestSource, stageID string,
 	preloaded map[string]PreloadedAsset,
+	forceOverwrite bool,
 ) (CaptureResult, error) {
 	urlHash := URLHash(canonURL)
 	// Serialize concurrent writes, revision archiving, and restores for the same article.
@@ -283,7 +272,7 @@ func (p *Pipeline) processAndStore(
 		default:
 			archiveDetail = issue.Message
 		}
-		if engine == "static" && p.RendererEnabled() {
+		if !forceOverwrite && engine == "static" && p.RendererEnabled() {
 			needsBrowser = true
 		}
 		if rule, ok := DefaultSiteRule(host); ok {
@@ -311,6 +300,34 @@ func (p *Pipeline) processAndStore(
 	}
 	if getErr == nil {
 		artID = existing.ID
+	}
+
+	// Deterministic anti-degradation guard: protect already-archived/partial articles with offline files
+	// from being overwritten by block pages, SPA shells, thin extractions, or >50% failed images.
+	if existing.ID != "" && existing.VaultRelPath != "" && (existing.ArchiveStatus == "archived" || existing.ArchiveStatus == "partial") && !forceOverwrite && issue != nil {
+		if wErr := p.metaDB.SetArticleGuardWarning(ctx, existing.ID, issue.Code, archiveDetail, engine, now); wErr != nil {
+			p.logger.Warn("set article guard warning failed", "article_id", existing.ID, "err", wErr)
+		} else {
+			existing.GuardIssueCode = issue.Code
+			existing.GuardIssueDetail = archiveDetail
+			existing.GuardEngine = engine
+			existing.GuardAt = now
+		}
+		p.logger.Warn("capture overwrite rejected by anti-degradation guard",
+			"article_id", existing.ID,
+			"url", logging.RedactURL(canonURL),
+			"engine", engine,
+			"code", issue.Code,
+			"storage_tier", existing.StorageTier,
+		)
+		return CaptureResult{
+			Article:              existing,
+			HTTPStatus:           status,
+			QualityIssue:         issue,
+			NeedsBrowserFallback: needsBrowser,
+			Unchanged:            true,
+			OverwriteRejected:    true,
+		}, nil
 	}
 
 	backfilledPublishedAt := existing.ID != "" && existing.PublishedAt == "" && ext.PublishedAt != "" && issue == nil
@@ -349,6 +366,17 @@ func (p *Pipeline) processAndStore(
 				// missing published_at, continue so DB metadata and vault directory are updated.
 				switchedToNewHost := site.MigratedAt != "" && len(site.PreviousHosts) > 0 && strings.EqualFold(host, site.Host) && !strings.EqualFold(existing.SourceHost, site.Host)
 				if !switchedToNewHost && !backfilledPublishedAt {
+					// Clear any stale guard warning (e.g. L1 block page followed by successful L2 unchanged capture).
+					if existing.HasGuardWarning() {
+						if cErr := p.metaDB.ClearArticleGuardWarning(ctx, existing.ID); cErr != nil {
+							p.logger.Warn("clear guard warning on unchanged recapture failed", "article_id", existing.ID, "err", cErr)
+						} else {
+							existing.GuardIssueCode = ""
+							existing.GuardIssueDetail = ""
+							existing.GuardEngine = ""
+							existing.GuardAt = ""
+						}
+					}
 					return CaptureResult{
 						Article:    existing,
 						HTTPStatus: status,
@@ -386,7 +414,10 @@ func (p *Pipeline) processAndStore(
 					CaptureEngine: existing.CaptureEngine,
 					CapturedAt:    firstNonEmpty(existing.ArchivedAt, existing.CreatedAt, now),
 					CreatedAt:     now,
+					ArchiveStatus: existing.ArchiveStatus,
+					ArchiveDetail: existing.ArchiveDetail,
 					Blobs:         oldMeta.Blobs,
+					FailedImages:  oldMeta.FailedImages,
 					ArticleMD:     string(oldMD),
 					CleanHTML:     string(oldClean),
 				}
@@ -565,9 +596,18 @@ func (p *Pipeline) processAndStore(
 		SourceHost:      sourceHost,
 		IsNewOrigin:     isNewOrigin,
 		Blobs:           ext.Blobs,
+		FailedImages:    ext.FailedImageEntries,
 		ArchivedAt:    now,
 		CreatedAt:     firstNonEmpty(existing.CreatedAt, now),
 		UpdatedAt:     now,
+	}
+
+	oldColdRef := ""
+	if existing.ID != "" && (existing.StorageTier == "cold" || vault.IsColdPath(existing.VaultRelPath)) {
+		oldColdRef = existing.VaultRelPath
+		if vErr := vault.ValidateColdIndexReadable(p.vaultDir, oldColdRef); vErr != nil {
+			return CaptureResult{HTTPStatus: status, QualityIssue: issue}, fmt.Errorf("validate cold index before recapture promotion: %w", vErr)
+		}
 	}
 
 	isHotExisting := existing.ID != "" &&
@@ -576,37 +616,50 @@ func (p *Pipeline) processAndStore(
 		!vault.IsColdPath(existing.VaultRelPath) &&
 		relDir == existing.VaultRelPath
 
-	// For hot in-place updates, write the historical snapshot BEFORE WriteArticleAtomic swaps
+	// For hot in-place updates, write the historical snapshot BEFORE WriteArticleWithRevisionsAtomic swaps
 	// the live directory so a crash or I/O error can never lose the prior version.
-	// WriteArticleAtomic preserves <relDir>/_revisions/ across the swap.
+	// For cold promotions or migrated hot directories, stage all revisions alongside the article atomically.
 	var savedSnapFile string
+	var stagedRevFiles map[string]vault.RevisionSnapshot
+	var updatedDBRevFiles map[int]string
+	if len(migratedRevs) > 0 {
+		rf, uf, rErr := vault.ResolveColdRevisionFiles(ctx, p.metaDB, existing.ID, migratedRevs)
+		if rErr != nil {
+			return CaptureResult{HTTPStatus: status, QualityIssue: issue}, rErr
+		}
+		stagedRevFiles = rf
+		updatedDBRevFiles = uf
+	}
 	if oldSnap != nil && isHotExisting {
 		sf, wErr := vault.WriteRevisionSnapshot(p.vaultDir, relDir, *oldSnap)
 		if wErr != nil {
 			return CaptureResult{HTTPStatus: status, QualityIssue: issue}, fmt.Errorf("write revision snapshot before overwrite: %w", wErr)
 		}
 		savedSnapFile = sf
+	} else if oldSnap != nil && !isHotExisting {
+		if oldSnap.ID == "" {
+			oldSnap.ID = meta.NewID()
+		}
+		if oldSnap.RevNo <= 0 {
+			return CaptureResult{HTTPStatus: status, QualityIssue: issue}, fmt.Errorf("invalid revision number %d", oldSnap.RevNo)
+		}
+		if oldSnap.BodySHA256 == "" {
+			oldSnap.BodySHA256 = vault.BodySHA256(oldSnap.ArticleMD)
+		}
+		sf := fmt.Sprintf("rev_%04d_%s.json", oldSnap.RevNo, vault.SanitizeSlug(oldSnap.ID))
+		if !vault.IsSafeRevisionFilename(sf) {
+			return CaptureResult{HTTPStatus: status, QualityIssue: issue}, fmt.Errorf("generated unsafe revision filename %q", sf)
+		}
+		if stagedRevFiles == nil {
+			stagedRevFiles = make(map[string]vault.RevisionSnapshot, 1)
+		}
+		stagedRevFiles[sf] = *oldSnap
+		savedSnapFile = sf
 	}
 
-	contentSHA, err := vault.WriteArticleAtomic(p.vaultDir, stageID, relDir, am, ext.ArticleMD, ext.CleanHTML)
+	contentSHA, err := vault.WriteArticleWithRevisionsAtomic(p.vaultDir, stageID, relDir, am, ext.ArticleMD, ext.CleanHTML, stagedRevFiles)
 	if err != nil {
 		return CaptureResult{HTTPStatus: status, QualityIssue: issue}, fmt.Errorf("write vault atomic: %w", err)
-	}
-
-	// Preserve existing cold revisions when promoting a cold article back to hot storage.
-	// Fail closed before flipping DB storage_tier to hot so cold history is never orphaned.
-	for _, crev := range migratedRevs {
-		if _, wErr := vault.WriteRevisionSnapshot(p.vaultDir, relDir, crev); wErr != nil {
-			return CaptureResult{HTTPStatus: status, QualityIssue: issue}, fmt.Errorf("migrate cold revision snapshot rev=%d: %w", crev.RevNo, wErr)
-		}
-	}
-
-	if oldSnap != nil && !isHotExisting {
-		sf, wErr := vault.WriteRevisionSnapshot(p.vaultDir, relDir, *oldSnap)
-		if wErr != nil {
-			return CaptureResult{HTTPStatus: status, QualityIssue: issue}, fmt.Errorf("write revision snapshot: %w", wErr)
-		}
-		savedSnapFile = sf
 	}
 
 	saved, err := p.metaDB.UpsertArticle(ctx, meta.Article{
@@ -650,6 +703,18 @@ func (p *Pipeline) processAndStore(
 	})
 	if err != nil {
 		return CaptureResult{HTTPStatus: status, QualityIssue: issue}, fmt.Errorf("commit article to meta db: %w", err)
+	}
+
+	for revNo, fname := range updatedDBRevFiles {
+		if uErr := p.metaDB.UpdateArticleRevisionSnapshotFile(ctx, saved.ID, revNo, fname); uErr != nil {
+			p.logger.Warn("update migrated revision snapshot_file failed", "article_id", saved.ID, "rev_no", revNo, "err", uErr)
+		}
+	}
+	if oldColdRef != "" {
+		if pErr := vault.PruneColdIndexEntry(p.vaultDir, oldColdRef); pErr != nil {
+			p.logger.Error("prune cold index after recapture promotion failed", "article_id", saved.ID, "cold_ref", oldColdRef, "err", pErr)
+			return CaptureResult{Article: saved, HTTPStatus: status, QualityIssue: issue}, fmt.Errorf("prune cold index after recapture promotion: %w", pErr)
+		}
 	}
 
 	// Clean up the old _undated hot directory only after UpsertArticle commits the new dated path.
@@ -816,8 +881,10 @@ func (p *Pipeline) CheckAndCaptureWatched(ctx context.Context, articleID, stageI
 			p.logger.Warn("update watch timestamp after 404 failed", "article_id", art.ID, "err", uErr)
 		}
 		if updated, gErr := p.metaDB.GetArticle(ctx, art.ID); gErr == nil {
-			if syncErr := vault.SyncArticleMeta(p.vaultDir, updated); syncErr != nil {
-				p.logger.Warn("sync meta.json after watch 404 failed", "article_id", art.ID, "err", syncErr)
+			if !vault.IsColdPath(updated.VaultRelPath) && updated.StorageTier != "cold" {
+				if syncErr := vault.SyncArticleMeta(p.vaultDir, updated); syncErr != nil {
+					p.logger.Warn("sync meta.json after watch 404 failed", "article_id", art.ID, "err", syncErr)
+				}
 			}
 			art = updated
 		}
@@ -860,6 +927,13 @@ func (p *Pipeline) CheckAndCaptureWatched(ctx context.Context, articleID, stageI
 				}
 				return res, bErr
 			}
+			// Preserve prior conditional headers when anti-degradation guard rejects a 200 block page.
+			if res.OverwriteRejected {
+				if uErr := p.metaDB.UpdateArticleWatchState(ctx, art.ID, art.WatchETag, art.WatchLastModified, now); uErr != nil {
+					p.logger.Warn("update watch timestamp after rejected browser watch failed", "article_id", art.ID, "err", uErr)
+				}
+				return res, nil
+			}
 			if uErr := p.metaDB.UpdateArticleWatchState(ctx, art.ID, freshETag, freshLastMod, now); uErr != nil {
 				p.logger.Warn("update watch state after browser watch fetch failed", "article_id", art.ID, "err", uErr)
 			}
@@ -879,12 +953,19 @@ func (p *Pipeline) CheckAndCaptureWatched(ctx context.Context, articleID, stageI
 	if resp.Request != nil && resp.Request.URL != nil {
 		finalURL = resp.Request.URL.String()
 	}
-	res, err := p.processAndStore(ctx, art.OriginalURL, canonURL, finalURL, host, string(data), "", resp.StatusCode, "static", firstNonEmpty(art.IngestSource, "manual"), stageID, nil)
+	res, err := p.processAndStore(ctx, art.OriginalURL, canonURL, finalURL, host, string(data), "", resp.StatusCode, "static", firstNonEmpty(art.IngestSource, "manual"), stageID, nil, false)
 	if err != nil {
 		if uErr := p.metaDB.UpdateArticleWatchState(ctx, art.ID, art.WatchETag, art.WatchLastModified, now); uErr != nil {
 			p.logger.Warn("update watch timestamp after process error failed", "article_id", art.ID, "err", uErr)
 		}
 		return res, err
+	}
+	// Preserve prior conditional headers when anti-degradation guard rejects a 200 block page.
+	if res.OverwriteRejected {
+		if uErr := p.metaDB.UpdateArticleWatchState(ctx, art.ID, art.WatchETag, art.WatchLastModified, now); uErr != nil {
+			p.logger.Warn("update watch timestamp after rejected static watch failed", "article_id", art.ID, "err", uErr)
+		}
+		return res, nil
 	}
 	if uErr := p.metaDB.UpdateArticleWatchState(ctx, art.ID, freshETag, freshLastMod, now); uErr != nil {
 		p.logger.Warn("update watch state after fetch failed", "article_id", art.ID, "err", uErr)
@@ -964,7 +1045,10 @@ func (p *Pipeline) RestoreRevision(ctx context.Context, articleID string, revNo 
 		CaptureEngine: art.CaptureEngine,
 		CapturedAt:    firstNonEmpty(art.ArchivedAt, art.CreatedAt, now),
 		CreatedAt:     now,
+		ArchiveStatus: art.ArchiveStatus,
+		ArchiveDetail: art.ArchiveDetail,
 		Blobs:         curMeta.Blobs,
+		FailedImages:  curMeta.FailedImages,
 		ArticleMD:     string(curMD),
 		CleanHTML:     string(curClean),
 	}
@@ -978,12 +1062,27 @@ func (p *Pipeline) RestoreRevision(ctx context.Context, articleID string, revNo 
 	for _, b := range targetSnap.Blobs {
 		totalImgBytes += b.SizeBytes
 	}
-	restoredArchiveStatus := art.ArchiveStatus
-	restoredArchiveDetail := art.ArchiveDetail
-	if restoredArchiveStatus == "" || restoredArchiveStatus == "needs_manual" {
-		restoredArchiveStatus = "archived"
+	restoredFailedImages := append([]vault.FailedImageEntry(nil), targetSnap.FailedImages...)
+	if len(restoredFailedImages) == 0 {
+		for _, anc := range vault.ParseFailedImageAnchors(targetSnap.ArticleMD) {
+			restoredFailedImages = append(restoredFailedImages, vault.FailedImageEntry{
+				ID:  anc.ID,
+				URL: anc.URL,
+				Alt: anc.Alt,
+			})
+		}
 	}
-	if restoredArchiveStatus == "archived" {
+	restoredArchiveStatus := targetSnap.ArchiveStatus
+	restoredArchiveDetail := targetSnap.ArchiveDetail
+	if restoredArchiveStatus == "" {
+		if len(restoredFailedImages) > 0 {
+			restoredArchiveStatus = "partial"
+			restoredArchiveDetail = fmt.Sprintf("仍有 %d 张配图未离线保存，可稍后点击「重试保存配图」", len(restoredFailedImages))
+		} else {
+			restoredArchiveStatus = "archived"
+			restoredArchiveDetail = ""
+		}
+	} else if restoredArchiveStatus == "archived" && len(restoredFailedImages) == 0 {
 		restoredArchiveDetail = ""
 	}
 	am := vault.ArticleMeta{
@@ -1025,9 +1124,18 @@ func (p *Pipeline) RestoreRevision(ctx context.Context, articleID string, revNo 
 		SourceHost:      art.SourceHost,
 		IsNewOrigin:     art.IsNewOrigin,
 		Blobs:           targetSnap.Blobs,
+		FailedImages:    restoredFailedImages,
 		ArchivedAt:    art.ArchivedAt,
 		CreatedAt:     art.CreatedAt,
 		UpdatedAt:     now,
+	}
+
+	oldColdRef := ""
+	if art.StorageTier == "cold" || vault.IsColdPath(art.VaultRelPath) {
+		oldColdRef = art.VaultRelPath
+		if vErr := vault.ValidateColdIndexReadable(p.vaultDir, oldColdRef); vErr != nil {
+			return meta.Article{}, fmt.Errorf("validate cold index before restore promotion: %w", vErr)
+		}
 	}
 
 	isHot := art.VaultRelPath != "" &&
@@ -1036,30 +1144,39 @@ func (p *Pipeline) RestoreRevision(ctx context.Context, articleID string, revNo 
 		relDir == art.VaultRelPath
 
 	// For hot in-place restores, persist the backup snapshot BEFORE overwriting the live dir.
+	// For cold restores, stage migrated revisions and the backup snapshot together atomically.
 	var backupFile string
+	var stagedRevFiles map[string]vault.RevisionSnapshot
+	var updatedDBRevFiles map[int]string
 	if isHot {
 		bf, bErr := vault.WriteRevisionSnapshot(p.vaultDir, relDir, backupSnap)
 		if bErr != nil {
 			return meta.Article{}, fmt.Errorf("write backup revision before restore: %w", bErr)
 		}
 		backupFile = bf
+	} else {
+		if len(coldRevs) > 0 {
+			rf, uf, rErr := vault.ResolveColdRevisionFiles(ctx, p.metaDB, art.ID, coldRevs)
+			if rErr != nil {
+				return meta.Article{}, rErr
+			}
+			stagedRevFiles = rf
+			updatedDBRevFiles = uf
+		}
+		bf := fmt.Sprintf("rev_%04d_%s.json", backupSnap.RevNo, vault.SanitizeSlug(backupSnap.ID))
+		if !vault.IsSafeRevisionFilename(bf) {
+			return meta.Article{}, fmt.Errorf("generated unsafe backup revision filename %q", bf)
+		}
+		if stagedRevFiles == nil {
+			stagedRevFiles = make(map[string]vault.RevisionSnapshot, 1)
+		}
+		stagedRevFiles[bf] = backupSnap
+		backupFile = bf
 	}
 
-	contentSHA, err := vault.WriteArticleAtomic(p.vaultDir, "restore_"+meta.NewID(), relDir, am, targetSnap.ArticleMD, targetSnap.CleanHTML)
+	contentSHA, err := vault.WriteArticleWithRevisionsAtomic(p.vaultDir, "restore_"+meta.NewID(), relDir, am, targetSnap.ArticleMD, targetSnap.CleanHTML, stagedRevFiles)
 	if err != nil {
 		return meta.Article{}, fmt.Errorf("write restored article: %w", err)
-	}
-	for _, crev := range coldRevs {
-		if _, wErr := vault.WriteRevisionSnapshot(p.vaultDir, relDir, crev); wErr != nil {
-			return meta.Article{}, fmt.Errorf("migrate cold revision on restore rev=%d: %w", crev.RevNo, wErr)
-		}
-	}
-	if !isHot {
-		bf, bErr := vault.WriteRevisionSnapshot(p.vaultDir, relDir, backupSnap)
-		if bErr != nil {
-			return meta.Article{}, fmt.Errorf("write backup revision before restore: %w", bErr)
-		}
-		backupFile = bf
 	}
 
 	var backupRefs []meta.ArticleRevisionBlobRef
@@ -1135,6 +1252,17 @@ func (p *Pipeline) RestoreRevision(ctx context.Context, articleID string, revNo 
 	})
 	if err != nil {
 		return meta.Article{}, fmt.Errorf("update restored article row: %w", err)
+	}
+	for revNo, fname := range updatedDBRevFiles {
+		if uErr := p.metaDB.UpdateArticleRevisionSnapshotFile(ctx, saved.ID, revNo, fname); uErr != nil {
+			p.logger.Warn("update restored revision snapshot_file failed", "article_id", saved.ID, "rev_no", revNo, "err", uErr)
+		}
+	}
+	if oldColdRef != "" {
+		if pErr := vault.PruneColdIndexEntry(p.vaultDir, oldColdRef); pErr != nil {
+			p.logger.Error("prune cold index after restore promotion failed", "article_id", saved.ID, "cold_ref", oldColdRef, "err", pErr)
+			return saved, fmt.Errorf("prune cold index after restore promotion: %w", pErr)
+		}
 	}
 	if err := p.metaDB.ReplaceArticleBlobs(ctx, saved.ID, restoredRefs); err != nil {
 		p.logger.Error("replace article_blobs on restore failed", "article_id", saved.ID, "err", err)

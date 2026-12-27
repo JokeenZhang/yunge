@@ -230,6 +230,10 @@ type Article struct {
 	WatchETag           string   `json:"-"`
 	WatchLastModified   string   `json:"-"`
 	WatchLastCheckedAt  string   `json:"watch_last_checked_at,omitempty"`
+	GuardIssueCode      string   `json:"guard_issue_code,omitempty"`
+	GuardIssueDetail    string   `json:"guard_issue_detail,omitempty"`
+	GuardEngine         string   `json:"guard_engine,omitempty"`
+	GuardAt             string   `json:"guard_at,omitempty"`
 	ArchivedAt          string   `json:"archived_at,omitempty"`
 	CreatedAt           string   `json:"created_at"`
 	UpdatedAt           string   `json:"updated_at"`
@@ -254,6 +258,11 @@ func (a Article) SitePublicID() string {
 		return a.SiteShortID
 	}
 	return a.SiteID
+}
+
+// HasGuardWarning reports whether the article carries an active anti-degradation recapture warning.
+func (a Article) HasGuardWarning() bool {
+	return strings.TrimSpace(a.GuardIssueCode) != ""
 }
 
 // SiteDisplayName returns the parent site's display title, falling back to SiteHost.
@@ -305,6 +314,8 @@ type ArticleFilter struct {
 	OnlyNewOrigin   bool
 	ArchiveStatus   string
 	NeedsManual   bool
+	// IssueScope filters degraded archive views ("all", "needs_manual", or "partial") without altering NeedsManual semantics.
+	IssueScope    string
 	// ArticleIDs restricts results to the specified IDs when non-nil (an empty non-nil slice matches zero rows).
 	ArticleIDs    []string
 	QueryLike     string
@@ -437,6 +448,7 @@ type CrawlJob struct {
 	Status         string `json:"status"`
 	Attempt        int    `json:"attempt"`
 	MaxAttempts    int    `json:"max_attempts"`
+	ForceOverwrite bool   `json:"force_overwrite,omitempty"`
 	RunAfter       string `json:"run_after"`
 	LockedBy       string `json:"locked_by,omitempty"`
 	LeaseExpiresAt string `json:"lease_expires_at,omitempty"`
@@ -454,10 +466,16 @@ type ViewCounts struct {
 	OriginDead  int `json:"origin_dead"`
 	Adhoc       int `json:"adhoc"`
 	NeedsManual int `json:"needs_manual"`
+	Partial     int `json:"partial"`
 	LowValue       int `json:"low_value"`
 	RecentActivity int `json:"recent_activity"`
 	Highlights     int `json:"highlights"`
 	QueuedJobs     int `json:"queued_jobs"`
+}
+
+// IssuesTotal returns the combined count of scrape failures (needs_manual + failed) and partial articles.
+func (vc ViewCounts) IssuesTotal() int {
+	return vc.NeedsManual + vc.Partial
 }
 
 // TriageCondition defines a single field predicate inside a triage rule.

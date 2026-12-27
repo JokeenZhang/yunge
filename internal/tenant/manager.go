@@ -35,6 +35,8 @@ const (
 var (
 	// ErrTenantUnavailable is returned when a user does not exist, is not a normal user, or is disabled.
 	ErrTenantUnavailable = errors.New("tenant workspace unavailable")
+	// ErrTenantMaintenance is returned when a tenant workspace is locked for storage maintenance.
+	ErrTenantMaintenance = queue.ErrTenantMaintenance
 	// ErrManagerClosed is returned when acquiring after Manager.Close has been called.
 	ErrManagerClosed = errors.New("tenant manager closed")
 
@@ -109,6 +111,8 @@ type UserStats struct {
 	TrackedSites int
 	TotalSites   int
 	Articles     int
+	HotArticles  int
+	ColdArticles int
 	TotalBytes   int64
 }
 
@@ -138,7 +142,8 @@ type Manager struct {
 	closed          bool
 	entries         map[string]*tenantEntry
 	opening         map[string]*openingCall
-	exclusive       map[string]bool
+	exclusive       map[string]uint64
+	exclusiveSeq    uint64
 	activeRefs      map[string]int
 	recoveredDisc   map[string]bool
 	runner          *queue.Runner
@@ -181,7 +186,7 @@ func NewManager(opts Options) (*Manager, error) {
 		transcode:  media.NewTranscoder(opts.CWebPPath, opts.Gif2WebPPath, logger),
 		entries:       make(map[string]*tenantEntry),
 		opening:       make(map[string]*openingCall),
-		exclusive:     make(map[string]bool),
+		exclusive:     make(map[string]uint64),
 		activeRefs:    make(map[string]int),
 		recoveredDisc: make(map[string]bool),
 	}
@@ -237,9 +242,9 @@ func (m *Manager) Acquire(ctx context.Context, userID string) (*Workspace, func(
 			m.mu.Unlock()
 			return nil, nil, ErrManagerClosed
 		}
-		if m.exclusive[userID] {
+		if m.exclusive[userID] != 0 {
 			m.mu.Unlock()
-			return nil, nil, ErrTenantUnavailable
+			return nil, nil, ErrTenantMaintenance
 		}
 		if ent, ok := m.entries[userID]; ok {
 			ent.refs++
@@ -287,20 +292,36 @@ func (m *Manager) Acquire(ctx context.Context, userID string) (*Workspace, func(
 			return nil, nil, openErr
 		}
 		if m.closed {
+			m.activeRefs[userID]++
 			call.err = ErrManagerClosed
+			delete(m.opening, userID)
 			close(call.done)
-			m.cond.Broadcast()
 			m.mu.Unlock()
 			ws.close()
+			m.mu.Lock()
+			m.activeRefs[userID]--
+			if m.activeRefs[userID] <= 0 {
+				delete(m.activeRefs, userID)
+			}
+			m.cond.Broadcast()
+			m.mu.Unlock()
 			return nil, nil, ErrManagerClosed
 		}
-		if m.exclusive[userID] {
-			call.err = ErrTenantUnavailable
+		if m.exclusive[userID] != 0 {
+			m.activeRefs[userID]++
+			call.err = ErrTenantMaintenance
+			delete(m.opening, userID)
 			close(call.done)
-			m.cond.Broadcast()
 			m.mu.Unlock()
 			ws.close()
-			return nil, nil, ErrTenantUnavailable
+			m.mu.Lock()
+			m.activeRefs[userID]--
+			if m.activeRefs[userID] <= 0 {
+				delete(m.activeRefs, userID)
+			}
+			m.cond.Broadcast()
+			m.mu.Unlock()
+			return nil, nil, ErrTenantMaintenance
 		}
 		ent := &tenantEntry{
 			ws:       ws,
@@ -310,12 +331,22 @@ func (m *Manager) Acquire(ctx context.Context, userID string) (*Workspace, func(
 		m.entries[userID] = ent
 		m.activeRefs[userID]++
 		toClose = m.evictLocked(userID)
+		for _, old := range toClose {
+			m.activeRefs[old.UserID]++
+		}
 		close(call.done)
 		m.cond.Broadcast()
 		m.mu.Unlock()
 
 		for _, old := range toClose {
 			old.close()
+			m.mu.Lock()
+			m.activeRefs[old.UserID]--
+			if m.activeRefs[old.UserID] <= 0 {
+				delete(m.activeRefs, old.UserID)
+			}
+			m.cond.Broadcast()
+			m.mu.Unlock()
 		}
 		return ent.ws, m.makeRelease(userID, ent), nil
 	}
@@ -330,25 +361,44 @@ func (m *Manager) makeReleaseWithTouch(userID string, ent *tenantEntry, touchLas
 	return func() {
 		once.Do(func() {
 			var toClose []*Workspace
+			holdSelfClose := false
 			m.mu.Lock()
 			ent.refs--
 			if touchLastUsed {
 				ent.lastUsed = time.Now()
 			}
-			m.activeRefs[userID]--
-			if m.activeRefs[userID] <= 0 {
-				delete(m.activeRefs, userID)
-			}
+			// Keep activeRefs non-zero while closing an evicted workspace so BeginExclusive
+			// never proceeds against files/pools that are still running ws.close().
 			if ent.refs == 0 && ent.evictOnZero {
+				holdSelfClose = true
 				toClose = append(toClose, ent.ws)
+			} else {
+				m.activeRefs[userID]--
+				if m.activeRefs[userID] <= 0 {
+					delete(m.activeRefs, userID)
+				}
 			}
 			if ent.refs == 0 && len(m.entries) > m.maxOpen {
-				toClose = append(toClose, m.evictLocked("")...)
+				evicted := m.evictLocked("")
+				for _, old := range evicted {
+					m.activeRefs[old.UserID]++
+					toClose = append(toClose, old)
+				}
 			}
-			m.cond.Broadcast()
+			if !holdSelfClose && len(toClose) == 0 {
+				m.cond.Broadcast()
+			}
 			m.mu.Unlock()
+
 			for _, ws := range toClose {
 				ws.close()
+				m.mu.Lock()
+				m.activeRefs[ws.UserID]--
+				if m.activeRefs[ws.UserID] <= 0 {
+					delete(m.activeRefs, ws.UserID)
+				}
+				m.cond.Broadcast()
+				m.mu.Unlock()
 			}
 		})
 	}
@@ -358,7 +408,7 @@ func (m *Manager) makeReleaseWithTouch(userID string, ent *tenantEntry, touchLas
 // so background discovery tasks cannot be evicted mid-run.
 func (m *Manager) acquireOpenWorkspaceLease(userID string) (func(), bool) {
 	m.mu.Lock()
-	if m.closed || m.exclusive[userID] {
+	if m.closed || m.exclusive[userID] != 0 {
 		m.mu.Unlock()
 		return nil, false
 	}
@@ -374,13 +424,28 @@ func (m *Manager) acquireOpenWorkspaceLease(userID string) (func(), bool) {
 	return m.makeRelease(userID, ent), true
 }
 
-// beginExclusive blocks new Acquire calls for userID, evicts its cached workspace,
-// and waits until all in-flight cold-opens and active references drain to zero.
-func (m *Manager) beginExclusive(userID string) func() {
+// BeginExclusive blocks new Acquire calls for userID, evicts its cached workspace,
+// cancels async discovery, and waits until in-flight cold-opens and active references drain.
+// Re-entering for an already-locked userID returns ErrTenantMaintenance immediately.
+// Context cancellation or deadline rolls back the reservation token safely.
+func (m *Manager) BeginExclusive(ctx context.Context, userID string) (func(), error) {
+	if !safeUserIDRE.MatchString(userID) {
+		return nil, ErrTenantUnavailable
+	}
 	var closeNow *Workspace
 	var cancelAsync *discovery.Engine
 	m.mu.Lock()
-	m.exclusive[userID] = true
+	if m.closed {
+		m.mu.Unlock()
+		return nil, ErrManagerClosed
+	}
+	if m.exclusive[userID] != 0 {
+		m.mu.Unlock()
+		return nil, ErrTenantMaintenance
+	}
+	m.exclusiveSeq++
+	tok := m.exclusiveSeq
+	m.exclusive[userID] = tok
 	if ent, ok := m.entries[userID]; ok {
 		delete(m.entries, userID)
 		cancelAsync = ent.ws.Discovery
@@ -390,27 +455,60 @@ func (m *Manager) beginExclusive(userID string) func() {
 			ent.evictOnZero = true
 		}
 	}
-	// Cancel async discovery before waiting on refs so beginExclusive cannot stall or deadlock.
+	m.mu.Unlock()
+
+	// Cancel discovery and close evicted idle pools outside m.mu so timeout rollback never leaks them.
 	if cancelAsync != nil {
 		cancelAsync.CancelAsync()
 	}
+	if closeNow != nil {
+		closeNow.close()
+	}
+
+	stopWake := context.AfterFunc(ctx, func() {
+		m.mu.Lock()
+		m.cond.Broadcast()
+		m.mu.Unlock()
+	})
+	defer stopWake()
+
+	m.mu.Lock()
 	for {
+		if m.closed {
+			if m.exclusive[userID] == tok {
+				delete(m.exclusive, userID)
+			}
+			m.cond.Broadcast()
+			m.mu.Unlock()
+			return nil, ErrManagerClosed
+		}
 		_, stillOpening := m.opening[userID]
 		if !stillOpening && m.activeRefs[userID] == 0 {
 			break
 		}
+		if err := ctx.Err(); err != nil {
+			if m.exclusive[userID] == tok {
+				delete(m.exclusive, userID)
+			}
+			m.cond.Broadcast()
+			m.mu.Unlock()
+			return nil, err
+		}
 		m.cond.Wait()
 	}
 	m.mu.Unlock()
-	if closeNow != nil {
-		closeNow.close()
-	}
+
+	var once sync.Once
 	return func() {
-		m.mu.Lock()
-		delete(m.exclusive, userID)
-		m.cond.Broadcast()
-		m.mu.Unlock()
-	}
+		once.Do(func() {
+			m.mu.Lock()
+			if m.exclusive[userID] == tok {
+				delete(m.exclusive, userID)
+			}
+			m.cond.Broadcast()
+			m.mu.Unlock()
+		})
+	}, nil
 }
 
 func (m *Manager) evictLocked(keepUserID string) []*Workspace {
@@ -515,11 +613,21 @@ func (m *Manager) Evict(userID string) {
 // RemoveUserData waits for all active references on userID to drain, blocks new acquisitions,
 // and deletes its DB and Vault directories on disk cleanly.
 func (m *Manager) RemoveUserData(userID string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return m.RemoveUserDataWithContext(ctx, userID)
+}
+
+// RemoveUserDataWithContext acquires an exclusive barrier for userID and removes its DB and Vault dirs.
+func (m *Manager) RemoveUserDataWithContext(ctx context.Context, userID string) error {
 	dbDir, vaultDir, err := m.UserPaths(userID)
 	if err != nil {
 		return err
 	}
-	endExcl := m.beginExclusive(userID)
+	endExcl, err := m.BeginExclusive(ctx, userID)
+	if err != nil {
+		return err
+	}
 	defer endExcl()
 	if err := os.RemoveAll(dbDir); err != nil {
 		return fmt.Errorf("remove user db dir: %w", err)
@@ -689,11 +797,13 @@ func (a QueueAdapter) Acquire(ctx context.Context, userID string) (queue.TenantH
 
 // AcquireReadOnlyMeta returns a read-only meta.sqlite handle for maintenance scans without cold-opening search.sqlite.
 func (a QueueAdapter) AcquireReadOnlyMeta(ctx context.Context, userID string) (*meta.DB, func(), error) {
-	mdb, cleanup, ok := a.Manager.openReadOnlyCachedOrDisk(ctx, userID)
-	if !ok {
-		return nil, nil, ErrTenantUnavailable
-	}
-	return mdb, cleanup, nil
+	return a.Manager.openReadOnlyCachedOrDisk(ctx, userID)
+}
+
+// OpenReadOnlyMeta returns a read-only meta.sqlite handle (including disabled users) without cold-opening
+// search.sqlite or updating LRU lastUsed. Distinguishes ErrManagerClosed, ErrTenantMaintenance, and os.ErrNotExist.
+func (m *Manager) OpenReadOnlyMeta(ctx context.Context, userID string) (*meta.DB, func(), error) {
+	return m.openReadOnlyCachedOrDisk(ctx, userID)
 }
 
 // ListActiveUserIDs returns all enabled normal user IDs for background watch/origin maintenance.
@@ -731,60 +841,83 @@ func (m *Manager) CollectUserStats(ctx context.Context) ([]UserStats, error) {
 	return out, nil
 }
 
-func (m *Manager) openReadOnlyCachedOrDisk(ctx context.Context, userID string) (*meta.DB, func(), bool) {
-	// Reuse already-open cached entry without triggering cold-open or LRU thrashing.
-	m.mu.Lock()
-	if ent, ok := m.entries[userID]; ok {
-		ent.refs++
-		ent.lastUsed = time.Now()
-		m.activeRefs[userID]++
-		ws := ent.ws
-		m.mu.Unlock()
-		return ws.MetaDB, m.makeRelease(userID, ent), true
+func (m *Manager) openReadOnlyCachedOrDisk(ctx context.Context, userID string) (*meta.DB, func(), error) {
+	if !safeUserIDRE.MatchString(userID) {
+		return nil, nil, ErrTenantUnavailable
 	}
-	if m.exclusive[userID] {
-		m.mu.Unlock()
-		return nil, nil, false
-	}
-	// Reserve an active reference before dropping m.mu so beginExclusive waits for disk reads too.
-	m.activeRefs[userID]++
-	m.mu.Unlock()
-
-	releaseRef := func() {
+	for {
+		// Reuse already-open cached entry without triggering cold-open or LRU thrashing.
 		m.mu.Lock()
-		m.activeRefs[userID]--
-		if m.activeRefs[userID] <= 0 {
-			delete(m.activeRefs, userID)
+		if m.closed {
+			m.mu.Unlock()
+			return nil, nil, ErrManagerClosed
 		}
-		m.cond.Broadcast()
+		if m.exclusive[userID] != 0 {
+			m.mu.Unlock()
+			return nil, nil, ErrTenantMaintenance
+		}
+		if ent, ok := m.entries[userID]; ok {
+			ent.refs++
+			m.activeRefs[userID]++
+			ws := ent.ws
+			m.mu.Unlock()
+			return ws.MetaDB, m.makeReleaseWithTouch(userID, ent, false), nil
+		}
+		if call, inFlight := m.opening[userID]; inFlight {
+			m.mu.Unlock()
+			select {
+			case <-call.done:
+				if call.err != nil {
+					return nil, nil, call.err
+				}
+				continue
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+		}
+		// Reserve an active reference before dropping m.mu so BeginExclusive waits for disk reads too.
+		m.activeRefs[userID]++
 		m.mu.Unlock()
-	}
 
-	dbDir, _, err := m.UserPaths(userID)
-	if err != nil {
-		releaseRef()
-		return nil, nil, false
+		releaseRef := func() {
+			m.mu.Lock()
+			m.activeRefs[userID]--
+			if m.activeRefs[userID] <= 0 {
+				delete(m.activeRefs, userID)
+			}
+			m.cond.Broadcast()
+			m.mu.Unlock()
+		}
+
+		dbDir, _, err := m.UserPaths(userID)
+		if err != nil {
+			releaseRef()
+			return nil, nil, err
+		}
+		metaPath := filepath.Join(dbDir, "meta.sqlite")
+		if _, statErr := os.Stat(metaPath); statErr != nil {
+			releaseRef()
+			return nil, nil, statErr
+		}
+		mdb, err := meta.OpenReadOnly(metaPath)
+		if err != nil {
+			releaseRef()
+			m.logger.Warn("open read-only meta.sqlite failed", "user_id", userID, "err", err)
+			return nil, nil, err
+		}
+		return mdb, func() {
+			_ = mdb.Close()
+			releaseRef()
+		}, nil
 	}
-	metaPath := filepath.Join(dbDir, "meta.sqlite")
-	if _, statErr := os.Stat(metaPath); statErr != nil {
-		releaseRef()
-		return nil, nil, false
-	}
-	mdb, err := meta.OpenReadOnly(metaPath)
-	if err != nil {
-		releaseRef()
-		m.logger.Warn("open read-only meta.sqlite failed", "user_id", userID, "err", err)
-		return nil, nil, false
-	}
-	return mdb, func() {
-		_ = mdb.Close()
-		releaseRef()
-	}, true
 }
 
 func (m *Manager) fillUserStats(ctx context.Context, u system.User, st *UserStats) {
-	mdb, cleanup, ok := m.openReadOnlyCachedOrDisk(ctx, u.ID)
-	if !ok {
+	mdb, cleanup, err := m.openReadOnlyCachedOrDisk(ctx, u.ID)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, ErrTenantMaintenance) {
+			m.logger.Warn("stats: open meta.sqlite failed", "user_id", u.ID, "err", err)
+		}
 		return
 	}
 	defer cleanup()
@@ -798,8 +931,16 @@ func (m *Manager) queryMetaStats(ctx context.Context, userID string, mdb *meta.D
 	if err := mdb.ReadPool().QueryRowContext(ctx, `SELECT COUNT(*) FROM sites`).Scan(&st.TotalSites); err != nil {
 		m.logger.Warn("stats: count total sites failed", "user_id", userID, "err", err)
 	}
-	if err := mdb.ReadPool().QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(total_size_bytes), 0) FROM articles`).Scan(&st.Articles, &st.TotalBytes); err != nil {
+	if err := mdb.ReadPool().QueryRowContext(
+		ctx,
+		`SELECT COUNT(*), COALESCE(SUM(CASE WHEN storage_tier = 'cold' THEN 1 ELSE 0 END), 0), COALESCE(SUM(total_size_bytes), 0) FROM articles`,
+	).Scan(&st.Articles, &st.ColdArticles, &st.TotalBytes); err != nil {
 		m.logger.Warn("stats: count articles failed", "user_id", userID, "err", err)
+	} else {
+		st.HotArticles = st.Articles - st.ColdArticles
+		if st.HotArticles < 0 {
+			st.HotArticles = 0
+		}
 	}
 }
 
@@ -829,8 +970,11 @@ func (m *Manager) CollectAllSubscriptions(ctx context.Context, onlyUserID string
 }
 
 func (m *Manager) fillUserSubscriptions(ctx context.Context, u system.User, sub *opml.UserSubscriptions) {
-	mdb, cleanup, ok := m.openReadOnlyCachedOrDisk(ctx, u.ID)
-	if !ok {
+	mdb, cleanup, err := m.openReadOnlyCachedOrDisk(ctx, u.ID)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, ErrTenantMaintenance) {
+			m.logger.Warn("subscriptions: open meta.sqlite failed", "user_id", u.ID, "err", err)
+		}
 		return
 	}
 	defer cleanup()

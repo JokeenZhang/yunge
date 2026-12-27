@@ -29,6 +29,9 @@ type GCStats struct {
 // references and removes unreferenced files under _blobs/ older than graceHours.
 // Any DB, IO, or parse error aborts immediately before deleting any file.
 func RunGC(ctx context.Context, vaultDir string, metaDB *meta.DB, graceHours int, dryRun bool) (GCStats, error) {
+	if !dryRun && (metaDB == nil || metaDB.WritePool() == nil) {
+		return GCStats{}, fmt.Errorf("gc requires writable meta db")
+	}
 	if graceHours <= 0 {
 		graceHours = 24
 	}
@@ -97,19 +100,33 @@ func RunGC(ctx context.Context, vaultDir string, metaDB *meta.DB, graceHours int
 	_ = favRows.Close()
 
 	// 2. Scan on-disk meta.json and site.json manifests as a fail-closed safety belt.
+	hotURLHashes := make(map[string]struct{})
 	for _, root := range []string{"sites", "adhoc"} {
-		abs := filepath.Join(vaultDir, root)
-		if _, err := os.Stat(abs); os.IsNotExist(err) {
+		abs, exists, isLink, sErr := verifySubdirSafe(vaultDir, root)
+		if sErr != nil {
+			return GCStats{}, fmt.Errorf("gc verify %s: %w", root, sErr)
+		}
+		if isLink {
+			return GCStats{}, ErrSymlinkBlocked
+		}
+		if !exists {
 			continue
-		} else if err != nil {
-			return GCStats{}, fmt.Errorf("gc stat %s: %w", abs, err)
 		}
 		if err := filepath.WalkDir(abs, func(path string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
+				if dryRun && os.IsNotExist(walkErr) {
+					return nil
+				}
 				return walkErr
 			}
 			if ctx.Err() != nil {
 				return ctx.Err()
+			}
+			if d.Type()&os.ModeSymlink != 0 {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
 			}
 			if d.IsDir() {
 				return nil
@@ -118,11 +135,17 @@ func RunGC(ctx context.Context, vaultDir string, metaDB *meta.DB, graceHours int
 			case "meta.json":
 				raw, rErr := os.ReadFile(path)
 				if rErr != nil {
+					if dryRun && os.IsNotExist(rErr) {
+						return nil
+					}
 					return fmt.Errorf("gc read %s: %w", path, rErr)
 				}
 				var am ArticleMeta
 				if err := json.Unmarshal(raw, &am); err != nil {
 					return fmt.Errorf("gc parse %s: %w", path, err)
+				}
+				if uh := strings.TrimSpace(am.URLHash); uh != "" {
+					hotURLHashes[uh] = struct{}{}
 				}
 				for _, be := range am.Blobs {
 					if be.SHA256 != "" {
@@ -132,6 +155,9 @@ func RunGC(ctx context.Context, vaultDir string, metaDB *meta.DB, graceHours int
 			case "site.json":
 				raw, rErr := os.ReadFile(path)
 				if rErr != nil {
+					if dryRun && os.IsNotExist(rErr) {
+						return nil
+					}
 					return fmt.Errorf("gc read %s: %w", path, rErr)
 				}
 				var sm SiteMeta
@@ -145,6 +171,9 @@ func RunGC(ctx context.Context, vaultDir string, metaDB *meta.DB, graceHours int
 				if IsSafeRevisionFilename(d.Name()) && filepath.Base(filepath.Dir(path)) == revisionsDirName {
 					raw, rErr := os.ReadFile(path)
 					if rErr != nil {
+						if dryRun && os.IsNotExist(rErr) {
+							return nil
+						}
 						return fmt.Errorf("gc read revision %s: %w", path, rErr)
 					}
 					var snap RevisionSnapshot
@@ -164,10 +193,15 @@ func RunGC(ctx context.Context, vaultDir string, metaDB *meta.DB, graceHours int
 		}
 	}
 
-	// 3. Scan cold pack indexes so blobs referenced by cold articles are never deleted.
+	// 3. Scan cold pack indexes under ColdLock so blobs referenced by live cold articles are never deleted,
+	// while skipping stale ghost cold frames whose non-empty url_hash is already present in hot storage.
 	coldRoot := filepath.Join(vaultDir, "_cold")
 	if _, err := os.Stat(coldRoot); err == nil {
-		if err := filepath.WalkDir(coldRoot, func(path string, d fs.DirEntry, walkErr error) error {
+		unlockCold, lockErr := LockCold(vaultDir)
+		if lockErr != nil {
+			return GCStats{}, fmt.Errorf("gc acquire cold lock: %w", lockErr)
+		}
+		walkErr := filepath.WalkDir(coldRoot, func(path string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				return walkErr
 			}
@@ -182,7 +216,11 @@ func RunGC(ctx context.Context, vaultDir string, metaDB *meta.DB, graceHours int
 				return rErr
 			}
 			packRel = filepath.ToSlash(packRel)
-			raw, rErr := os.ReadFile(path)
+			_, absIdx, sErr := resolveSafeColdPath(vaultDir, packRel)
+			if sErr != nil {
+				return fmt.Errorf("gc unsafe cold index %s: %w", path, sErr)
+			}
+			raw, rErr := os.ReadFile(absIdx)
 			if rErr != nil {
 				return fmt.Errorf("gc read cold index %s: %w", path, rErr)
 			}
@@ -191,10 +229,23 @@ func RunGC(ctx context.Context, vaultDir string, metaDB *meta.DB, graceHours int
 				return fmt.Errorf("gc parse cold index %s: %w", path, err)
 			}
 			for _, e := range entries {
+				entryHash := strings.TrimSpace(e.URLHash)
+				if entryHash != "" {
+					if _, isHot := hotURLHashes[entryHash]; isHot {
+						continue
+					}
+				}
 				ref := fmt.Sprintf("%s#%d:%d", packRel, e.Offset, e.Length)
 				bundle, bErr := ReadColdBundle(vaultDir, ref)
 				if bErr != nil {
 					return fmt.Errorf("gc read cold bundle %s: %w", ref, bErr)
+				}
+				if entryHash == "" {
+					if metaHash := strings.TrimSpace(bundle.Meta.URLHash); metaHash != "" {
+						if _, isHot := hotURLHashes[metaHash]; isHot {
+							continue
+						}
+					}
 				}
 				for _, be := range bundle.Meta.Blobs {
 					if be.SHA256 != "" {
@@ -210,8 +261,10 @@ func RunGC(ctx context.Context, vaultDir string, metaDB *meta.DB, graceHours int
 				}
 			}
 			return nil
-		}); err != nil {
-			return GCStats{}, fmt.Errorf("gc scan _cold: %w", err)
+		})
+		unlockCold()
+		if walkErr != nil {
+			return GCStats{}, fmt.Errorf("gc scan _cold: %w", walkErr)
 		}
 	} else if !os.IsNotExist(err) {
 		return GCStats{}, fmt.Errorf("gc stat _cold: %w", err)
@@ -222,16 +275,31 @@ func RunGC(ctx context.Context, vaultDir string, metaDB *meta.DB, graceHours int
 		DryRun:          dryRun,
 	}
 
-	blobsDir := filepath.Join(vaultDir, "_blobs")
-	if _, err := os.Stat(blobsDir); os.IsNotExist(err) {
+	blobsDir, exists, isLink, sErr := verifySubdirSafe(vaultDir, "_blobs")
+	if sErr != nil {
+		return stats, sErr
+	}
+	if isLink {
+		return stats, ErrSymlinkBlocked
+	}
+	if !exists {
 		return stats, nil
 	}
 	err = filepath.WalkDir(blobsDir, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
+			if dryRun && os.IsNotExist(walkErr) {
+				return nil
+			}
 			return walkErr
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
 		}
 		if d.IsDir() {
 			return nil
@@ -247,6 +315,9 @@ func RunGC(ctx context.Context, vaultDir string, metaDB *meta.DB, graceHours int
 		}
 		info, err := d.Info()
 		if err != nil {
+			if dryRun && os.IsNotExist(err) {
+				return nil
+			}
 			return fmt.Errorf("gc stat blob %s: %w", path, err)
 		}
 		if info.ModTime().After(cutoff) {
@@ -267,14 +338,30 @@ func RunGC(ctx context.Context, vaultDir string, metaDB *meta.DB, graceHours int
 			if refCnt > 0 {
 				return nil
 			}
-			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-				return fmt.Errorf("gc remove %s: %w", path, err)
+			// Remove DB metadata first under a non-canceled short context so cancel never leaves dangling DB rows.
+			dbCtx, dbCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			tx, txErr := metaDB.WritePool().BeginTx(dbCtx, nil)
+			if txErr != nil {
+				dbCancel()
+				return fmt.Errorf("gc begin delete tx %s: %w", sha, txErr)
 			}
-			if _, err := metaDB.WritePool().ExecContext(ctx, `DELETE FROM blob_ingest_map WHERE blob_sha256 = ?`, sha); err != nil {
+			if _, err := tx.ExecContext(dbCtx, `DELETE FROM blob_ingest_map WHERE blob_sha256 = ?`, sha); err != nil {
+				_ = tx.Rollback()
+				dbCancel()
 				return fmt.Errorf("gc delete blob_ingest_map %s: %w", sha, err)
 			}
-			if _, err := metaDB.WritePool().ExecContext(ctx, `DELETE FROM blobs WHERE sha256 = ?`, sha); err != nil {
+			if _, err := tx.ExecContext(dbCtx, `DELETE FROM blobs WHERE sha256 = ?`, sha); err != nil {
+				_ = tx.Rollback()
+				dbCancel()
 				return fmt.Errorf("gc delete blobs %s: %w", sha, err)
+			}
+			if err := tx.Commit(); err != nil {
+				dbCancel()
+				return fmt.Errorf("gc commit delete tx %s: %w", sha, err)
+			}
+			dbCancel()
+			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+				return fmt.Errorf("gc remove %s: %w", path, err)
 			}
 		}
 		stats.DeletedFiles++

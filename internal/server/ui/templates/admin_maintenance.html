@@ -1,0 +1,203 @@
+{{define "admin_content"}}
+<div id="admin-maintenance-root" data-has-active="{{if .HasActive}}1{{else}}0{{end}}">
+  <div class="topbar">
+    <h2 class="maint-page-title">存储维护</h2>
+    <div class="maint-topbar-actions">
+      <button type="button" id="maint-verify-all-btn" class="btn btn-sm btn-primary" {{if eq (len .Users) 0}}disabled{{end}}>全部体检</button>
+    </div>
+  </div>
+
+  {{if .QueuePaused}}
+  <div class="flash flash-warn"><strong>全局抓取队列已暂停</strong>：维护操作可更顺畅地获取独占锁；完成后请记得前往「全局抓取队列」恢复。</div>
+  {{end}}
+
+  <div id="maint-poll-error" class="flash flash-err maint-poll-error" role="alert" hidden>
+    <span id="maint-poll-error-text">维护状态刷新失败。</span>
+    <button type="button" id="maint-poll-retry-btn" class="btn btn-sm">重试</button>
+  </div>
+
+  <div class="card">
+    <div class="maint-section-head">
+      <h3 class="maint-section-title">用户存储空间健康</h3>
+      <span class="muted maint-section-hint">仅展示脱敏统计与异常类别，不读取或展示用户文章正文与标题</span>
+    </div>
+    <div class="table-wrap">
+      <table class="data-table maint-users-table">
+        <thead>
+          <tr>
+            <th>用户</th>
+            <th>归档文章</th>
+            <th>存储占用</th>
+            <th>存储健康</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="maint-users-tbody">
+          {{range .Users}}
+          <tr data-user-id="{{.UserID}}" data-username="{{.Username}}" data-display-name="{{.DisplayName}}">
+            <td>
+              <div class="maint-cell-primary">
+                <span>{{.DisplayName}}</span>
+                {{if .Disabled}}<span class="badge badge-warn">已禁用</span>{{end}}
+              </div>
+              <div class="muted maint-cell-sub">{{.Username}}</div>
+            </td>
+            <td class="maint-num-cell">
+              <div class="maint-cell-primary">{{.Articles}} 篇</div>
+              <div class="muted maint-cell-sub">热 {{.HotArticles}} · 冷 {{.ColdArticles}}</div>
+            </td>
+            <td class="maint-num-cell">
+              <div class="maint-cell-primary">{{formatBytes .TotalBytes}}</div>
+              <div class="muted maint-cell-sub">归档 {{formatBytes .ArticleBytes}} · 索引 {{formatBytes .DBBytes}}{{if gt .StagingCount 0}} · 临时缓存 {{.StagingCount}} 项{{end}}</div>
+            </td>
+            <td>
+              <div class="maint-health-cell">
+                <button type="button" class="badge {{.HealthBadge}} status-tip-badge maint-tip-btn" data-tooltip="{{.HealthTooltip}}">{{.HealthLabel}}</button>
+                {{if .LastVerifyAt}}
+                <span class="muted maint-cell-sub">{{shortDateTime .LastVerifyAt}}</span>
+                {{else}}
+                <span class="muted maint-cell-sub">尚未体检</span>
+                {{end}}
+              </div>
+              {{if .ActiveTaskID}}
+              <div class="maint-active-hint">
+                <span class="badge badge-accent">{{if eq .ActiveTaskStatus "queued"}}排队中{{else}}执行中{{end}}：{{.ActiveTypeLabel}}…</span>
+                <button type="button" class="btn btn-sm maint-inline-cancel" data-maint-cancel="{{.ActiveTaskID}}">取消</button>
+              </div>
+              {{end}}
+            </td>
+            <td>
+              <div class="maint-row-actions">
+                <button type="button" class="btn btn-sm" data-maint-quick-verify="{{.UserID}}" data-maint-username="{{.DisplayName}}" {{if .ActiveTaskID}}disabled{{end}}>体检</button>
+                <button type="button" class="btn btn-sm" data-maint-open-modal="{{.UserID}}" data-maint-username="{{.DisplayName}}" {{if .ActiveTaskID}}disabled{{end}}>维护…</button>
+              </div>
+            </td>
+          </tr>
+          {{else}}
+          <tr>
+            <td colspan="5" class="maint-empty-cell">
+              <span class="muted">暂无普通用户空间。</span>
+              <a class="btn btn-sm" href="/admin/users">前往用户管理</a>
+            </td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="maint-section-head">
+      <h3 class="maint-section-title">维护任务记录</h3>
+      <span class="muted maint-section-hint">自动保留最近 200 条脱敏记录；执行清理或冷归档前请先试运行预览</span>
+    </div>
+    <div class="table-wrap">
+      <table class="data-table maint-tasks-table">
+        <thead>
+          <tr>
+            <th>任务类型</th>
+            <th>目标用户</th>
+            <th>模式</th>
+            <th>状态</th>
+            <th>结果摘要</th>
+            <th>耗时</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="maint-tasks-tbody">
+          {{range .Tasks}}
+          <tr data-task-id="{{.ID}}">
+            <td>{{.TaskTypeLabel}}</td>
+            <td>{{.Username}}</td>
+            <td class="muted">{{.ModeLabel}}</td>
+            <td><span class="badge {{.StatusBadge}}">{{.StatusLabel}}</span></td>
+            <td class="maint-summary-cell">{{if .SummaryText}}{{.SummaryText}}{{else if eq .Status "running"}}正在处理，请稍候…{{else if eq .Status "queued"}}等待并发槽位…{{else}}—{{end}}</td>
+            <td class="muted maint-num-cell">{{.DurationText}}</td>
+            <td>
+              {{if .CanCancel}}
+              <button type="button" class="btn btn-sm btn-danger" data-maint-cancel="{{.ID}}">取消</button>
+              {{else if .CanApply}}
+              <button type="button" class="btn btn-sm" data-maint-apply="{{.TaskType}}" data-user-id="{{.UserID}}" data-username="{{.Username}}" data-grace="{{.ApplyGrace}}" data-days="{{.ApplyDays}}">{{.ApplyLabel}}</button>
+              {{else if .ApplyNote}}
+              <span class="muted maint-cell-sub">{{.ApplyNote}}</span>
+              {{else}}
+              <span class="muted">—</span>
+              {{end}}
+            </td>
+          </tr>
+          {{else}}
+          <tr>
+            <td colspan="7" class="maint-empty-cell muted">暂无维护任务记录。</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<div id="maintenance-modal" class="ui-modal" aria-hidden="true" role="dialog" aria-modal="true" aria-labelledby="maint-modal-title">
+  <div class="ui-modal-backdrop" data-close-maint-modal></div>
+  <div class="ui-modal-dialog">
+    <div class="ui-modal-head">
+      <h3 id="maint-modal-title">空间维护</h3>
+      <button type="button" class="btn btn-sm btn-icon" data-close-maint-modal title="关闭" aria-label="关闭">{{icon "x"}}</button>
+    </div>
+    <div class="ui-modal-body">
+      <div class="muted maint-modal-target">目标空间：<strong id="maint-modal-target-name"></strong></div>
+
+      <div class="segmented-tabs maint-modal-tabs" role="tablist" aria-label="维护操作类型">
+        <button type="button" class="seg-tab active" role="tab" aria-selected="true" data-maint-tab="verify">空间体检</button>
+        <button type="button" class="seg-tab" role="tab" aria-selected="false" data-maint-tab="cleanup">清理冗余</button>
+        <button type="button" class="seg-tab" role="tab" aria-selected="false" data-maint-tab="pack_cold">冷归档</button>
+        <button type="button" class="seg-tab" role="tab" aria-selected="false" data-maint-tab="rebuild_index">重建索引</button>
+      </div>
+
+      <div class="maint-tab-panel" data-maint-panel="verify">
+        <p class="maint-panel-desc">只读扫描热归档元数据、冷归档索引、媒体引用与临时缓存残留，不阻断用户正常阅读与抓取。</p>
+        <label class="maint-check-row">
+          <input type="checkbox" id="maint-verify-deep">
+          <span>同时深度校验全部媒体文件哈希完整性（耗时较长，适合定期巡检）</span>
+        </label>
+        <div class="maint-panel-actions">
+          <button type="button" class="btn btn-sm btn-primary" id="maint-submit-verify">开始体检</button>
+        </div>
+      </div>
+
+      <div class="maint-tab-panel" data-maint-panel="cleanup" hidden>
+        <p class="maint-panel-desc">清理未引用的媒体文件与超期临时缓存残留。请先执行试运行预览，再在任务记录中确认清理。</p>
+        <label class="maint-field-row" for="maint-cleanup-grace">
+          <span>最小保留宽限期（小时，1–720）</span>
+          <input type="number" id="maint-cleanup-grace" min="1" max="720" value="24" class="maint-num-input">
+        </label>
+        <p class="muted maint-panel-note">预览为无锁估算快照；正式清理时会短暂锁定该用户空间，排队抓取任务会自动延后且不计失败。</p>
+        <div class="maint-panel-actions">
+          <button type="button" class="btn btn-sm btn-primary" id="maint-submit-cleanup-preview">试运行预览</button>
+        </div>
+      </div>
+
+      <div class="maint-tab-panel" data-maint-panel="pack_cold" hidden>
+        <p class="maint-panel-desc">将发布时间超过指定天数的热归档文章无损压缩至冷归档包，保持全文可检、可还原与无损重建。请先执行试运行预览。</p>
+        <label class="maint-field-row" for="maint-pack-days">
+          <span>归档年限阈值（天，7–3650）</span>
+          <input type="number" id="maint-pack-days" min="7" max="3650" value="90" class="maint-num-input">
+        </label>
+        <p class="muted maint-panel-note">预览为无锁估算快照；正式冷归档期间该用户空间会短暂进入维护状态。</p>
+        <div class="maint-panel-actions">
+          <button type="button" class="btn btn-sm btn-primary" id="maint-submit-pack-preview">试运行预览</button>
+        </div>
+      </div>
+
+      <div class="maint-tab-panel" data-maint-panel="rebuild_index" hidden>
+        <div class="flash flash-warn maint-panel-warn">
+          <strong>注意：</strong>重建索引将从归档文件重新生成元数据与搜索索引，并保留备份与外部联动配置。执行期间该用户会短暂无法访问阅读区（约数秒至数分钟），排队抓取任务会自动延后不丢失。
+        </div>
+        <p class="muted maint-panel-note">请勿在服务在线运行时直接从宿主机命令行执行索引重建；在线环境统一通过本入口安全执行。</p>
+        <div class="maint-panel-actions">
+          <button type="button" class="btn btn-sm btn-danger" id="maint-submit-rebuild">重建索引</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+{{end}}

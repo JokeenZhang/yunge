@@ -696,12 +696,40 @@ func ImportUserData(ctx context.Context, metaDB *meta.DB, vaultDir string, b Use
 		report.CollectionsImport++
 	}
 	if normMode == ModeOverwrite {
+		affectedSet := make(map[string]struct{})
+		var affectedOrder []string
 		for _, c := range existingCols {
 			if !keepCols[c.Name] {
+				if vaultDir != "" {
+					ids, lErr := metaDB.ListCollectionArticleIDs(ctx, c.ID)
+					if lErr != nil {
+						return report, fmt.Errorf("list articles for stale collection %q: %w", c.Name, lErr)
+					}
+					for _, id := range ids {
+						if _, seen := affectedSet[id]; !seen {
+							affectedSet[id] = struct{}{}
+							affectedOrder = append(affectedOrder, id)
+						}
+					}
+				}
 				if dErr := metaDB.DeleteCollection(ctx, c.ID); dErr != nil && !errors.Is(dErr, meta.ErrNotFound) {
 					return report, fmt.Errorf("delete stale collection %q: %w", c.Name, dErr)
 				}
 				report.CollectionsRemoved++
+			}
+		}
+		if vaultDir != "" {
+			for _, aid := range affectedOrder {
+				art, gErr := metaDB.GetArticle(ctx, aid)
+				if errors.Is(gErr, meta.ErrNotFound) {
+					continue
+				}
+				if gErr != nil {
+					return report, fmt.Errorf("reload article %s after collection delete: %w", aid, gErr)
+				}
+				if _, sErr := vault.SyncArticleMetaWithDB(ctx, vaultDir, metaDB, art); sErr != nil {
+					return report, fmt.Errorf("sync article %s meta.json after collection delete: %w", aid, sErr)
+				}
 			}
 		}
 	}

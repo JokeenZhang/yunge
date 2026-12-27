@@ -2,6 +2,8 @@ package ui
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	stdhtml "html"
@@ -41,10 +43,11 @@ type LinkResolver func(hashes []string) map[string]ArticleLinkTarget
 
 // RenderOptions configures optional behaviors during Markdown rendering.
 type RenderOptions struct {
-	ArticleID    string
-	ArticleTitle string
-	ResolveLinks LinkResolver
-	idPrefix     string
+	ArticleID          string
+	ArticleTitle       string
+	ResolveLinks       LinkResolver
+	FailedImageReasons map[string]string
+	idPrefix           string
 }
 
 // RenderResult carries rendered HTML, extracted TOC, and link rewrite metadata.
@@ -376,6 +379,7 @@ func RenderMarkdownWithOptions(rawMD string, opts RenderOptions) (RenderResult, 
 	// Rewrite 4-level vault blob links to absolute /vault/_blobs/ URLs for the reader page.
 	body = strings.ReplaceAll(body, "../../../../_blobs/", "/vault/_blobs/")
 
+	body, failedAnchors, mediaBlocks := extractSystemMarkerTokens(body)
 	normalized, mathBlocks := preprocessMarkdown(body)
 
 	var buf bytes.Buffer
@@ -383,7 +387,7 @@ func RenderMarkdownWithOptions(rawMD string, opts RenderOptions) (RenderResult, 
 		return RenderResult{}, err
 	}
 
-	processed, toc, internalCount, extImgCount, err := postProcessRenderedHTMLWithStats(buf.String(), opts)
+	processed, toc, internalCount, extImgCount, err := postProcessRenderedHTMLWithMarkers(buf.String(), opts, failedAnchors, mediaBlocks)
 	if err != nil {
 		return RenderResult{}, err
 	}
@@ -396,6 +400,140 @@ func RenderMarkdownWithOptions(rawMD string, opts RenderOptions) (RenderResult, 
 		InternalLinkCount:  internalCount,
 		ExternalImageCount: extImgCount,
 	}, nil
+}
+
+type markerRenderState struct {
+	failed map[string]vault.FailedImageAnchor
+	media  map[string]vault.MediaFallbackBlock
+}
+
+var (
+	uiFailedStartRE = regexp.MustCompile(`^[ \t]*<!-- yunge-failed-img:start:([A-Za-z0-9_-]{1,64}) -->[ \t]*$`)
+	uiFailedEndRE   = regexp.MustCompile(`^[ \t]*<!-- yunge-failed-img:end:([A-Za-z0-9_-]{1,64}) -->[ \t]*$`)
+	uiFailedInlineRE = regexp.MustCompile(`<!-- yunge-failed-img:start:([A-Za-z0-9_-]{1,64}) -->(.*?)<!-- yunge-failed-img:end:([A-Za-z0-9_-]{1,64}) -->`)
+	uiMediaStartRE  = regexp.MustCompile(`^[ \t]*<!-- yunge-media:start:(video|audio|embed):([A-Za-z0-9_-]{1,64}) -->[ \t]*$`)
+	uiMediaEndRE    = regexp.MustCompile(`^[ \t]*<!-- yunge-media:end:(video|audio|embed):([A-Za-z0-9_-]{1,64}) -->[ \t]*$`)
+	uiAnyMarkerTokRE = regexp.MustCompile(`YUNGEUIFAILEDIMG[0-9a-f]{16}X[0-9]+END|YUNGEUIMEDIA[0-9a-f]{16}X[0-9]+END`)
+)
+
+func renderNonceHex() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func extractSystemMarkerTokens(raw string) (string, map[string]vault.FailedImageAnchor, map[string]vault.MediaFallbackBlock) {
+	if !strings.Contains(raw, "<!-- yunge-failed-img:start:") && !strings.Contains(raw, "<!-- yunge-media:start:") {
+		return raw, nil, nil
+	}
+	nonce := renderNonceHex()
+	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	out := make([]string, 0, len(lines))
+	var failed map[string]vault.FailedImageAnchor
+	var media map[string]vault.MediaFallbackBlock
+	inFence := false
+	fenceChar := byte(0)
+	fenceLen := 0
+
+	for i := 0; i < len(lines); i++ {
+		ln := lines[i]
+		if m := fenceLineRE.FindStringSubmatch(ln); m != nil {
+			marker := m[1]
+			ch := marker[0]
+			if !inFence {
+				inFence = true
+				fenceChar = ch
+				fenceLen = len(marker)
+				out = append(out, ln)
+				continue
+			}
+			if ch == fenceChar && len(marker) >= fenceLen && strings.TrimSpace(m[2]) == "" {
+				inFence = false
+				fenceChar = 0
+				fenceLen = 0
+			}
+			out = append(out, ln)
+			continue
+		}
+		if inFence {
+			out = append(out, ln)
+			continue
+		}
+
+		if sm := uiFailedStartRE.FindStringSubmatch(ln); len(sm) == 2 {
+			id := sm[1]
+			endIdx := -1
+			for j := i + 1; j < len(lines); j++ {
+				if em := uiFailedEndRE.FindStringSubmatch(lines[j]); len(em) == 2 && em[1] == id {
+					endIdx = j
+					break
+				}
+			}
+			if endIdx > i {
+				if anc, ok := vault.ParseFailedImageAnchorBlock(id, lines[i+1:endIdx]); ok {
+					if failed == nil {
+						failed = make(map[string]vault.FailedImageAnchor)
+					}
+					tok := fmt.Sprintf("YUNGEUIFAILEDIMG%sX%dEND", nonce, len(failed))
+					failed[tok] = anc
+					out = append(out, "", tok, "")
+					i = endIdx
+					continue
+				}
+			}
+		}
+
+		if sm := uiMediaStartRE.FindStringSubmatch(ln); len(sm) == 3 {
+			kind, id := sm[1], sm[2]
+			endIdx := -1
+			for j := i + 1; j < len(lines); j++ {
+				if em := uiMediaEndRE.FindStringSubmatch(lines[j]); len(em) == 3 && em[1] == kind && em[2] == id {
+					endIdx = j
+					break
+				}
+			}
+			if endIdx > i {
+				// Restore /vault/_blobs/ prefix back before ParseMediaFallbackBody check or handle both.
+				bodyLines := make([]string, 0, endIdx-i-1)
+				for _, bl := range lines[i+1 : endIdx] {
+					bodyLines = append(bodyLines, strings.ReplaceAll(bl, "/vault/_blobs/", "../../../../_blobs/"))
+				}
+				if blk, ok := vault.ParseMediaFallbackBody(kind, id, bodyLines); ok {
+					if media == nil {
+						media = make(map[string]vault.MediaFallbackBlock)
+					}
+					tok := fmt.Sprintf("YUNGEUIMEDIA%sX%dEND", nonce, len(media))
+					media[tok] = blk
+					out = append(out, "", tok, "")
+					i = endIdx
+					continue
+				}
+			}
+		}
+
+		if strings.Contains(ln, "<!-- yunge-failed-img:start:") {
+			newLine := replaceInlineAnchorsOutsideBackticks(ln, func(match string) string {
+				m := uiFailedInlineRE.FindStringSubmatch(match)
+				if len(m) != 4 || m[1] != m[3] {
+					return match
+				}
+				anc, ok := vault.ParseFailedImageAnchorInline(m[1], m[2])
+				if !ok {
+					return match
+				}
+				if failed == nil {
+					failed = make(map[string]vault.FailedImageAnchor)
+				}
+				tok := fmt.Sprintf("YUNGEUIFAILEDIMG%sX%dEND", nonce, len(failed))
+				failed[tok] = anc
+				return tok
+			})
+			out = append(out, newLine)
+			continue
+		}
+		out = append(out, ln)
+	}
+	return strings.Join(out, "\n"), failed, media
 }
 
 func preprocessMarkdown(raw string) (string, []mathPlaceholder) {
@@ -498,6 +636,15 @@ func postProcessRenderedHTML(rawHTML string, opts RenderOptions) (string, []TOCE
 }
 
 func postProcessRenderedHTMLWithStats(rawHTML string, opts RenderOptions) (string, []TOCEntry, int, int, error) {
+	return postProcessRenderedHTMLWithMarkers(rawHTML, opts, nil, nil)
+}
+
+func postProcessRenderedHTMLWithMarkers(
+	rawHTML string,
+	opts RenderOptions,
+	failedAnchors map[string]vault.FailedImageAnchor,
+	mediaBlocks map[string]vault.MediaFallbackBlock,
+) (string, []TOCEntry, int, int, error) {
 	bodyCtx := &html.Node{
 		Type:     html.ElementNode,
 		DataAtom: atom.Body,
@@ -561,7 +708,12 @@ func postProcessRenderedHTMLWithStats(rawHTML string, opts RenderOptions) (strin
 	var hashLinks []*html.Node
 	var toc []TOCEntry
 	secCounter := 0
-	extImgCount := 0
+	extImgURLs := make(map[string]struct{})
+	recordExtImg := func(raw string) {
+		if vault.IsSafeRemoteHTTPURL(raw) {
+			extImgURLs[raw] = struct{}{}
+		}
+	}
 
 	registerExact := func(key, targetID string) {
 		k := strings.ToLower(strings.TrimSpace(key))
@@ -676,7 +828,7 @@ func postProcessRenderedHTMLWithStats(rawHTML string, opts RenderOptions) (strin
 				if strings.HasPrefix(lowerSrc, "http://") || strings.HasPrefix(lowerSrc, "https://") {
 					setAttr(c, "referrerpolicy", "no-referrer")
 					setAttr(c, "data-ext-img", "1")
-					extImgCount++
+					recordExtImg(imgSrc)
 				}
 
 			case "a":
@@ -848,13 +1000,294 @@ func postProcessRenderedHTMLWithStats(rawHTML string, opts RenderOptions) (strin
 		}
 	}
 
+	if len(failedAnchors) > 0 || len(mediaBlocks) > 0 {
+		replaceSystemMarkerNodes(root, failedAnchors, mediaBlocks, opts.FailedImageReasons, recordExtImg)
+	}
+
 	var out bytes.Buffer
 	for c := root.FirstChild; c != nil; c = c.NextSibling {
 		if err := html.Render(&out, c); err != nil {
 			return "", nil, 0, 0, err
 		}
 	}
-	return out.String(), toc, internalCount, extImgCount, nil
+	return out.String(), toc, internalCount, len(extImgURLs), nil
+}
+
+func replaceInlineAnchorsOutsideBackticks(line string, fn func(string) string) string {
+	var out strings.Builder
+	i := 0
+	n := len(line)
+	for i < n {
+		if line[i] == '`' {
+			start := i
+			for i < n && line[i] == '`' {
+				i++
+			}
+			tickLen := i - start
+			closeIdx := -1
+			j := i
+			for j < n {
+				if line[j] == '`' {
+					runStart := j
+					for j < n && line[j] == '`' {
+						j++
+					}
+					if j-runStart == tickLen {
+						closeIdx = j
+						break
+					}
+					continue
+				}
+				j++
+			}
+			if closeIdx > 0 {
+				out.WriteString(line[start:closeIdx])
+				i = closeIdx
+				continue
+			}
+			out.WriteString(line[start:i])
+			continue
+		}
+		nextTick := strings.IndexByte(line[i:], '`')
+		end := n
+		if nextTick >= 0 {
+			end = i + nextTick
+		}
+		out.WriteString(uiFailedInlineRE.ReplaceAllStringFunc(line[i:end], fn))
+		i = end
+	}
+	return out.String()
+}
+
+func makeSVGIconNode(name string) *html.Node {
+	raw := string(renderSVGIcon(name))
+	if raw == "" {
+		return nil
+	}
+	nodes, err := html.ParseFragment(strings.NewReader(raw), &html.Node{
+		Type:     html.ElementNode,
+		DataAtom: atom.Div,
+		Data:     "div",
+	})
+	if err != nil || len(nodes) == 0 {
+		return nil
+	}
+	return nodes[0]
+}
+
+func newElem(tag string, attrs ...html.Attribute) *html.Node {
+	return &html.Node{
+		Type: html.ElementNode,
+		Data: tag,
+		Attr: attrs,
+	}
+}
+
+func newText(s string) *html.Node {
+	return &html.Node{
+		Type: html.TextNode,
+		Data: s,
+	}
+}
+
+func buildFailedImageCardNode(anc vault.FailedImageAnchor, reasons map[string]string, insideAnchor bool) *html.Node {
+	reason := ""
+	if reasons != nil {
+		if r := strings.TrimSpace(reasons[anc.ID]); r != "" {
+			reason = r
+		} else if r := strings.TrimSpace(reasons[anc.URL]); r != "" {
+			reason = r
+		}
+	}
+	altText := vault.DisplayAltOrDefault(anc.Alt)
+	if anc.Inline {
+		span := newElem("span",
+			html.Attribute{Key: "class", Val: "yunge-failed-img-inline-card"},
+			html.Attribute{Key: "role", Val: "note"},
+		)
+		label := "配图未离线保存：" + altText
+		if reason != "" {
+			label += "（" + reason + "）"
+		}
+		span.AppendChild(newText(label))
+		if !insideAnchor && vault.IsSafeRemoteHTTPURL(anc.URL) {
+			span.AppendChild(newText(" · "))
+			a := newElem("a",
+				html.Attribute{Key: "class", Val: "yunge-fallback-inline-link"},
+				html.Attribute{Key: "href", Val: anc.URL},
+				html.Attribute{Key: "target", Val: "_blank"},
+				html.Attribute{Key: "rel", Val: "noopener noreferrer"},
+			)
+			a.AppendChild(newText("查看原图"))
+			span.AppendChild(a)
+		}
+		return span
+	}
+
+	card := newElem("div",
+		html.Attribute{Key: "class", Val: "yunge-failed-img-card"},
+		html.Attribute{Key: "role", Val: "note"},
+	)
+	main := newElem("div", html.Attribute{Key: "class", Val: "yunge-fallback-main"})
+	if iconNode := makeSVGIconNode("image-off"); iconNode != nil {
+		iconWrap := newElem("span", html.Attribute{Key: "class", Val: "yunge-fallback-icon"}, html.Attribute{Key: "aria-hidden", Val: "true"})
+		iconWrap.AppendChild(iconNode)
+		main.AppendChild(iconWrap)
+	}
+	textWrap := newElem("div", html.Attribute{Key: "class", Val: "yunge-fallback-text"})
+	titleEl := newElem("div", html.Attribute{Key: "class", Val: "yunge-fallback-title"})
+	titleEl.AppendChild(newText("配图未离线保存"))
+	textWrap.AppendChild(titleEl)
+	metaParts := []string{altText}
+	if reason != "" {
+		metaParts = append(metaParts, reason)
+	}
+	metaEl := newElem("div", html.Attribute{Key: "class", Val: "yunge-fallback-meta"})
+	metaEl.AppendChild(newText(strings.Join(metaParts, " · ")))
+	textWrap.AppendChild(metaEl)
+	main.AppendChild(textWrap)
+	card.AppendChild(main)
+
+	if vault.IsSafeRemoteHTTPURL(anc.URL) {
+		a := newElem("a",
+			html.Attribute{Key: "class", Val: "btn btn-sm yunge-fallback-action"},
+			html.Attribute{Key: "href", Val: anc.URL},
+			html.Attribute{Key: "target", Val: "_blank"},
+			html.Attribute{Key: "rel", Val: "noopener noreferrer"},
+		)
+		a.AppendChild(newText("查看原图"))
+		card.AppendChild(a)
+	}
+	return card
+}
+
+func buildMediaFallbackCardNode(blk vault.MediaFallbackBlock) *html.Node {
+	fig := newElem("figure",
+		html.Attribute{Key: "class", Val: "yunge-media-fallback"},
+		html.Attribute{Key: "role", Val: "note"},
+	)
+	if blk.PosterRelPath != "" && vault.IsSafeBlobRelPath(blk.PosterRelPath) {
+		posterSrc := strings.Replace(blk.PosterRelPath, "../../../../_blobs/", "/vault/_blobs/", 1)
+		img := newElem("img",
+			html.Attribute{Key: "src", Val: posterSrc},
+			html.Attribute{Key: "alt", Val: blk.Platform + "封面"},
+			html.Attribute{Key: "loading", Val: "lazy"},
+		)
+		fig.AppendChild(img)
+	}
+	row := newElem("figcaption", html.Attribute{Key: "class", Val: "yunge-fallback-row"})
+	main := newElem("div", html.Attribute{Key: "class", Val: "yunge-fallback-main"})
+	iconName := "external"
+	switch blk.Kind {
+	case "video":
+		iconName = "video"
+	case "audio":
+		iconName = "audio"
+	}
+	if iconNode := makeSVGIconNode(iconName); iconNode != nil {
+		iconWrap := newElem("span", html.Attribute{Key: "class", Val: "yunge-fallback-icon"}, html.Attribute{Key: "aria-hidden", Val: "true"})
+		iconWrap.AppendChild(iconNode)
+		main.AppendChild(iconWrap)
+	}
+	textWrap := newElem("div", html.Attribute{Key: "class", Val: "yunge-fallback-text"})
+	titleEl := newElem("div", html.Attribute{Key: "class", Val: "yunge-fallback-title"})
+	plat := blk.Platform
+	if plat == "" {
+		plat = "外部嵌入内容"
+	}
+	titleEl.AppendChild(newText(plat))
+	textWrap.AppendChild(titleEl)
+	if blk.Title != "" && blk.Title != plat {
+		metaEl := newElem("div", html.Attribute{Key: "class", Val: "yunge-fallback-meta"})
+		metaEl.AppendChild(newText(blk.Title))
+		textWrap.AppendChild(metaEl)
+	}
+	main.AppendChild(textWrap)
+	row.AppendChild(main)
+
+	if vault.IsSafeRemoteHTTPURL(blk.URL) {
+		a := newElem("a",
+			html.Attribute{Key: "class", Val: "btn btn-sm yunge-fallback-action"},
+			html.Attribute{Key: "href", Val: blk.URL},
+			html.Attribute{Key: "target", Val: "_blank"},
+			html.Attribute{Key: "rel", Val: "noopener noreferrer"},
+		)
+		a.AppendChild(newText("前往原站查看"))
+		row.AppendChild(a)
+	}
+	fig.AppendChild(row)
+	return fig
+}
+
+func replaceSystemMarkerNodes(
+	root *html.Node,
+	failedAnchors map[string]vault.FailedImageAnchor,
+	mediaBlocks map[string]vault.MediaFallbackBlock,
+	reasons map[string]string,
+	recordExtImg func(string),
+) {
+	var walk func(n *html.Node, insideAnchor bool)
+	walk = func(n *html.Node, insideAnchor bool) {
+		for c := n.FirstChild; c != nil; {
+			next := c.NextSibling
+			if c.Type == html.ElementNode {
+				tag := strings.ToLower(c.Data)
+				if tag == "pre" || tag == "code" {
+					c = next
+					continue
+				}
+				// Unwrap sole-token <p> so block cards never end up nested inside <p>.
+				if tag == "p" && c.FirstChild != nil && c.FirstChild == c.LastChild && c.FirstChild.Type == html.TextNode {
+					tok := strings.TrimSpace(c.FirstChild.Data)
+					if anc, ok := failedAnchors[tok]; ok && !anc.Inline {
+						recordExtImg(anc.URL)
+						card := buildFailedImageCardNode(anc, reasons, insideAnchor)
+						n.InsertBefore(card, c)
+						n.RemoveChild(c)
+						c = next
+						continue
+					}
+					if blk, ok := mediaBlocks[tok]; ok {
+						card := buildMediaFallbackCardNode(blk)
+						n.InsertBefore(card, c)
+						n.RemoveChild(c)
+						c = next
+						continue
+					}
+				}
+				walk(c, insideAnchor || tag == "a")
+				c = next
+				continue
+			}
+			if c.Type == html.TextNode && (strings.Contains(c.Data, "YUNGEUIFAILEDIMG") || strings.Contains(c.Data, "YUNGEUIMEDIA")) {
+				idxs := uiAnyMarkerTokRE.FindAllStringIndex(c.Data, -1)
+				if len(idxs) > 0 {
+					pos := 0
+					for _, span := range idxs {
+						if span[0] > pos {
+							n.InsertBefore(newText(c.Data[pos:span[0]]), c)
+						}
+						tok := c.Data[span[0]:span[1]]
+						if anc, ok := failedAnchors[tok]; ok {
+							recordExtImg(anc.URL)
+							n.InsertBefore(buildFailedImageCardNode(anc, reasons, insideAnchor), c)
+						} else if blk, ok := mediaBlocks[tok]; ok {
+							n.InsertBefore(buildMediaFallbackCardNode(blk), c)
+						} else {
+							n.InsertBefore(newText(tok), c)
+						}
+						pos = span[1]
+					}
+					if pos < len(c.Data) {
+						n.InsertBefore(newText(c.Data[pos:]), c)
+					}
+					n.RemoveChild(c)
+				}
+			}
+			c = next
+		}
+	}
+	walk(root, false)
 }
 
 func transformCallout(bq *html.Node) (string, bool) {

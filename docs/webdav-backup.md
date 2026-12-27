@@ -107,7 +107,7 @@
 | 正文广告净化规则与开关 | 同步全局默认开关、内置规则启停与自定义规则；保留本地其他规则 | 同步全局默认开关与内置规则启停；**删除**多余自定义规则 |
 | `ui_prefs` 的 `web` 命名空间 | 仅覆盖备份中非空/非 `null` 的字段，保留其余字段 | 完整替换为备份中的 `web` 对象 |
 | `ui_prefs` 的 `desktop` 命名空间 | 按顶层键合并，保留未出现在备份中的桌面键 | 备份显式提供 `desktop` 对象时完整替换；省略（`null`）时**保留现有桌面配置**，Web 端同步不会改动它 |
-| Vault 元数据同步 | 同步更新 `site.json`、`triage_rules.json`、`ad_clean_rules.json`、`ui_prefs.json` | 同左 |
+| Vault 元数据同步 | 同步更新 `site.json`、`triage_rules.json`、`ad_clean_rules.json`、`ui_prefs.json` | 同左；删除本地多余合集时同步更新受影响文章的 `meta.json`（冷文章按需升热并清理旧冷索引），确保重建索引后不复活旧合集 |
 
 > 提示：导入界面偏好后，服务端会立即更新 `app_settings` 与 `vault/ui_prefs.json`；在 `/backup` 页面点击「从服务端应用到当前浏览器」，即可把最新 `web` 偏好写入当前浏览器的 `localStorage` 并生效。
 

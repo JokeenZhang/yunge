@@ -259,7 +259,7 @@ func RescanOrganizeLibrary(ctx context.Context, metaDB *meta.DB, vaultDir string
 				if uErr != nil {
 					logger.Warn("organize rescan: star article failed", "article_id", art.ID, "err", uErr)
 					if len(newTags) > 0 || len(newCols) > 0 {
-						if sErr := vault.SyncArticleMeta(vaultDir, updated); sErr != nil {
+						if _, sErr := vault.SyncArticleMetaWithDB(ctx, vaultDir, metaDB, updated); sErr != nil {
 							logger.Warn("organize rescan: sync meta.json after partial update failed", "article_id", art.ID, "err", sErr)
 						}
 					}
@@ -267,7 +267,7 @@ func RescanOrganizeLibrary(ctx context.Context, metaDB *meta.DB, vaultDir string
 				}
 				updated = starUpdated
 			}
-			if sErr := vault.SyncArticleMeta(vaultDir, updated); sErr != nil {
+			if _, sErr := vault.SyncArticleMetaWithDB(ctx, vaultDir, metaDB, updated); sErr != nil {
 				logger.Warn("organize rescan: sync meta.json failed", "article_id", art.ID, "err", sErr)
 			}
 		}

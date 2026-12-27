@@ -13,6 +13,31 @@
 {{if .FlashError}}
 <div class="flash flash-err">{{.FlashError}}</div>
 {{end}}
+{{if .RecapturePrompt}}
+<div class="manage-recapture-banner" role="status" data-flash-managed="1">
+  <span class="manage-recapture-text">已更新「<strong>{{.RecapturePrompt.SiteTitle}}</strong>」的正文选择器，可按新规则重新抓取受影响文章。</span>
+  <div class="manage-recapture-actions">
+    {{if gt .RecapturePrompt.IssuesCount 0}}
+    <form method="post" action="/manage/sites/{{.RecapturePrompt.SitePublicID}}/recapture" class="manage-recapture-form">
+      <input type="hidden" name="scope" value="issues">
+      <button type="submit" class="btn btn-sm js-site-recapture-btn">
+        <span>重新抓取该站异常文章</span>
+        <span class="nav-count">{{.RecapturePrompt.IssuesCount}}</span>
+      </button>
+    </form>
+    {{else if gt .RecapturePrompt.AllCount 0}}
+    <form method="post" action="/manage/sites/{{.RecapturePrompt.SitePublicID}}/recapture" class="manage-recapture-form" data-confirm="将把「{{.RecapturePrompt.SiteTitle}}」共 {{.RecapturePrompt.AllCount}} 篇正常文章加入后台重抓队列（自动跳过失联与扩展剪藏文章，已归档文章受反劣化保护），确认继续？" data-confirm-title="重新抓取该站全部文章？" data-confirm-ok="确认加入重抓队列" data-confirm-danger="1">
+      <input type="hidden" name="scope" value="all">
+      <button type="submit" class="btn btn-sm js-site-recapture-btn">
+        <span>重新抓取该站全部正常文章</span>
+        <span class="nav-count">{{.RecapturePrompt.AllCount}}</span>
+      </button>
+    </form>
+    {{end}}
+    <button type="button" class="btn btn-sm btn-icon js-dismiss-managed-banner" title="关闭提示" aria-label="关闭提示">{{icon "x"}}</button>
+  </div>
+</div>
+{{end}}
 
 <nav class="manage-tabs" role="tablist" aria-label="管理分类">
   <button type="button" class="manage-tab {{if eq .ActiveTab "sites"}}active{{end}}" data-manage-tab="sites" role="tab" aria-selected="{{if eq .ActiveTab "sites"}}true{{else}}false{{end}}">
@@ -607,12 +632,12 @@
         <span class="badge badge-ok">完整归档</span>
         <strong>{{.Stats.ArchivedCount}}</strong>
       </div>
-      <div class="stats-health-item">
+      <a class="stats-health-item stats-health-link" href="/?view=needs_manual&issue=partial">
         <span class="badge badge-warn">部分缺图</span>
         <strong>{{.Stats.PartialCount}}</strong>
-      </div>
-      <a class="stats-health-item stats-health-link" href="/?view=needs_manual">
-        <span class="badge badge-danger">待处理异常</span>
+      </a>
+      <a class="stats-health-item stats-health-link" href="/?view=needs_manual&issue=needs_manual">
+        <span class="badge badge-danger">抓取异常</span>
         <strong>{{.Stats.NeedsManualCount}}</strong>
       </a>
       <a class="stats-health-item stats-health-link" href="/?view=origin_dead">

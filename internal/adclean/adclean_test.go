@@ -161,3 +161,22 @@ func BenchmarkCleanHTML(b *testing.B) {
 		_ = CleanHTML(src, "example.com", rules, nil)
 	}
 }
+
+func TestCleanHTMLProtectsFallbackCards(t *testing.T) {
+	rules := []Rule{
+		{ID: "css1", Name: "promo container", Enabled: true, MatchType: MatchTypeCSS, Pattern: `.promo-wrap`},
+		{ID: "re1", Name: "wechat", Enabled: true, MatchType: MatchTypeBlockRegex, Pattern: `扫码关注公众号`},
+	}
+	src := `<div class="promo-wrap"><figure class="yunge-failed-img"><figcaption><p>扫码关注公众号获取全文</p></figcaption></figure></div>` +
+		`<div class="yunge-failed-img-card"><p>扫码关注公众号</p></div>` +
+		`<figure class="yunge-media-fallback"><figcaption><p>扫码关注公众号演示</p></figcaption></figure>`
+	res := CleanHTML(src, "example.com", rules, nil)
+	if res.RemovedCount != 0 {
+		t.Fatalf("fallback cards and their wrapping containers must be protected, removed=%d html=%s", res.RemovedCount, res.HTML)
+	}
+	for _, cls := range []string{"yunge-failed-img", "yunge-failed-img-card", "yunge-media-fallback"} {
+		if !strings.Contains(res.HTML, cls) {
+			t.Fatalf("expected %s preserved", cls)
+		}
+	}
+}

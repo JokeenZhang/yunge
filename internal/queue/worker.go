@@ -500,6 +500,15 @@ func (r *Runner) executeJob(ctx context.Context, workerID string, job meta.Crawl
 				r.logger.Info("tenant acquire interrupted by context cancellation", "job_id", job.ID, "user_id", job.UserID)
 				return
 			}
+			// Defer without consuming retry attempts or dead-lettering while workspace is under maintenance.
+			if errors.Is(err, ErrTenantMaintenance) {
+				r.logger.Info("tenant under maintenance; deferring job",
+					"job_id", job.ID, "user_id", job.UserID, "host", job.TargetHost)
+				if dErr := r.scheduler.DeferForMaintenance(ctx, job, 15*time.Second); dErr != nil {
+					r.logger.Warn("failed deferring job for maintenance", "job_id", job.ID, "err", dErr)
+				}
+				return
+			}
 			r.logger.Warn("cannot resolve tenant for job; moving to dead_letter",
 				"job_id", job.ID, "user_id", job.UserID, "err", err)
 			job.Attempt = job.MaxAttempts
@@ -519,7 +528,9 @@ func (r *Runner) executeJob(ctx context.Context, workerID string, job meta.Crawl
 
 	switch job.JobType {
 	case "capture_static":
-		res, err := pipeline.CaptureURL(ctx, job.TargetURL, "manual", fmt.Sprintf("%d", job.ID))
+		res, err := pipeline.CaptureURLWithOptions(ctx, job.TargetURL, "manual", fmt.Sprintf("%d", job.ID), capture.CaptureOptions{
+			ForceOverwrite: job.ForceOverwrite,
+		})
 		stopHB()
 		cooldown := resolveSiteCooldown(ctx, metaDB, job.SiteID, job.TargetHost, r.logger)
 		if err != nil {
@@ -560,7 +571,9 @@ func (r *Runner) executeJob(ctx context.Context, workerID string, job meta.Crawl
 		if err := r.scheduler.CompleteWithCooldown(ctx, job, res.HTTPStatus, cooldown); err != nil {
 			r.logger.Error("failed completing job", "job_id", job.ID, "err", err)
 		}
-		notifyFTS()
+		if !res.OverwriteRejected && !res.Unchanged {
+			notifyFTS()
+		}
 
 	case "check_watch":
 		if job.ArticleID == "" {
@@ -587,6 +600,22 @@ func (r *Runner) executeJob(ctx context.Context, workerID string, job meta.Crawl
 			}
 			return
 		}
+		if res.NeedsBrowserFallback {
+			fallbackPrio := job.Priority
+			if fallbackPrio <= 0 {
+				fallbackPrio = PriorityContentWatch
+			}
+			if _, enqErr := r.scheduler.EnqueueForUser(ctx, job.UserID, "capture_browser", job.TargetURL, job.SiteID, res.Article.ID, fallbackPrio); enqErr != nil {
+				r.logger.Warn("failed enqueueing L2 browser fallback from check_watch", "job_id", job.ID, "err", enqErr)
+			} else {
+				r.logger.Info("enqueued L2 browser fallback from check_watch", "job_id", job.ID, "user_id", job.UserID, "priority", fallbackPrio, "url", logging.RedactURL(job.TargetURL))
+				if fallbackPrio <= PriorityManual {
+					r.NotifyManualJob()
+				} else {
+					r.NotifyJob()
+				}
+			}
+		}
 		if res.Article.ID != "" {
 			job.ArticleID = res.Article.ID
 		}
@@ -597,12 +626,14 @@ func (r *Runner) executeJob(ctx context.Context, workerID string, job meta.Crawl
 		if err := r.scheduler.CompleteWithCooldown(ctx, job, res.HTTPStatus, cooldown); err != nil {
 			r.logger.Error("failed completing watch job", "job_id", job.ID, "err", err)
 		}
-		if !res.Unchanged {
+		if !res.Unchanged && !res.OverwriteRejected {
 			notifyFTS()
 		}
 
 	case "capture_browser":
-		res, err := pipeline.CaptureURLBrowser(ctx, job.TargetURL, "manual", fmt.Sprintf("%d", job.ID))
+		res, err := pipeline.CaptureURLBrowserWithOptions(ctx, job.TargetURL, "manual", fmt.Sprintf("%d", job.ID), capture.CaptureOptions{
+			ForceOverwrite: job.ForceOverwrite,
+		})
 		stopHB()
 		cooldown := resolveSiteCooldown(ctx, metaDB, job.SiteID, job.TargetHost, r.logger)
 		if err != nil {
@@ -627,7 +658,62 @@ func (r *Runner) executeJob(ctx context.Context, workerID string, job meta.Crawl
 		if err := r.scheduler.CompleteWithCooldown(ctx, job, res.HTTPStatus, cooldown); err != nil {
 			r.logger.Error("failed completing browser job", "job_id", job.ID, "err", err)
 		}
-		notifyFTS()
+		if !res.OverwriteRejected && !res.Unchanged {
+			notifyFTS()
+		}
+
+	case "localize_images":
+		if job.ArticleID == "" {
+			stopHB()
+			r.logger.Warn("localize_images job missing article_id; completing without retry", "job_id", job.ID)
+			if err := r.scheduler.CompleteWithCooldown(ctx, job, 0, 0); err != nil {
+				r.logger.Error("failed completing localize_images job without article_id", "job_id", job.ID, "err", err)
+			}
+			return
+		}
+		res, err := pipeline.LocalizeExternalImages(ctx, job.ArticleID)
+		stopHB()
+		cooldown := resolveSiteCooldown(ctx, metaDB, job.SiteID, job.TargetHost, r.logger)
+		if err != nil {
+			if errors.Is(err, meta.ErrNotFound) || errors.Is(err, capture.ErrArticleNoVaultPath) {
+				r.logger.Info("localize_images target missing or has no offline vault path; completing without retry",
+					"job_id", job.ID,
+					"article_id", job.ArticleID,
+					"err", err,
+				)
+				if errors.Is(err, meta.ErrNotFound) {
+					job.ArticleID = ""
+				}
+				if cErr := r.scheduler.CompleteWithCooldown(ctx, job, 0, 0); cErr != nil {
+					r.logger.Error("failed completing terminal localize_images job", "job_id", job.ID, "err", cErr)
+				}
+				return
+			}
+			r.logger.Warn("localize_images job failed",
+				"job_id", job.ID,
+				"article_id", job.ArticleID,
+				"host", job.TargetHost,
+				"err", err,
+			)
+			if failErr := r.scheduler.FailWithCooldown(ctx, job, 0, err, cooldown); failErr != nil {
+				r.logger.Error("failed recording localize_images failure", "job_id", job.ID, "err", failErr)
+			}
+			return
+		}
+		r.logger.Info("localize_images job completed",
+			"job_id", job.ID,
+			"article_id", job.ArticleID,
+			"localized", res.LocalizedCount,
+			"failed", res.FailedCount,
+			"remaining", res.RemainingCount,
+			"truncated", res.Truncated,
+		)
+		if err := r.scheduler.CompleteWithCooldown(ctx, job, 200, cooldown); err != nil {
+			r.logger.Error("failed completing localize_images job", "job_id", job.ID, "err", err)
+		}
+		if res.LocalizedCount > 0 {
+			notifyFTS()
+		}
 
 	case "discover_site":
 		if discoverFn == nil {
@@ -665,7 +751,13 @@ func (r *Runner) executeJob(ctx context.Context, workerID string, job meta.Crawl
 			if updErr := metaDB.UpdateArticleOriginStatus(ctx, job.ArticleID, status, nowStr); updErr != nil {
 				r.logger.Warn("update origin status failed", "article_id", job.ArticleID, "err", updErr)
 			} else if art, gErr := metaDB.GetArticle(ctx, job.ArticleID); gErr == nil {
-				_ = vault.SyncArticleMeta(vaultDir, art)
+				if !vault.IsColdPath(art.VaultRelPath) && art.StorageTier != "cold" {
+					if sErr := vault.SyncArticleMeta(vaultDir, art); sErr != nil {
+						r.logger.Warn("sync meta.json after check_origin failed", "article_id", job.ArticleID, "err", sErr)
+					}
+				}
+			} else {
+				r.logger.Warn("reload article after check_origin failed", "article_id", job.ArticleID, "err", gErr)
 			}
 		}
 		if err != nil && status == "unknown" {
@@ -758,6 +850,13 @@ func (r *Runner) indexDirtyTenantsFTS(ctx context.Context) bool {
 		}
 		handle, release, err := r.resolver.Acquire(ctx, uid)
 		if err != nil {
+			if errors.Is(err, ErrTenantMaintenance) {
+				r.logger.Debug("fts index: tenant under maintenance, re-marking dirty", "user_id", uid)
+				r.dirtyMu.Lock()
+				r.dirty[uid] = struct{}{}
+				r.dirtyMu.Unlock()
+				continue
+			}
 			r.logger.Warn("fts index: skip unavailable tenant", "user_id", uid, "err", err)
 			continue
 		}
@@ -899,7 +998,11 @@ func (r *Runner) maintenanceLoop(ctx context.Context) {
 				for _, uid := range uids {
 					mdb, release, err := r.acquireMetaForScan(ctx, uid)
 					if err != nil {
-						r.logger.Warn("watch maintenance: skip unavailable tenant", "user_id", uid, "err", err)
+						if errors.Is(err, ErrTenantMaintenance) {
+							r.logger.Debug("watch maintenance: tenant under maintenance, skipping", "user_id", uid)
+						} else {
+							r.logger.Warn("watch maintenance: skip unavailable tenant", "user_id", uid, "err", err)
+						}
 						continue
 					}
 					n, wErr := r.enqueueDueWatchedFor(ctx, uid, mdb, 20)
@@ -934,7 +1037,11 @@ func (r *Runner) maintenanceLoop(ctx context.Context) {
 				for _, uid := range uids {
 					mdb, release, err := r.acquireMetaForScan(ctx, uid)
 					if err != nil {
-						r.logger.Warn("origin maintenance: skip unavailable tenant", "user_id", uid, "err", err)
+						if errors.Is(err, ErrTenantMaintenance) {
+							r.logger.Debug("origin maintenance: tenant under maintenance, skipping", "user_id", uid)
+						} else {
+							r.logger.Warn("origin maintenance: skip unavailable tenant", "user_id", uid, "err", err)
+						}
 						continue
 					}
 					stale, sErr := mdb.ListStaleOriginArticles(ctx, cutoff, 20)

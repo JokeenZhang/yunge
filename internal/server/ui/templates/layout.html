@@ -73,7 +73,7 @@
           </a>
           <a class="nav-item {{if eq .Sidebar.ActiveView "needs_manual"}}active{{end}}" href="/?view=needs_manual">
             <span>待处理异常</span>
-            <span class="nav-count">{{.Sidebar.Counts.NeedsManual}}</span>
+            <span class="nav-count">{{.Sidebar.Counts.IssuesTotal}}</span>
           </a>
           <a class="nav-item {{if eq .Sidebar.ActiveView "low_value"}}active{{end}}" href="/?view=low_value">
             <span>不重要</span>
@@ -450,7 +450,54 @@
     <button type="button" class="btn btn-sm btn-icon" data-bulk-action="tags" title="批量管理标签" aria-label="批量管理标签">{{icon "tag"}}</button>
     <button type="button" class="btn btn-sm btn-icon" data-bulk-action="collection" title="批量归入合集" aria-label="批量归入合集">{{icon "folder"}}</button>
     <button type="button" class="btn btn-sm btn-icon" id="bulk-triage-btn" data-bulk-action="triage_low" data-icon-toggle="1" title="批量移入不重要" aria-label="批量移入不重要"><span class="icon-off">{{icon "eye-off"}}</span><span class="icon-on">{{icon "undo"}}</span></button>
+    <button type="button" class="btn btn-sm btn-icon" data-bulk-action="repair" title="批量修复与检测" aria-label="批量修复与检测">{{icon "wrench"}}</button>
     <button type="button" class="btn btn-sm btn-icon btn-danger" data-bulk-action="delete" title="批量删除" aria-label="批量删除">{{icon "trash"}}</button>
+  </div>
+
+  <!-- Bulk repair modal opened from #bulk-action-bar via OverlayManager -->
+  <div id="bulk-repair-modal" class="ui-modal" aria-hidden="true" role="dialog" aria-modal="true" aria-label="批量修复与检测">
+    <div class="ui-modal-backdrop" data-close-bulk-repair></div>
+    <div class="ui-modal-dialog">
+      <div class="ui-modal-head">
+        <h3 id="bulk-repair-title">批量修复与检测</h3>
+        <button type="button" class="btn btn-sm btn-icon" id="bulk-repair-close-btn" data-close-bulk-repair title="关闭" aria-label="关闭">{{icon "x"}}</button>
+      </div>
+      <div class="ui-modal-body">
+        <div class="bulk-repair-list">
+          <button type="button" class="bulk-repair-option" data-bulk-repair-action="localize_images">
+            <span class="bulk-repair-option-icon">{{icon "download"}}</span>
+            <span class="bulk-repair-option-text">
+              <span class="bulk-repair-option-title">重试保存配图</span>
+              <span class="bulk-repair-option-desc">仅原地补抓缺图与外链图，不改动正文与历史版本。</span>
+            </span>
+          </button>
+          <button type="button" class="bulk-repair-option" data-bulk-repair-action="recapture_static">
+            <span class="bulk-repair-option-icon">{{icon "refresh"}}</span>
+            <span class="bulk-repair-option-text">
+              <span class="bulk-repair-option-title">静态重新抓取</span>
+              <span class="bulk-repair-option-desc">按站点最新正文选择器重新抓取，已归档文章受反劣化保护。</span>
+            </span>
+          </button>
+          <button type="button" class="bulk-repair-option" data-bulk-repair-action="recapture_browser"{{if not .Sidebar.RendererEnabled}} disabled data-permanently-disabled="1"{{end}}>
+            <span class="bulk-repair-option-icon">{{icon "layers"}}</span>
+            <span class="bulk-repair-option-text">
+              <span class="bulk-repair-option-title">浏览器模式重抓</span>
+              <span class="bulk-repair-option-desc">{{if .Sidebar.RendererEnabled}}使用独立浏览器渲染后重新抓取，适合动态渲染或反爬页面。{{else}}未启用浏览器渲染服务，请在部署配置中启用后使用，或改用扩展剪藏。{{end}}</span>
+            </span>
+          </button>
+          <button type="button" class="bulk-repair-option" data-bulk-repair-action="check_origin">
+            <span class="bulk-repair-option-icon">{{icon "link"}}</span>
+            <span class="bulk-repair-option-text">
+              <span class="bulk-repair-option-title">检测原站存活</span>
+              <span class="bulk-repair-option-desc">批量探测原站链接是否失效，不改动本地离线正文。</span>
+            </span>
+          </button>
+        </div>
+      </div>
+      <div class="ui-modal-foot">
+        <button type="button" class="btn btn-sm" data-close-bulk-repair>取消</button>
+      </div>
+    </div>
   </div>
 
   <!-- Unified confirmation dialog replacing native window.confirm() -->

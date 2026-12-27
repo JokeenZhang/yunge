@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/yunge-org/yunge/internal/auth"
 	"github.com/yunge-org/yunge/internal/db/meta"
@@ -104,7 +105,10 @@ func (m *Manager) MigrateLegacyData(ctx context.Context, targetUserID string) (i
 	}
 
 	// Block Acquire and drain any active references on targetUserID before touching disk.
-	endExcl := m.beginExclusive(targetUserID)
+	endExcl, err := m.BeginExclusive(ctx, targetUserID)
+	if err != nil {
+		return 0, fmt.Errorf("acquire exclusive workspace lock: %w", err)
+	}
 	defer endExcl()
 
 	dstMetaPath := filepath.Join(dstDBDir, "meta.sqlite")
@@ -179,11 +183,43 @@ func (m *Manager) MigrateLegacyData(ctx context.Context, targetUserID string) (i
 			rollback()
 			return 0, fmt.Errorf("open migrated meta.sqlite to import jobs: %w", err)
 		}
-		rows, qErr := mdb.ReadPool().QueryContext(
-			ctx,
-			`SELECT job_type, COALESCE(site_id, ''), COALESCE(article_id, ''), target_url, priority
-			 FROM crawl_jobs WHERE status IN ('queued', 'retrying', 'running')`,
-		)
+		// Probe force_overwrite column existence so pre-v21 legacy DBs migrate cleanly.
+		hasForceCol := false
+		pRows, pErr := mdb.ReadPool().QueryContext(ctx, `PRAGMA table_info(crawl_jobs)`)
+		if pErr != nil {
+			_ = mdb.Close()
+			rollback()
+			return 0, fmt.Errorf("inspect legacy crawl_jobs schema: %w", pErr)
+		}
+		for pRows.Next() {
+			var cid, notNull, pk int
+			var colName, colType string
+			var dflt any
+			if sErr := pRows.Scan(&cid, &colName, &colType, &notNull, &dflt, &pk); sErr != nil {
+				_ = pRows.Close()
+				_ = mdb.Close()
+				rollback()
+				return 0, fmt.Errorf("scan legacy crawl_jobs table_info: %w", sErr)
+			}
+			if strings.EqualFold(colName, "force_overwrite") {
+				hasForceCol = true
+			}
+		}
+		if pRowsErr := pRows.Err(); pRowsErr != nil {
+			_ = pRows.Close()
+			_ = mdb.Close()
+			rollback()
+			return 0, fmt.Errorf("iterate legacy crawl_jobs table_info: %w", pRowsErr)
+		}
+		_ = pRows.Close()
+
+		jobQuery := `SELECT job_type, COALESCE(site_id, ''), COALESCE(article_id, ''), target_url, priority, 0
+			 FROM crawl_jobs WHERE status IN ('queued', 'retrying', 'running')`
+		if hasForceCol {
+			jobQuery = `SELECT job_type, COALESCE(site_id, ''), COALESCE(article_id, ''), target_url, priority, COALESCE(force_overwrite, 0)
+			 FROM crawl_jobs WHERE status IN ('queued', 'retrying', 'running')`
+		}
+		rows, qErr := mdb.ReadPool().QueryContext(ctx, jobQuery)
 		if qErr != nil {
 			_ = mdb.Close()
 			rollback()
@@ -192,12 +228,14 @@ func (m *Manager) MigrateLegacyData(ctx context.Context, targetUserID string) (i
 		var items []queue.EnqueueItem
 		for rows.Next() {
 			var it queue.EnqueueItem
-			if sErr := rows.Scan(&it.JobType, &it.SiteID, &it.ArticleID, &it.TargetURL, &it.Priority); sErr != nil {
+			var forceInt int
+			if sErr := rows.Scan(&it.JobType, &it.SiteID, &it.ArticleID, &it.TargetURL, &it.Priority, &forceInt); sErr != nil {
 				_ = rows.Close()
 				_ = mdb.Close()
 				rollback()
 				return 0, fmt.Errorf("scan legacy crawl_jobs: %w", sErr)
 			}
+			it.ForceOverwrite = forceInt != 0
 			it.UserID = targetUserID
 			items = append(items, it)
 		}

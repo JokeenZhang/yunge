@@ -115,22 +115,7 @@ func LoadSharedAssets(logger *slog.Logger) (*SharedAssets, error) {
 			}
 			return host
 		},
-		"jobTypeLabel": func(t string) string {
-			switch t {
-			case "capture_static":
-				return "静态抓取"
-			case "capture_browser":
-				return "浏览器抓取"
-			case "discover_site":
-				return "整站发现"
-			case "check_watch":
-				return "变更检测"
-			case "check_origin":
-				return "存活巡检"
-			default:
-				return t
-			}
-		},
+		"jobTypeLabel": jobTypeLabelText,
 		"jobStatusLabel": func(s string) string {
 			switch s {
 			case "queued":
@@ -204,18 +189,15 @@ func LoadSharedAssets(logger *slog.Logger) (*SharedAssets, error) {
 				return op
 			}
 		},
-		"originLabel": originLabelText,
-		"formatBytes": func(b int64) string {
-			if b < 1024 {
-				return fmt.Sprintf("%d B", b)
-			}
-			if b < 1024*1024 {
-				return fmt.Sprintf("%.1f KB", float64(b)/1024)
-			}
-			return fmt.Sprintf("%.1f MB", float64(b)/(1024*1024))
-		},
-		"triageLabel": triage.ReasonLabel,
-		"redactURL":   logging.RedactURL,
+		"originLabel":          originLabelText,
+		"formatBytes":          FormatBytes,
+		"maintTaskTypeLabel":   MaintTaskTypeLabel,
+		"maintTaskStatusLabel": MaintTaskStatusLabel,
+		"maintTaskStatusBadge": MaintTaskStatusBadge,
+		"maintHealthLabel":     MaintHealthLabel,
+		"maintHealthBadge":     MaintHealthBadge,
+		"triageLabel":          triage.ReasonLabel,
+		"redactURL":            logging.RedactURL,
 	}
 
 	userPages := []string{
@@ -226,7 +208,7 @@ func LoadSharedAssets(logger *slog.Logger) (*SharedAssets, error) {
 	standalonePages := []string{"login.html", "setup.html"}
 	adminPages := []string{
 		"admin_overview.html", "admin_users.html", "admin_subscriptions.html",
-		"admin_jobs.html", "admin_account.html",
+		"admin_jobs.html", "admin_maintenance.html", "admin_account.html",
 	}
 
 	tmpls := make(map[string]*template.Template, len(userPages)+len(standalonePages)+len(adminPages))
@@ -414,6 +396,29 @@ var svgIconPaths = map[string]string{
 	"arrow-right":     `<path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>`,
 	"copy":            `<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>`,
 	"link":            `<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>`,
+	"image-off":       `<line x1="2" x2="22" y1="2" y2="22"/><path d="M10.41 10.41a2 2 0 1 1-2.83-2.83"/><line x1="13.5" x2="6" y1="13.5" y2="21"/><line x1="18" x2="21" y1="12" y2="15"/><path d="M3.59 3.59A1.99 1.99 0 0 0 3 5v14a2 2 0 0 0 2 2h14c.55 0 1.052-.22 1.41-.59"/><path d="M21 15V5a2 2 0 0 0-2-2H9"/>`,
+	"video":           `<path d="m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5"/><rect x="2" y="6" width="14" height="12" rx="2"/>`,
+	"audio":           `<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>`,
+	"wrench":          `<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>`,
+}
+
+func jobTypeLabelText(t string) string {
+	switch t {
+	case "capture_static":
+		return "静态抓取"
+	case "capture_browser":
+		return "浏览器抓取"
+	case "discover_site":
+		return "整站发现"
+	case "check_watch":
+		return "变更检测"
+	case "check_origin":
+		return "存活巡检"
+	case "localize_images":
+		return "重试保存配图"
+	default:
+		return t
+	}
 }
 
 func engineLabelText(e string) string {

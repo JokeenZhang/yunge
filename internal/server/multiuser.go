@@ -15,6 +15,7 @@ import (
 	"github.com/yunge-org/yunge/internal/auth"
 	"github.com/yunge-org/yunge/internal/buildinfo"
 	"github.com/yunge-org/yunge/internal/db/system"
+	"github.com/yunge-org/yunge/internal/maintenance"
 	"github.com/yunge-org/yunge/internal/queue"
 	"github.com/yunge-org/yunge/internal/tenant"
 )
@@ -24,6 +25,7 @@ const sessionTTL = 14 * 24 * time.Hour
 // MultiUserConfig configures multi-user server options.
 type MultiUserConfig struct {
 	MCPReadOnly bool
+	Maintenance *maintenance.Manager
 }
 
 // NewMultiUser constructs an HTTP server enforcing multi-user session/PAT authentication,
@@ -43,18 +45,22 @@ func NewMultiUser(
 		return nil, fmt.Errorf("multi-user server requires sysDB, tenants, and scheduler")
 	}
 
+	maint := cfg.Maintenance
+	if maint == nil {
+		maint = maintenance.NewManager(sysDB, tenants, scheduler, runner, logger)
+	}
 	s := &Server{
 		multiUser:    true,
 		sysDB:        sysDB,
 		tenants:      tenants,
 		scheduler:    scheduler,
 		runner:       runner,
+		maint:        maint,
 		assets:       tenants.Assets(),
 		loginLimiter: auth.NewLoginLimiter(10, 5*time.Minute),
 		startedAt:    time.Now().UTC(),
 		logger:       logger,
 	}
-	_ = cfg
 
 	mux := http.NewServeMux()
 
@@ -88,6 +94,7 @@ func NewMultiUser(
 	mux.Handle("POST /admin/jobs/clear-finished", s.requireAdminUI(http.HandlerFunc(s.handleAdminJobsClearFinishedSubmit)))
 	mux.Handle("POST /admin/jobs/{id}/retry", s.requireAdminUI(http.HandlerFunc(s.handleAdminJobRetrySubmit)))
 	mux.Handle("POST /admin/jobs/{id}/cancel", s.requireAdminUI(http.HandlerFunc(s.handleAdminJobCancelSubmit)))
+	mux.Handle("GET /admin/maintenance", s.requireAdminUI(http.HandlerFunc(s.handleAdminMaintenancePage)))
 	mux.Handle("GET /admin/account", s.requireAdminUI(http.HandlerFunc(s.handleAdminAccountPage)))
 	mux.Handle("POST /admin/account/password", s.requireAdminUI(http.HandlerFunc(s.handleAdminPasswordSubmit)))
 	mux.Handle("POST /admin/account/tokens", s.requireAdminUI(http.HandlerFunc(s.handleAdminCreateTokenSubmit)))
@@ -111,6 +118,11 @@ func NewMultiUser(
 	mux.Handle("POST /api/v1/admin/jobs/clear-finished", s.requireAdminAPI(http.HandlerFunc(s.handleAdminAPIClearFinished)))
 	mux.Handle("POST /api/v1/admin/jobs/{id}/retry", s.requireAdminAPI(http.HandlerFunc(s.handleAdminAPIJobRetry)))
 	mux.Handle("POST /api/v1/admin/jobs/{id}/cancel", s.requireAdminAPI(http.HandlerFunc(s.handleAdminAPIJobCancel)))
+	mux.Handle("GET /api/v1/admin/maintenance/overview", s.requireAdminAPI(http.HandlerFunc(s.handleAdminAPIMaintenanceOverview)))
+	mux.Handle("GET /api/v1/admin/maintenance/tasks", s.requireAdminAPI(http.HandlerFunc(s.handleAdminAPIMaintenanceListTasks)))
+	mux.Handle("POST /api/v1/admin/maintenance/tasks", s.requireAdminAPI(http.HandlerFunc(s.handleAdminAPIMaintenanceStartTask)))
+	mux.Handle("POST /api/v1/admin/maintenance/verify-all", s.requireAdminAPI(http.HandlerFunc(s.handleAdminAPIMaintenanceVerifyAll)))
+	mux.Handle("POST /api/v1/admin/maintenance/tasks/{id}/cancel", s.requireAdminAPI(http.HandlerFunc(s.handleAdminAPIMaintenanceCancelTask)))
 
 	// Normal user account & PAT management.
 	mux.Handle("GET /account", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) {
@@ -159,6 +171,7 @@ func NewMultiUser(
 	mux.Handle("PATCH /api/v1/articles/{id}/highlights/{hl_id}", s.requireUserAPI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.API.UpdateArticleHighlight(w, r) }))
 	mux.Handle("DELETE /api/v1/articles/{id}/highlights/{hl_id}", s.requireUserAPI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.API.DeleteArticleHighlight(w, r) }))
 	mux.Handle("POST /api/v1/articles/{id}/recapture", s.requireUserAPI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.API.RecaptureArticle(w, r) }))
+	mux.Handle("POST /api/v1/articles/{id}/dismiss-warning", s.requireUserAPI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.API.DismissArticleWarning(w, r) }))
 	mux.Handle("POST /api/v1/articles/{id}/localize-images", s.requireUserAPI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.API.LocalizeArticleImages(w, r) }))
 	mux.Handle("POST /api/v1/articles/{id}/check-origin", s.requireUserAPI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.API.CheckArticleOrigin(w, r) }))
 	mux.Handle("POST /api/v1/articles/{id}/watch-check", s.requireUserAPI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.API.TriggerArticleWatchCheck(w, r) }))
@@ -293,6 +306,7 @@ func NewMultiUser(
 	mux.Handle("POST /articles/{id}/sync-siyuan", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.SyncArticleSiYuanSubmit(w, r) }))
 	mux.Handle("POST /articles/{id}/delete", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.ArticleDeleteSubmit(w, r) }))
 	mux.Handle("POST /articles/{id}/recapture", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.RecaptureSubmit(w, r) }))
+	mux.Handle("POST /articles/{id}/dismiss-warning", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.DismissArticleWarningSubmit(w, r) }))
 	mux.Handle("POST /articles/{id}/localize-images", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.LocalizeImagesSubmit(w, r) }))
 	mux.Handle("POST /articles/{id}/check-origin", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.CheckOriginSubmit(w, r) }))
 	mux.Handle("POST /articles/{id}/watch-check", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.WatchCheckSubmit(w, r) }))
@@ -335,6 +349,7 @@ func NewMultiUser(
 	mux.Handle("POST /manage/collections/{id}/update", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.UpdateCollectionSubmit(w, r) }))
 	mux.Handle("POST /manage/collections/{id}/delete", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.DeleteCollectionSubmit(w, r) }))
 	mux.Handle("POST /manage/sites/{id}", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.UpdateSiteSubmit(w, r) }))
+	mux.Handle("POST /manage/sites/{id}/recapture", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.RecaptureSiteSubmit(w, r) }))
 	mux.Handle("POST /manage/sites/{id}/migrate", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.MigrateSiteSubmit(w, r) }))
 	mux.Handle("POST /manage/sites/{id}/delete", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.DeleteSiteSubmit(w, r) }))
 	mux.Handle("POST /manage/triage/rules", s.requireUserUI(func(ws *tenant.Workspace, w http.ResponseWriter, r *http.Request) { ws.UI.CreateTriageRuleSubmit(w, r) }))
@@ -765,6 +780,11 @@ func (s *Server) requireUserUI(fn func(ws *tenant.Workspace, w http.ResponseWrit
 		ctx := auth.WithPrincipal(r.Context(), p)
 		ws, release, err := s.tenants.Acquire(ctx, p.UserID)
 		if err != nil {
+			if errors.Is(err, tenant.ErrTenantMaintenance) {
+				w.Header().Set("Retry-After", "30")
+				http.Error(w, "当前空间正在进行存储维护，请稍后刷新重试", http.StatusServiceUnavailable)
+				return
+			}
 			s.logger.Warn("acquire tenant workspace failed", "user_id", p.UserID, "err", err)
 			http.Error(w, "用户工作区不可用", http.StatusServiceUnavailable)
 			return
@@ -813,6 +833,11 @@ func (s *Server) requireUserAPI(fn func(ws *tenant.Workspace, w http.ResponseWri
 		ctx := auth.WithPrincipal(r.Context(), p)
 		ws, release, err := s.tenants.Acquire(ctx, p.UserID)
 		if err != nil {
+			if errors.Is(err, tenant.ErrTenantMaintenance) {
+				w.Header().Set("Retry-After", "30")
+				writeJSONErr(w, http.StatusServiceUnavailable, "workspace under storage maintenance; please retry shortly")
+				return
+			}
 			s.logger.Warn("acquire tenant workspace failed", "user_id", p.UserID, "err", err)
 			writeJSONErr(w, http.StatusServiceUnavailable, "tenant workspace unavailable")
 			return

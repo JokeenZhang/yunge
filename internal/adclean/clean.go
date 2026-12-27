@@ -85,6 +85,12 @@ type Result struct {
 	RemovedCount int
 }
 
+const (
+	protectedFallbackSelector = ".yunge-failed-img, .yunge-failed-img-inline, .yunge-failed-img-card, .yunge-media-fallback"
+	protectedAncestorSelector = "pre, code, table, " + protectedFallbackSelector
+	protectedDescSelector     = "h1, h2, h3, h4, h5, h6, pre, code, table, " + protectedFallbackSelector
+)
+
 // CleanHTML removes matching ad containers and short promo/callout blocks from htmlStr
 // without mutating disk files. Headings (h1-h6), pre/code blocks, tables, and paragraphs
 // longer than 400 runes are strictly protected from accidental deletion.
@@ -143,7 +149,7 @@ func CleanHTML(htmlStr, siteHost string, rules []Rule, logger *slog.Logger) Resu
 				if sel.Length() == 0 || isDetached(sel.Nodes[0]) || isProtectedNode(sel) {
 					return
 				}
-				if sel.ParentsFiltered("pre, code, table").Length() > 0 || containsProtectedContent(sel) {
+				if sel.ParentsFiltered(protectedAncestorSelector).Length() > 0 || containsProtectedContent(sel) {
 					return
 				}
 				if utf8.RuneCountInString(strings.TrimSpace(sel.Text())) > maxPromoBlockRunes {
@@ -158,7 +164,7 @@ func CleanHTML(htmlStr, siteHost string, rules []Rule, logger *slog.Logger) Resu
 	// 2. Apply block-level regex rules to leaf-like short blocks only.
 	if len(regexes) > 0 {
 		doc.Find("p, blockquote, aside, figure, li, div, section").Each(func(_ int, sel *goquery.Selection) {
-			if sel.Length() == 0 || isDetached(sel.Nodes[0]) || sel.ParentsFiltered("pre, code, table").Length() > 0 {
+			if sel.Length() == 0 || isDetached(sel.Nodes[0]) || sel.ParentsFiltered(protectedAncestorSelector).Length() > 0 {
 				return
 			}
 			if isProtectedNode(sel) || containsProtectedContent(sel) {
@@ -242,9 +248,9 @@ func isProtectedNode(sel *goquery.Selection) bool {
 	case "html", "head", "body", "article", "main", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "code", "table", "thead", "tbody", "tr", "td", "th":
 		return true
 	}
-	return false
+	return sel.Is(protectedFallbackSelector)
 }
 
 func containsProtectedContent(sel *goquery.Selection) bool {
-	return sel.Find("h1, h2, h3, h4, h5, h6, pre, code, table").Length() > 0
+	return sel.Find(protectedDescSelector).Length() > 0
 }

@@ -3,8 +3,11 @@ package capture
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	stdhtml "html"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -34,18 +37,19 @@ import (
 
 // ExtractedArticle holds the dual-track outputs and localization stats for a single page.
 type ExtractedArticle struct {
-	Title         string
-	Author        string
-	Excerpt       string
-	PublishedAt   string
-	WordCount     int
-	ArticleMD     string
-	CleanHTML     string
-	BodyText      string
-	Blobs         []vault.BlobEntry
-	TotalImages   int
-	FailedImages  int
-	TotalImgBytes int64
+	Title              string
+	Author             string
+	Excerpt            string
+	PublishedAt        string
+	WordCount          int
+	ArticleMD          string
+	CleanHTML          string
+	BodyText           string
+	Blobs              []vault.BlobEntry
+	FailedImageEntries []vault.FailedImageEntry
+	TotalImages        int
+	FailedImages       int
+	TotalImgBytes      int64
 }
 
 // QualityIssue describes why an extracted page failed the automated quality gate.
@@ -154,6 +158,10 @@ func ExtractAndLocalize(
 				rem = strings.TrimSpace(rem)
 				if rem != "" {
 					node.Find(rem).Remove()
+					switch strings.ToLower(rem) {
+					case "iframe", "video", "audio":
+						node.Find(`[data-yunge-media-tag="` + strings.ToLower(rem) + `"]`).Remove()
+					}
 				}
 			}
 			// Remove common non-article noise elements inside custom containers.
@@ -265,14 +273,114 @@ func ExtractAndLocalize(
 	if err != nil {
 		return ExtractedArticle{}, fmt.Errorf("parse extracted fragment: %w", err)
 	}
+	nonce := pre.Nonce
+	if nonce == "" {
+		nonce = generateRandomNonce()
+	}
+	type failedImgSentinel struct {
+		Token        string
+		Entry        vault.FailedImageEntry
+		Inline       bool
+		InFigure     bool
+		InsideAnchor bool
+	}
+	var failedSentinels []failedImgSentinel
 	seenBlobs := make(map[string]struct{})
 	var totalBytes int64
+	recordFailedImage := func(img *goquery.Selection, rawSrc, reason string) {
+		if !vault.IsSafeRemoteHTTPURL(rawSrc) {
+			img.Remove()
+			return
+		}
+		idx := len(failedSentinels)
+		sum := sha256.Sum256([]byte(rawSrc + ":" + strconv.Itoa(idx)))
+		id := fmt.Sprintf("img_%d_%s", idx, hex.EncodeToString(sum[:4]))
+		alt := vault.DisplayAltOrDefault(img.AttrOr("alt", ""))
+		entry := vault.FailedImageEntry{
+			ID:     id,
+			URL:    rawSrc,
+			Alt:    alt,
+			Reason: reason,
+		}
+		// Omit underscores so html-to-markdown never escapes them as \_.
+		tok := fmt.Sprintf("YUNGEFAILEDIMG%sX%dEND", nonce, idx)
+		parent := img.Parent()
+		soleChildOfAnchor := parent.Is("a") && isSoleMeaningfulImageChild(parent, img)
+		insideAnchor := !soleChildOfAnchor && img.ParentsFiltered("a").Length() > 0
+		inlineCtx := !soleChildOfAnchor && (insideAnchor || img.ParentsFiltered("td, th, li, h1, h2, h3, h4, h5, h6").Length() > 0)
+		if soleChildOfAnchor && parent.ParentsFiltered("td, th, li, h1, h2, h3, h4, h5, h6, a").Length() > 0 {
+			inlineCtx = true
+		}
+		inFigure := !inlineCtx && img.ParentsFiltered("figure").Length() > 0
+		failedSentinels = append(failedSentinels, failedImgSentinel{
+			Token:        tok,
+			Entry:        entry,
+			Inline:       inlineCtx,
+			InFigure:     inFigure,
+			InsideAnchor: insideAnchor,
+		})
+		result.FailedImageEntries = append(result.FailedImageEntries, entry)
+		result.FailedImages++
+		if soleChildOfAnchor {
+			if inlineCtx {
+				parent.ReplaceWithHtml(`<span>` + tok + `</span>`)
+			} else {
+				parent.ReplaceWithHtml(`<p>` + tok + `</p>`)
+			}
+			return
+		}
+		if inlineCtx {
+			img.ReplaceWithHtml(`<span>` + tok + `</span>`)
+		} else {
+			img.ReplaceWithHtml(`<p>` + tok + `</p>`)
+		}
+	}
+
 	frag.Find("img").EachWithBreak(func(_ int, img *goquery.Selection) bool {
 		if ctx.Err() != nil {
 			return false
 		}
 		src := strings.TrimSpace(img.AttrOr("src", ""))
-		if src == "" || strings.HasPrefix(src, "data:") || strings.HasPrefix(src, "../../../../_blobs/") {
+		if src == "" || strings.HasPrefix(src, "../../../../_blobs/") {
+			return true
+		}
+		// Rescued non-SVG Base64 image carried through go-trafilatura via synthetic host.
+		if inline, ok := pre.InlineImages[src]; ok {
+			if mediaStore == nil {
+				img.Remove()
+				return true
+			}
+			if totalBytes+int64(len(inline.Data)) > security.MaxArticleTotalBytes {
+				logger.Warn("inline base64 image exceeds remaining article media budget, removing", "url", logging.RedactURL(finalURL))
+				img.Remove()
+				return true
+			}
+			blob, _, ingestErr := mediaStore.Ingest(ctx, inline.Data, inline.MimeType, "inline:data-uri")
+			if ingestErr != nil {
+				logger.Warn("inline base64 image ingest failed, removing", "url", logging.RedactURL(finalURL), "err", ingestErr)
+				img.Remove()
+				return true
+			}
+			totalBytes += blob.SizeBytes
+			img.SetAttr("src", media.ArticleRelPath(blob.SHA256, blob.Ext))
+			if _, exists := seenBlobs[blob.SHA256]; !exists {
+				seenBlobs[blob.SHA256] = struct{}{}
+				result.Blobs = append(result.Blobs, vault.BlobEntry{
+					SHA256:      blob.SHA256,
+					MimeType:    blob.MimeType,
+					Ext:         blob.Ext,
+					SizeBytes:   blob.SizeBytes,
+					OrigBytes:   blob.OrigBytes,
+					Width:       blob.Width,
+					Height:      blob.Height,
+					OriginalURL: "inline:data-uri",
+				})
+			}
+			return true
+		}
+		// Drop any residual raw data: URI so it can never bloat article.md or trigger partial deadlock.
+		if strings.HasPrefix(strings.ToLower(src), "data:") {
+			img.Remove()
 			return true
 		}
 		if mediaStore == nil {
@@ -290,14 +398,14 @@ func ExtractAndLocalize(
 			}
 			result.TotalImages++
 			if totalBytes >= security.MaxArticleTotalBytes {
-				result.FailedImages++
 				logger.Warn("article media budget exhausted, skipping image", "url", logging.RedactURL(finalURL), "img", logging.RedactURL(src))
+				recordFailedImage(img, src, "文章媒体总大小已达安全上限（50 MB）")
 				return true
 			}
 			rawImg, mimeType, fetchErr = fetchImageWithRefererFallback(ctx, client, src, finalURL, userAgent)
 			if fetchErr != nil {
-				result.FailedImages++
 				logger.Warn("image fetch failed", "url", logging.RedactURL(finalURL), "img", logging.RedactURL(src), "err", fetchErr)
+				recordFailedImage(img, src, classifyImageFetchError(fetchErr))
 				return true
 			}
 		}
@@ -305,14 +413,14 @@ func ExtractAndLocalize(
 			result.TotalImages++
 		}
 		if totalBytes+int64(len(rawImg)) > security.MaxArticleTotalBytes {
-			result.FailedImages++
 			logger.Warn("image exceeds remaining article media budget", "url", logging.RedactURL(finalURL), "img", logging.RedactURL(src))
+			recordFailedImage(img, src, "文章媒体总大小已达安全上限（50 MB）")
 			return true
 		}
 		blob, _, ingestErr := mediaStore.Ingest(ctx, rawImg, mimeType, src)
 		if ingestErr != nil {
-			result.FailedImages++
 			logger.Warn("image ingest failed", "url", logging.RedactURL(finalURL), "img", logging.RedactURL(src), "err", ingestErr)
+			recordFailedImage(img, src, classifyImageFetchError(ingestErr))
 			return true
 		}
 		totalBytes += blob.SizeBytes
@@ -332,7 +440,6 @@ func ExtractAndLocalize(
 		}
 		return true
 	})
-	result.TotalImgBytes = totalBytes
 
 	// Strip a leading <h1> matching result.Title so archived articles do not duplicate the reader header.
 	removeDuplicateLeadingTitle(frag.Find("body").First(), result.Title)
@@ -355,9 +462,76 @@ func ExtractAndLocalize(
 	if pre.HasTaskMarkers {
 		mdBody = RestoreTaskMarkersMD(mdBody)
 	}
+
+	cleanBody := RestoreFormulasHTML(sanitizedBody, pre.Formulas)
+	if pre.HasTaskMarkers {
+		cleanBody = RestoreTaskMarkersHTML(cleanBody)
+	}
+
+	if pre.DroppedInlineImages > 0 {
+		logger.Warn("dropped invalid/tiny/disguised inline data: images during preprocessing",
+			"url", logging.RedactURL(finalURL),
+			"count", pre.DroppedInlineImages,
+		)
+	}
+	// Restore failed-image anchors into both article.md and clean.html after SanitizeHTML.
+	for _, fs := range failedSentinels {
+		mdAnchor := vault.FormatFailedImageMarkdown(fs.Entry.ID, fs.Entry.Alt, fs.Entry.URL, fs.Inline, fs.InsideAnchor)
+		mdBody = strings.ReplaceAll(mdBody, fs.Token, mdAnchor)
+
+		htmlAnchor := buildFailedImageCleanHTML(fs.Entry.ID, fs.Entry.Alt, fs.Entry.URL, fs.Inline, fs.InFigure, fs.InsideAnchor)
+		if !fs.Inline {
+			cleanBody = strings.ReplaceAll(cleanBody, "<p>"+fs.Token+"</p>", htmlAnchor)
+		}
+		cleanBody = strings.ReplaceAll(cleanBody, "<span>"+fs.Token+"</span>", htmlAnchor)
+		cleanBody = strings.ReplaceAll(cleanBody, fs.Token, htmlAnchor)
+	}
+
+	// Restore media/allowlisted-iframe fallback sentinels; attempt <video poster> silently.
+	for _, mf := range pre.MediaFallbacks {
+		if !strings.Contains(mdBody, mf.Token) && !strings.Contains(cleanBody, mf.Token) {
+			continue
+		}
+		posterRel := ""
+		if mf.PosterURL != "" && mediaStore != nil && client != nil && totalBytes < security.MaxArticleTotalBytes {
+			if rawPoster, pMime, pErr := fetchImageWithRefererFallback(ctx, client, mf.PosterURL, finalURL, userAgent); pErr == nil && totalBytes+int64(len(rawPoster)) <= security.MaxArticleTotalBytes {
+				if pBlob, _, iErr := mediaStore.Ingest(ctx, rawPoster, pMime, mf.PosterURL); iErr == nil {
+					totalBytes += pBlob.SizeBytes
+					posterRel = media.ArticleRelPath(pBlob.SHA256, pBlob.Ext)
+					if _, exists := seenBlobs[pBlob.SHA256]; !exists {
+						seenBlobs[pBlob.SHA256] = struct{}{}
+						result.Blobs = append(result.Blobs, vault.BlobEntry{
+							SHA256:      pBlob.SHA256,
+							MimeType:    pBlob.MimeType,
+							Ext:         pBlob.Ext,
+							SizeBytes:   pBlob.SizeBytes,
+							OrigBytes:   pBlob.OrigBytes,
+							Width:       pBlob.Width,
+							Height:      pBlob.Height,
+							OriginalURL: mf.PosterURL,
+						})
+					}
+				}
+			}
+		}
+		mdMedia := vault.FormatMediaFallbackMarkdown(mf.Kind, mf.ID, mf.Platform, mf.Title, mf.URL, posterRel)
+		mdBody = strings.ReplaceAll(mdBody, mf.Token, mdMedia)
+
+		htmlMedia := buildMediaFallbackCleanHTML(mf.Kind, mf.ID, mf.Platform, mf.Title, mf.URL, posterRel)
+		cleanBody = strings.ReplaceAll(cleanBody, "<p>"+mf.Token+"</p>", htmlMedia)
+		cleanBody = strings.ReplaceAll(cleanBody, mf.Token, htmlMedia)
+	}
+	result.TotalImgBytes = totalBytes
 	mdBody = strings.TrimSpace(mdBody)
 
-	plainText := strings.TrimSpace(frag.Find("body").Text())
+	plainText := frag.Find("body").Text()
+	for _, fs := range failedSentinels {
+		plainText = strings.ReplaceAll(plainText, fs.Token, "")
+	}
+	for _, mf := range pre.MediaFallbacks {
+		plainText = strings.ReplaceAll(plainText, mf.Token, "")
+	}
+	plainText = strings.TrimSpace(plainText)
 	plainText = RestoreFormulas(plainText, pre.Formulas)
 	if pre.HasTaskMarkers {
 		plainText = RestoreTaskMarkersMD(plainText)
@@ -373,10 +547,6 @@ func ExtractAndLocalize(
 		return ExtractedArticle{}, err
 	}
 	result.ArticleMD = fm + "\n" + mdBody + "\n"
-	cleanBody := RestoreFormulasHTML(sanitizedBody, pre.Formulas)
-	if pre.HasTaskMarkers {
-		cleanBody = RestoreTaskMarkersHTML(cleanBody)
-	}
 	result.CleanHTML = buildCleanHTMLDoc(result.Title, cleanBody)
 	return result, nil
 }
@@ -619,7 +789,7 @@ func buildCleanHTMLDoc(title, bodyHTML string) string {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>` + escTitle + `</title>
 <style>
-body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; line-height: 1.7; max-width: 780px; margin: 2rem auto; padding: 0 1.25rem; color: #1f2328; }
+body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; line-height: 1.7; max-width: 780px; margin: 2rem auto; padding: 0 1.25rem; background: #ffffff; color: #1f2328; }
 img { max-width: 100%; height: auto; border-radius: 6px; }
 pre { background: #f6f8fa; padding: 1rem; overflow-x: auto; border-radius: 6px; }
 code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; }
@@ -627,6 +797,23 @@ table { border-collapse: collapse; width: 100%; margin: 1.25rem 0; }
 th, td { border: 1px solid #d0d7de; padding: 0.5rem 0.75rem; text-align: left; }
 blockquote { border-left: 3px solid #d0d7de; margin: 1rem 0; padding-left: 1rem; color: #57606a; }
 details { border: 1px solid #d0d7de; border-radius: 6px; padding: 0.5rem 0.75rem; margin: 1rem 0; }
+.yunge-failed-img, .yunge-media-fallback { margin: 1rem 0; padding: 0.75rem 1rem; border-radius: 8px; border: 1px solid #d0d7de; background: #f6f8fa; color: #1f2328; font-size: 0.9rem; overflow-wrap: anywhere; }
+.yunge-failed-img { border-left: 3px solid #9a6700; }
+.yunge-failed-img-inline { display: inline-block; padding: 0.1rem 0.45rem; border-radius: 4px; border: 1px solid #d0d7de; border-left: 3px solid #9a6700; background: #f6f8fa; color: #1f2328; font-size: 0.85em; }
+.yunge-failed-img a, .yunge-media-fallback a, .yunge-failed-img-inline a { color: #1f6373; }
+.yunge-media-fallback img { display: block; margin-bottom: 0.5rem; }
+.yunge-sandbox-note { display: block; margin-top: 0.25rem; font-size: 0.8em; color: #57606a; }
+@media (prefers-color-scheme: dark) {
+  body { background: #181b20; color: #e3e6eb; }
+  pre { background: #21262d; }
+  th, td, blockquote, details { border-color: #30363d; }
+  blockquote { color: #9aa4b2; }
+  a { color: #58abc0; }
+  .yunge-failed-img, .yunge-media-fallback, .yunge-failed-img-inline { background: #21262d; border-color: #30363d; color: #e3e6eb; }
+  .yunge-failed-img, .yunge-failed-img-inline { border-left-color: #d29922; }
+  .yunge-failed-img a, .yunge-media-fallback a, .yunge-failed-img-inline a { color: #58abc0; }
+  .yunge-sandbox-note { color: #9aa4b2; }
+}
 </style>
 </head>
 <body>
@@ -637,6 +824,61 @@ details { border: 1px solid #d0d7de; border-radius: 6px; padding: 0.5rem 0.75rem
 </body>
 </html>
 `
+}
+
+func isSoleMeaningfulImageChild(parent, img *goquery.Selection) bool {
+	if parent == nil || len(parent.Nodes) == 0 || img == nil || len(img.Nodes) == 0 {
+		return false
+	}
+	target := img.Nodes[0]
+	for c := parent.Nodes[0].FirstChild; c != nil; c = c.NextSibling {
+		if c == target {
+			continue
+		}
+		if c.Type == html.TextNode && strings.TrimSpace(c.Data) == "" {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func buildFailedImageCleanHTML(id, alt, rawURL string, inline, inFigure, insideAnchor bool) string {
+	escID := stdhtml.EscapeString(id)
+	escAlt := stdhtml.EscapeString(vault.DisplayAltOrDefault(alt))
+	safeURL := vault.IsSafeRemoteHTTPURL(rawURL)
+	escURL := stdhtml.EscapeString(rawURL)
+	linkPart := ""
+	if safeURL && !insideAnchor {
+		linkPart = ` · <a href="` + escURL + `" rel="noopener noreferrer" target="_blank">查看原图</a>`
+	}
+	if inline {
+		return `<span class="yunge-failed-img-inline" id="yunge-failed-img-` + escID + `">配图未离线保存：` + escAlt + linkPart + `</span>`
+	}
+	sandboxHint := `<span class="yunge-sandbox-note">沙盒预览禁外跳，可切至「纯净图文」查看原链</span>`
+	if inFigure {
+		return `<div class="yunge-failed-img" id="yunge-failed-img-` + escID + `"><strong>配图未离线保存</strong>：` + escAlt + linkPart + sandboxHint + `</div>`
+	}
+	return `<figure class="yunge-failed-img" id="yunge-failed-img-` + escID + `"><figcaption><strong>配图未离线保存</strong>：` + escAlt + linkPart + sandboxHint + `</figcaption></figure>`
+}
+
+func buildMediaFallbackCleanHTML(kind, id, platform, title, rawURL, posterRelPath string) string {
+	if !vault.IsSafeRemoteHTTPURL(rawURL) {
+		return ""
+	}
+	escID := stdhtml.EscapeString(id)
+	escPlat := stdhtml.EscapeString(vault.SanitizeMarkerText(platform, 40))
+	escTitle := stdhtml.EscapeString(vault.SanitizeMarkerText(title, 120))
+	escURL := stdhtml.EscapeString(rawURL)
+	posterHTML := ""
+	if posterRelPath != "" && vault.IsSafeBlobRelPath(posterRelPath) {
+		posterHTML = `<img src="` + stdhtml.EscapeString(posterRelPath) + `" alt="` + escPlat + `封面">`
+	}
+	label := `<strong>` + escPlat + `</strong>`
+	if escTitle != "" && escTitle != escPlat {
+		label += `：` + escTitle
+	}
+	return `<figure class="yunge-media-fallback" id="yunge-media-` + escID + `">` + posterHTML + `<figcaption>` + label + ` · <a href="` + escURL + `" rel="noopener noreferrer" target="_blank">前往原站查看</a><span class="yunge-sandbox-note">沙盒预览禁外跳，可切至「纯净图文」查看原链</span></figcaption></figure>`
 }
 
 func extractTitleFallback(doc *goquery.Selection) string {

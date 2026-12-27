@@ -167,7 +167,8 @@ func (h *Handler) SyncArticleSiYuanSubmit(w http.ResponseWriter, r *http.Request
 		http.Redirect(w, r, "/articles/"+art.PublicID()+"?msg="+urlQueryEscape("保存同步笔记失败："+uErr.Error()), http.StatusSeeOther)
 		return
 	}
-	if sErr := vault.SyncArticleMeta(h.vaultDir, updated); sErr != nil {
+	updated, sErr := vault.SyncArticleMetaWithDB(r.Context(), h.vaultDir, h.metaDB, updated)
+	if sErr != nil {
 		h.logger.Error("sync meta.json after ui siyuan pull failed", "article_id", art.ID, "err", sErr)
 		http.Error(w, "failed syncing meta.json", http.StatusInternalServerError)
 		return

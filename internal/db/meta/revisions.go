@@ -166,6 +166,18 @@ func (d *DB) NextRevisionNo(ctx context.Context, articleID string) (int, error) 
 	return next, err
 }
 
+// UpdateArticleRevisionSnapshotFile updates snapshot_file for an existing revision row.
+func (d *DB) UpdateArticleRevisionSnapshotFile(ctx context.Context, articleID string, revNo int, snapshotFile string) error {
+	if _, err := d.write.ExecContext(
+		ctx,
+		`UPDATE article_revisions SET snapshot_file = ? WHERE article_id = ? AND rev_no = ?`,
+		snapshotFile, articleID, revNo,
+	); err != nil {
+		return fmt.Errorf("update revision snapshot_file: %w", err)
+	}
+	return nil
+}
+
 // UpdateArticleWatchState persists HTTP conditional headers and last check timestamp for watch checks.
 func (d *DB) UpdateArticleWatchState(ctx context.Context, articleID, etag, lastModified, checkedAt string) error {
 	if resolved, err := d.ResolveArticleID(ctx, articleID); err == nil {
@@ -220,6 +232,7 @@ func (d *DB) ListDueWatchedArticles(ctx context.Context, now time.Time, limit in
 			&a.RevisionCount, &a.LastChangedAt,
 			&watchInt, &a.WatchETag, &a.WatchLastModified, &a.WatchLastCheckedAt,
 			&adCleanInt, &a.SourceHost, &newOriginInt,
+			&a.GuardIssueCode, &a.GuardIssueDetail, &a.GuardEngine, &a.GuardAt,
 			&a.ArchivedAt, &a.CreatedAt, &a.UpdatedAt,
 			&intervalHours,
 		); err != nil {

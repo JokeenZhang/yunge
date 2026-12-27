@@ -1,9 +1,11 @@
 package vault
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,6 +16,9 @@ import (
 
 	"github.com/yunge-org/yunge/internal/db/meta"
 )
+
+// ErrColdArticleRequiresPromotion is returned by lock-free SyncArticleMeta when given a cold .vpack path.
+var ErrColdArticleRequiresPromotion = errors.New("cold article requires DB-backed promotion before meta sync")
 
 const (
 	// VaultFormatVersion declares the on-disk layout version in yunge.json.
@@ -101,10 +106,11 @@ type ArticleMeta struct {
 	LastChangedAt   string      `json:"last_changed_at,omitempty"`
 	WatchEnabled    bool        `json:"watch_enabled,omitempty"`
 	AdCleanDisabled bool        `json:"ad_clean_disabled,omitempty"`
-	SourceHost      string      `json:"source_host,omitempty"`
-	IsNewOrigin     bool        `json:"is_new_origin,omitempty"`
-	Blobs         []BlobEntry `json:"blobs,omitempty"`
-	ArchivedAt    string      `json:"archived_at,omitempty"`
+	SourceHost      string             `json:"source_host,omitempty"`
+	IsNewOrigin     bool               `json:"is_new_origin,omitempty"`
+	Blobs           []BlobEntry        `json:"blobs,omitempty"`
+	FailedImages    []FailedImageEntry `json:"failed_images,omitempty"`
+	ArchivedAt      string             `json:"archived_at,omitempty"`
 	CreatedAt     string      `json:"created_at"`
 	UpdatedAt     string      `json:"updated_at"`
 }
@@ -255,6 +261,14 @@ func parseArticleTime(raw string) (time.Time, bool) {
 // WriteArticleAtomic stages meta.json, article.md, and clean.html inside vault/.staging/job_<id>/,
 // fsyncs every file, and atomically moves the directory into vaultDir/<relDir>.
 func WriteArticleAtomic(vaultDir string, stageID string, relDir string, am ArticleMeta, articleMD string, cleanHTML string) (string, error) {
+	return WriteArticleWithRevisionsAtomic(vaultDir, stageID, relDir, am, articleMD, cleanHTML, nil)
+}
+
+// WriteArticleWithRevisionsAtomic stages meta.json, article.md, clean.html, and optional _revisions/
+// snapshots inside vault/.staging/job_<id>/, fsyncs every file and directory, and atomically swaps
+// the directory into vaultDir/<relDir>. When dstDir/_revisions/ already exists alongside non-empty revFiles,
+// existing non-conflicting snapshot files are merged per file to avoid POSIX ENOTEMPTY rename failures.
+func WriteArticleWithRevisionsAtomic(vaultDir string, stageID string, relDir string, am ArticleMeta, articleMD string, cleanHTML string, revFiles map[string]RevisionSnapshot) (string, error) {
 	if err := Init(vaultDir); err != nil {
 		return "", err
 	}
@@ -294,6 +308,31 @@ func WriteArticleAtomic(vaultDir string, stageID string, relDir string, am Artic
 			return "", fmt.Errorf("stage %s: %w", name, err)
 		}
 	}
+	stagedRevs := filepath.Join(stagingDir, revisionsDirName)
+	if len(revFiles) > 0 {
+		if err := os.MkdirAll(stagedRevs, 0o755); err != nil {
+			return "", fmt.Errorf("create staged revisions dir: %w", err)
+		}
+		for fname, snap := range revFiles {
+			if !IsSafeRevisionFilename(fname) {
+				return "", fmt.Errorf("unsafe revision filename %q", fname)
+			}
+			if snap.BodySHA256 == "" {
+				snap.BodySHA256 = BodySHA256(snap.ArticleMD)
+			}
+			rb, mErr := json.MarshalIndent(snap, "", "  ")
+			if mErr != nil {
+				return "", fmt.Errorf("marshal revision %s: %w", fname, mErr)
+			}
+			rb = append(rb, '\n')
+			if err := writeFileSynced(filepath.Join(stagedRevs, fname), rb); err != nil {
+				return "", fmt.Errorf("stage revision %s: %w", fname, err)
+			}
+		}
+		if err := syncDir(stagedRevs); err != nil {
+			return "", fmt.Errorf("sync staged revisions dir: %w", err)
+		}
+	}
 	if err := syncDir(stagingDir); err != nil {
 		return "", fmt.Errorf("sync staging dir: %w", err)
 	}
@@ -303,7 +342,7 @@ func WriteArticleAtomic(vaultDir string, stageID string, relDir string, am Artic
 		return "", fmt.Errorf("create article parent dir: %w", err)
 	}
 
-	// Atomically swap existing directory on re-capture so readers never observe half-written files,
+	// Atomically swap existing directory on re-capture or re-promotion so readers never observe half-written files,
 	// while carrying forward any existing _revisions/ snapshots so history is never lost.
 	if _, err := os.Stat(dstDir); err == nil {
 		backupDir := filepath.Join(vaultDir, ".staging", "old_"+SanitizeSlug(stageID))
@@ -312,18 +351,61 @@ func WriteArticleAtomic(vaultDir string, stageID string, relDir string, am Artic
 			return "", fmt.Errorf("move old article dir aside: %w", err)
 		}
 		oldRevs := filepath.Join(backupDir, revisionsDirName)
-		stagedRevs := filepath.Join(stagingDir, revisionsDirName)
+		movedWholeRevs := false
+		var movedRevNames []string
+		restoreOldRevs := func() {
+			if movedWholeRevs {
+				_ = os.Rename(stagedRevs, oldRevs)
+				return
+			}
+			for _, name := range movedRevNames {
+				_ = os.Rename(filepath.Join(stagedRevs, name), filepath.Join(oldRevs, name))
+			}
+		}
 		if revInfo, revErr := os.Stat(oldRevs); revErr == nil && revInfo.IsDir() {
-			if err := os.Rename(oldRevs, stagedRevs); err != nil {
+			if _, stErr := os.Stat(stagedRevs); os.IsNotExist(stErr) {
+				if err := os.Rename(oldRevs, stagedRevs); err != nil {
+					_ = os.Rename(backupDir, dstDir)
+					return "", fmt.Errorf("preserve existing revisions: %w", err)
+				}
+				movedWholeRevs = true
+			} else if stErr == nil {
+				oldEntries, rdErr := os.ReadDir(oldRevs)
+				if rdErr != nil {
+					_ = os.Rename(backupDir, dstDir)
+					return "", fmt.Errorf("read existing revisions for merge: %w", rdErr)
+				}
+				for _, e := range oldEntries {
+					if e.IsDir() {
+						continue
+					}
+					dstRevPath := filepath.Join(stagedRevs, e.Name())
+					if _, existsErr := os.Stat(dstRevPath); os.IsNotExist(existsErr) {
+						if mvErr := os.Rename(filepath.Join(oldRevs, e.Name()), dstRevPath); mvErr != nil {
+							restoreOldRevs()
+							_ = os.Rename(backupDir, dstDir)
+							return "", fmt.Errorf("merge existing revision %s: %w", e.Name(), mvErr)
+						}
+						movedRevNames = append(movedRevNames, e.Name())
+					} else if existsErr != nil {
+						restoreOldRevs()
+						_ = os.Rename(backupDir, dstDir)
+						return "", fmt.Errorf("stat staged revision %s: %w", e.Name(), existsErr)
+					}
+				}
+				if err := syncDir(stagedRevs); err != nil {
+					restoreOldRevs()
+					_ = os.Rename(backupDir, dstDir)
+					return "", fmt.Errorf("sync merged revisions dir: %w", err)
+				}
+			} else {
 				_ = os.Rename(backupDir, dstDir)
-				return "", fmt.Errorf("preserve existing revisions: %w", err)
+				return "", fmt.Errorf("stat staged revisions dir: %w", stErr)
 			}
 			_ = syncDir(stagingDir)
 		}
 		if err := os.Rename(stagingDir, dstDir); err != nil {
-			if _, stErr := os.Stat(stagedRevs); stErr == nil {
-				_ = os.Rename(stagedRevs, oldRevs)
-			}
+			restoreOldRevs()
 			_ = os.Rename(backupDir, dstDir)
 			return "", fmt.Errorf("rename staged article into place: %w", err)
 		}
@@ -375,11 +457,124 @@ func CleanHighlightsForMeta(list []meta.ArticleHighlight) []meta.ArticleHighligh
 	return cleaned
 }
 
-// SyncArticleMeta atomically updates personal reading fields in <vaultDir>/<relDir>/meta.json.
-// Cold-tier articles stored inside immutable .vpack frames are skipped (metadata remains in meta.sqlite).
+// OverlayArticleMetaFromDB overlays all Storage-First personal, governance, and optional latest site
+// metadata fields from meta.sqlite onto an existing ArticleMeta base while preserving Blobs, FailedImages,
+// ContentSHA256, TotalSize, ArchivedAt, and CreatedAt.
+func OverlayArticleMetaFromDB(am *ArticleMeta, a meta.Article, site *meta.Site) {
+	if am == nil {
+		return
+	}
+	am.IsStarred = a.IsStarred
+	am.ReadStatus = a.ReadStatus
+	am.TriageStatus = a.TriageStatus
+	am.TriageReason = a.TriageReason
+	am.TriageSource = a.TriageSource
+	am.UserNote = a.UserNote
+	am.SiYuanBlockID = a.SiYuanBlockID
+	am.Tags = append([]string(nil), a.Tags...)
+	am.Collections = append([]string(nil), a.CollectionNames...)
+	am.Highlights = CleanHighlightsForMeta(a.Highlights)
+	am.ArchiveStatus = a.ArchiveStatus
+	am.ArchiveDetail = a.ArchiveDetail
+	am.OriginStatus = a.OriginStatus
+	am.RevisionCount = a.RevisionCount
+	am.LastChangedAt = a.LastChangedAt
+	am.WatchEnabled = a.WatchEnabled
+	am.AdCleanDisabled = !a.AdCleanEnabled
+	if a.SourceHost != "" {
+		am.SourceHost = a.SourceHost
+	}
+	am.IsNewOrigin = a.IsNewOrigin
+	if a.ShortID != "" {
+		am.ShortID = a.ShortID
+	}
+	if site != nil {
+		if site.SiteKey != "" {
+			am.SiteKey = site.SiteKey
+		}
+		if site.Host != "" {
+			am.SiteHost = site.Host
+		}
+		if site.Title != "" {
+			am.SiteTitle = site.Title
+		}
+		if site.BaseURL != "" {
+			am.SiteBaseURL = site.BaseURL
+		}
+		if site.Mode != "" {
+			am.SiteMode = site.Mode
+		}
+	}
+}
+
+func stringSlicesEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func highlightsEqual(a, b []meta.ArticleHighlight) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].ID != b[i].ID ||
+			a[i].Quote != b[i].Quote ||
+			a[i].Prefix != b[i].Prefix ||
+			a[i].Suffix != b[i].Suffix ||
+			a[i].Color != b[i].Color ||
+			a[i].Note != b[i].Note ||
+			a[i].CreatedAt != b[i].CreatedAt ||
+			a[i].UpdatedAt != b[i].UpdatedAt {
+			return false
+		}
+	}
+	return true
+}
+
+func articleMetaStorageEqual(a, b ArticleMeta) bool {
+	return a.ShortID == b.ShortID &&
+		a.SiteKey == b.SiteKey &&
+		a.SiteHost == b.SiteHost &&
+		a.SiteTitle == b.SiteTitle &&
+		a.SiteBaseURL == b.SiteBaseURL &&
+		a.SiteMode == b.SiteMode &&
+		a.IsStarred == b.IsStarred &&
+		firstNonEmpty(a.ReadStatus, "unread") == firstNonEmpty(b.ReadStatus, "unread") &&
+		firstNonEmpty(a.TriageStatus, "normal") == firstNonEmpty(b.TriageStatus, "normal") &&
+		a.TriageReason == b.TriageReason &&
+		a.TriageSource == b.TriageSource &&
+		a.UserNote == b.UserNote &&
+		a.SiYuanBlockID == b.SiYuanBlockID &&
+		stringSlicesEqual(a.Tags, b.Tags) &&
+		stringSlicesEqual(a.Collections, b.Collections) &&
+		highlightsEqual(a.Highlights, b.Highlights) &&
+		firstNonEmpty(a.ArchiveStatus, "archived") == firstNonEmpty(b.ArchiveStatus, "archived") &&
+		a.ArchiveDetail == b.ArchiveDetail &&
+		firstNonEmpty(a.OriginStatus, "unknown") == firstNonEmpty(b.OriginStatus, "unknown") &&
+		a.RevisionCount == b.RevisionCount &&
+		a.LastChangedAt == b.LastChangedAt &&
+		a.WatchEnabled == b.WatchEnabled &&
+		a.AdCleanDisabled == b.AdCleanDisabled &&
+		a.SourceHost == b.SourceHost &&
+		a.IsNewOrigin == b.IsNewOrigin
+}
+
+// SyncArticleMeta atomically updates personal reading fields in a hot article's meta.json.
+// It is lock-free so callers already holding LockArticle (e.g. capture.Pipeline) never deadlock.
+// Cold-tier .vpack paths return ErrColdArticleRequiresPromotion; callers must use SyncArticleMetaWithDB.
 func SyncArticleMeta(vaultDir string, a meta.Article) error {
-	if a.VaultRelPath == "" || IsColdPath(a.VaultRelPath) {
+	if a.VaultRelPath == "" {
 		return nil
+	}
+	if IsColdPath(a.VaultRelPath) {
+		return fmt.Errorf("%w: %s", ErrColdArticleRequiresPromotion, a.VaultRelPath)
 	}
 	if !isSafeRelPath(a.VaultRelPath) {
 		return fmt.Errorf("unsafe vault relative path %q", a.VaultRelPath)
@@ -402,29 +597,135 @@ func SyncArticleMeta(vaultDir string, a meta.Article) error {
 			CreatedAt:    a.CreatedAt,
 		}
 	}
-	am.IsStarred = a.IsStarred
-	am.ReadStatus = a.ReadStatus
-	am.TriageStatus = a.TriageStatus
-	am.TriageReason = a.TriageReason
-	am.TriageSource = a.TriageSource
-	am.UserNote = a.UserNote
-	am.SiYuanBlockID = a.SiYuanBlockID
-	am.Tags = a.Tags
-	am.Collections = a.CollectionNames
-	am.Highlights = CleanHighlightsForMeta(a.Highlights)
-	am.ArchiveStatus = a.ArchiveStatus
-	am.ArchiveDetail = a.ArchiveDetail
-	am.OriginStatus = a.OriginStatus
-	am.RevisionCount = a.RevisionCount
-	am.LastChangedAt = a.LastChangedAt
-	am.WatchEnabled = a.WatchEnabled
-	am.AdCleanDisabled = !a.AdCleanEnabled
-	if a.ShortID != "" {
-		am.ShortID = a.ShortID
-	}
+	OverlayArticleMetaFromDB(&am, a, nil)
 	am.UpdatedAt = meta.NowRFC3339()
 
 	return writeJSONAtomic(vaultDir, metaPath, am)
+}
+
+// SyncArticleMetaWithDB synchronizes personal and governance metadata to Vault under the shared
+// per-(vaultDir, urlHash) article lock. Hot articles update meta.json in place; cold articles with
+// substantive Storage-First differences are atomically promoted back to a 4-level hot directory
+// (preserving _revisions/ and DB metadata) and their old .vpack.idx frame is pruned.
+func SyncArticleMetaWithDB(ctx context.Context, vaultDir string, metaDB *meta.DB, a meta.Article) (meta.Article, error) {
+	if a.VaultRelPath == "" {
+		return a, nil
+	}
+	if metaDB == nil {
+		return a, SyncArticleMeta(vaultDir, a)
+	}
+	unlock := LockArticle(vaultDir, a.URLHash)
+	defer unlock()
+
+	latest, err := metaDB.GetArticle(ctx, a.ID)
+	if err != nil {
+		return a, err
+	}
+	if latest.VaultRelPath == "" {
+		return latest, nil
+	}
+	if !IsColdPath(latest.VaultRelPath) && latest.StorageTier != "cold" {
+		return latest, SyncArticleMeta(vaultDir, latest)
+	}
+
+	oldColdRef := latest.VaultRelPath
+	bundle, err := ReadColdBundle(vaultDir, oldColdRef)
+	if err != nil {
+		return latest, fmt.Errorf("read cold bundle for promotion: %w", err)
+	}
+
+	var sitePtr *meta.Site
+	siteMode := firstNonEmpty(bundle.Meta.SiteMode, "adhoc")
+	siteKey := firstNonEmpty(bundle.Meta.SiteKey, latest.SiteKey, latest.SiteHost)
+	if site, sErr := metaDB.GetSite(ctx, latest.SiteID); sErr == nil {
+		sitePtr = &site
+		siteMode = firstNonEmpty(site.Mode, siteMode)
+		siteKey = firstNonEmpty(site.SiteKey, siteKey)
+	}
+
+	targetMeta := bundle.Meta
+	OverlayArticleMetaFromDB(&targetMeta, latest, sitePtr)
+	// Short-circuit when no Storage-First field drifted so cold articles are never needlessly promoted.
+	if articleMetaStorageEqual(bundle.Meta, targetMeta) {
+		return latest, nil
+	}
+	targetMeta.UpdatedAt = meta.NowRFC3339()
+
+	revFiles, updatedDBFiles, err := ResolveColdRevisionFiles(ctx, metaDB, latest.ID, bundle.Revisions)
+	if err != nil {
+		return latest, err
+	}
+
+	relDir := ArticleRelDir(siteMode, siteKey, latest.PublishedAt, latest.URLHash, latest.Title)
+	dstAbs := filepath.Join(vaultDir, filepath.FromSlash(relDir))
+	_, statErr := os.Stat(dstAbs)
+	existedBefore := statErr == nil
+
+	if _, err := WriteArticleWithRevisionsAtomic(
+		vaultDir,
+		"pr_"+meta.NewID(),
+		relDir,
+		targetMeta,
+		bundle.ArticleMD,
+		bundle.CleanHTML,
+		revFiles,
+	); err != nil {
+		return latest, fmt.Errorf("promote cold article to hot dir: %w", err)
+	}
+
+	promoted, err := metaDB.PromoteArticleToHot(ctx, latest.ID, oldColdRef, relDir, targetMeta.UpdatedAt)
+	if err != nil {
+		if !existedBefore {
+			_ = DeleteArticleDir(vaultDir, relDir)
+		}
+		return latest, err
+	}
+	if !promoted {
+		reloaded, gErr := metaDB.GetArticle(ctx, latest.ID)
+		if errors.Is(gErr, meta.ErrNotFound) {
+			if !existedBefore {
+				_ = DeleteArticleDir(vaultDir, relDir)
+			}
+			return meta.Article{}, meta.ErrNotFound
+		}
+		if gErr != nil {
+			if !existedBefore {
+				_ = DeleteArticleDir(vaultDir, relDir)
+			}
+			return latest, gErr
+		}
+		if !existedBefore && reloaded.VaultRelPath != relDir {
+			_ = DeleteArticleDir(vaultDir, relDir)
+		}
+		if !IsColdPath(reloaded.VaultRelPath) && reloaded.StorageTier != "cold" {
+			return reloaded, SyncArticleMeta(vaultDir, reloaded)
+		}
+		return reloaded, nil
+	}
+
+	var revUpdateErr error
+	for revNo, fname := range updatedDBFiles {
+		if uErr := metaDB.UpdateArticleRevisionSnapshotFile(ctx, latest.ID, revNo, fname); uErr != nil && revUpdateErr == nil {
+			revUpdateErr = fmt.Errorf("update promoted revision snapshot_file rev=%d: %w", revNo, uErr)
+		}
+	}
+
+	pruneErr := PruneColdIndexEntry(vaultDir, oldColdRef)
+	reloaded, gErr := metaDB.GetArticle(ctx, latest.ID)
+	finalArt := reloaded
+	if gErr != nil {
+		latest.StorageTier = "hot"
+		latest.VaultRelPath = relDir
+		latest.UpdatedAt = targetMeta.UpdatedAt
+		finalArt = latest
+	}
+	if revUpdateErr != nil {
+		return finalArt, revUpdateErr
+	}
+	if pruneErr != nil {
+		return finalArt, pruneErr
+	}
+	return finalArt, nil
 }
 
 // SyncSiteMeta atomically writes vault/sites/<site_key>/site.json for tracked sites
@@ -506,12 +807,15 @@ func isSafeRelPath(rel string) bool {
 	return true
 }
 
-// DeleteArticleDir safely removes a hot article directory inside vault/sites/ or vault/adhoc/.
-// Only exact 4-segment hot article directories that do not traverse symlinks are removed.
-// Cold-packed (.vpack) paths and empty paths are no-ops.
+// DeleteArticleDir safely removes a hot article directory inside vault/sites/ or vault/adhoc/,
+// or prunes a validated cold .vpack.idx entry via PruneColdIndexEntry.
+// Empty paths are no-ops; invalid cold paths, traversal paths, and symlinks return errors.
 func DeleteArticleDir(vaultDir, relDir string) error {
-	if relDir == "" || IsColdPath(relDir) {
+	if relDir == "" {
 		return nil
+	}
+	if IsColdPath(relDir) {
+		return PruneColdIndexEntry(vaultDir, relDir)
 	}
 	if !isSafeRelPath(relDir) {
 		return fmt.Errorf("unsafe vault relative path %q", relDir)
@@ -564,6 +868,22 @@ func DeleteArticleDir(vaultDir, relDir string) error {
 	}
 	if err := os.RemoveAll(finalTarget); err != nil {
 		return fmt.Errorf("remove article dir: %w", err)
+	}
+	return nil
+}
+
+// DeleteArticleStorage removes an article's hot directory or cold .vpack.idx frame, and for hot deletions
+// also prunes any pre-P3 legacy ghost frames matching art.URLHash under _cold/.
+func DeleteArticleStorage(vaultDir string, art meta.Article) error {
+	if art.VaultRelPath != "" {
+		if err := DeleteArticleDir(vaultDir, art.VaultRelPath); err != nil {
+			return err
+		}
+	}
+	if !IsColdPath(art.VaultRelPath) && art.URLHash != "" {
+		if err := PruneColdIndexByURLHash(vaultDir, art.URLHash); err != nil {
+			return err
+		}
 	}
 	return nil
 }

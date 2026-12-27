@@ -1024,7 +1024,7 @@ func TestSyntaxAdaptationTrafilaturaCodeTablesAndRichElements(t *testing.T) {
 			<li><input type="checkbox"> 待办任务</li>
 		</ul>
 		<figure>
-			<img src="data:image/png;base64,iVBORw0KGgo=" alt="">
+			<img src="../../../../_blobs/aa/bb/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.webp" alt="">
 			<figcaption>架构示意图说明文字</figcaption>
 		</figure>
 		<dl>
@@ -1037,6 +1037,11 @@ func TestSyntaxAdaptationTrafilaturaCodeTablesAndRichElements(t *testing.T) {
 		</details>
 	</article></body></html>`
 
+	figPNG := largeValidPNG(t, 48, 48)
+	rawHTML = strings.ReplaceAll(rawHTML,
+		`src="../../../../_blobs/aa/bb/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.webp"`,
+		`src="data:image/png;base64,`+base64.StdEncoding.EncodeToString(figPNG)+`"`,
+	)
 	pre, err := PreprocessHTML(rawHTML, "https://syntax.example.com/post")
 	if err != nil {
 		t.Fatalf("preprocess: %v", err)
@@ -1111,7 +1116,13 @@ func TestSyntaxAdaptationTrafilaturaCodeTablesAndRichElements(t *testing.T) {
 	}
 
 	// Verify figcaption folded into empty img alt on ContentSelector path (when <figure> is preserved).
-	extSel, err := ExtractAndLocalize(ctx, pre, "https://syntax.example.com/post", meta.SiteConfig{ContentSelector: "article"}, nil, nil, "YungeTest/1.0", nil)
+	figDir := t.TempDir()
+	figDB, err := meta.Open(filepath.Join(figDir, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open fig meta db: %v", err)
+	}
+	defer func() { _ = figDB.Close() }()
+	extSel, err := ExtractAndLocalize(ctx, pre, "https://syntax.example.com/post", meta.SiteConfig{ContentSelector: "article"}, nil, media.NewStore(filepath.Join(figDir, "vault"), figDB, nil, nil), "YungeTest/1.0", nil)
 	if err != nil {
 		t.Fatalf("extract (selector path): %v", err)
 	}

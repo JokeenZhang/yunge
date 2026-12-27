@@ -1,14 +1,17 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/yunge-org/yunge/internal/auth"
 	"github.com/yunge-org/yunge/internal/buildinfo"
@@ -16,6 +19,7 @@ import (
 	"github.com/yunge-org/yunge/internal/db/system"
 	"github.com/yunge-org/yunge/internal/opml"
 	"github.com/yunge-org/yunge/internal/queue"
+	"github.com/yunge-org/yunge/internal/tenant"
 )
 
 func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
@@ -177,17 +181,41 @@ func (s *Server) handleAdminDeleteUserSubmit(w http.ResponseWriter, r *http.Requ
 		http.Redirect(w, r, "/admin/users?err="+url.QueryEscape("普通用户不存在"), http.StatusSeeOther)
 		return
 	}
+	// Acquire the exclusive tenant barrier before deleting the account to prevent
+	// orphan disk directories or maintenance tasks resurrecting a deleted user.
+	exclCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	endExcl, exErr := s.tenants.BeginExclusive(exclCtx, id)
+	cancel()
+	if exErr != nil {
+		if errors.Is(exErr, tenant.ErrTenantMaintenance) || errors.Is(exErr, context.DeadlineExceeded) {
+			http.Redirect(w, r, "/admin/users?err="+url.QueryEscape("该用户存在正在执行的存储维护任务或活跃请求，请先取消维护后再删除"), http.StatusSeeOther)
+			return
+		}
+		http.Redirect(w, r, "/admin/users?err="+url.QueryEscape("无法锁定用户空间，请稍后重试"), http.StatusSeeOther)
+		return
+	}
+	defer endExcl()
+
 	if err := s.sysDB.DeleteUser(ctx, id); err != nil {
 		http.Redirect(w, r, "/admin/users?err="+url.QueryEscape("删除用户失败："+err.Error()), http.StatusSeeOther)
 		return
 	}
 	if deleteData {
-		if err := s.tenants.RemoveUserData(id); err != nil {
-			http.Redirect(w, r, "/admin/users?err="+url.QueryEscape("账号已删除，但清理磁盘数据失败："+err.Error()), http.StatusSeeOther)
+		dbDir, vaultDir, pErr := s.tenants.UserPaths(id)
+		if pErr != nil {
+			http.Redirect(w, r, "/admin/users?err="+url.QueryEscape("账号已删除，但解析磁盘路径失败"), http.StatusSeeOther)
 			return
 		}
-	} else {
-		s.tenants.Evict(id)
+		if err := os.RemoveAll(dbDir); err != nil {
+			s.logger.Warn("remove deleted user db dir failed", "user_id", id, "err", err)
+			http.Redirect(w, r, "/admin/users?err="+url.QueryEscape("账号已删除，但清理数据库目录失败"), http.StatusSeeOther)
+			return
+		}
+		if err := os.RemoveAll(vaultDir); err != nil {
+			s.logger.Warn("remove deleted user vault dir failed", "user_id", id, "err", err)
+			http.Redirect(w, r, "/admin/users?err="+url.QueryEscape("账号已删除，但清理归档目录失败"), http.StatusSeeOther)
+			return
+		}
 	}
 	s.logger.Info("admin deleted user", "target_user_id", id, "deleted_data", deleteData)
 	http.Redirect(w, r, "/admin/users?msg="+url.QueryEscape("已删除用户 "+u.Username), http.StatusSeeOther)
@@ -607,6 +635,28 @@ func (s *Server) handleAdminAPIResetPassword(w http.ResponseWriter, r *http.Requ
 func (s *Server) handleAdminAPIDeleteUser(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	deleteData := r.URL.Query().Get("delete_data") == "1"
+	u, err := s.sysDB.GetUserByID(r.Context(), id)
+	if errors.Is(err, system.ErrNotFound) || (err == nil && u.Role != auth.RoleUser) {
+		writeJSONErr(w, http.StatusNotFound, "user not found")
+		return
+	}
+	if err != nil {
+		writeJSONErr(w, http.StatusInternalServerError, "failed looking up user")
+		return
+	}
+	exclCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	endExcl, exErr := s.tenants.BeginExclusive(exclCtx, id)
+	cancel()
+	if exErr != nil {
+		if errors.Is(exErr, tenant.ErrTenantMaintenance) || errors.Is(exErr, context.DeadlineExceeded) {
+			writeJSONErr(w, http.StatusConflict, "user has an active storage maintenance task; cancel it before deleting")
+			return
+		}
+		writeJSONErr(w, http.StatusServiceUnavailable, "failed locking user workspace")
+		return
+	}
+	defer endExcl()
+
 	if err := s.sysDB.DeleteUser(r.Context(), id); errors.Is(err, system.ErrNotFound) {
 		writeJSONErr(w, http.StatusNotFound, "user not found")
 		return
@@ -615,12 +665,21 @@ func (s *Server) handleAdminAPIDeleteUser(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if deleteData {
-		if err := s.tenants.RemoveUserData(id); err != nil {
-			writeJSONErr(w, http.StatusInternalServerError, "user deleted but failed removing files")
+		dbDir, vaultDir, pErr := s.tenants.UserPaths(id)
+		if pErr != nil {
+			writeJSONErr(w, http.StatusInternalServerError, "user deleted but failed resolving storage paths")
 			return
 		}
-	} else {
-		s.tenants.Evict(id)
+		if err := os.RemoveAll(dbDir); err != nil {
+			s.logger.Warn("api delete user db dir failed", "user_id", id, "err", err)
+			writeJSONErr(w, http.StatusInternalServerError, "user deleted but failed removing db files")
+			return
+		}
+		if err := os.RemoveAll(vaultDir); err != nil {
+			s.logger.Warn("api delete user vault dir failed", "user_id", id, "err", err)
+			writeJSONErr(w, http.StatusInternalServerError, "user deleted but failed removing vault files")
+			return
+		}
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

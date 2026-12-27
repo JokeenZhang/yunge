@@ -279,8 +279,16 @@ func (h *Handler) resolveReaderListContext(ctx context.Context, rawListURL strin
 					f.Mode = "adhoc"
 					heading = "零散单篇"
 				case view == "needs_manual":
-					f.NeedsManual = true
-					heading = "待处理异常"
+					issue := normalizeIssueFilter(q.Get("issue"))
+					f.IssueScope = issue
+					switch issue {
+					case "needs_manual":
+						heading = "待处理异常 · 抓取异常"
+					case "partial":
+						heading = "待处理异常 · 部分缺图"
+					default:
+						heading = "待处理异常"
+					}
 				case view == "low_value":
 					f.TriageStatus = "low_value"
 					heading = "不重要"

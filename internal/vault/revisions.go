@@ -1,6 +1,7 @@
 package vault
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -28,11 +29,14 @@ type RevisionSnapshot struct {
 	AddedLines    int         `json:"added_lines"`
 	RemovedLines  int         `json:"removed_lines"`
 	BodySHA256    string      `json:"body_sha256"`
-	CaptureEngine string      `json:"capture_engine"`
-	CapturedAt    string      `json:"captured_at"`
-	CreatedAt     string      `json:"created_at"`
-	Blobs         []BlobEntry `json:"blobs,omitempty"`
-	ArticleMD     string      `json:"article_md"`
+	CaptureEngine string             `json:"capture_engine"`
+	CapturedAt    string             `json:"captured_at"`
+	CreatedAt     string             `json:"created_at"`
+	ArchiveStatus string             `json:"archive_status,omitempty"`
+	ArchiveDetail string             `json:"archive_detail,omitempty"`
+	Blobs         []BlobEntry        `json:"blobs,omitempty"`
+	FailedImages  []FailedImageEntry `json:"failed_images,omitempty"`
+	ArticleMD     string             `json:"article_md"`
 	CleanHTML     string      `json:"clean_html"`
 	// SnapshotFile carries the verified on-disk filename during rebuild; excluded from JSON serialization.
 	SnapshotFile  string      `json:"-"`
@@ -159,4 +163,61 @@ func ReadRevisionSnapshot(vaultDir, relDir, filename string, revNo int) (Revisio
 		return RevisionSnapshot{}, fmt.Errorf("parse revision %s: %w", filename, err)
 	}
 	return snap, nil
+}
+
+// ResolveColdRevisionFiles maps cold revision snapshots onto safe on-disk filenames,
+// preserving existing valid DB snapshot_file values to keep article_revisions links intact.
+// Returned updatedDBFiles records any rev_no whose DB snapshot_file must be updated after promotion.
+func ResolveColdRevisionFiles(ctx context.Context, metaDB *meta.DB, articleID string, coldRevs []RevisionSnapshot) (map[string]RevisionSnapshot, map[int]string, error) {
+	if len(coldRevs) == 0 {
+		return nil, nil, nil
+	}
+	dbByRev := make(map[int]meta.ArticleRevision)
+	if metaDB != nil && articleID != "" {
+		dbRevs, err := metaDB.ListArticleRevisions(ctx, articleID)
+		if err != nil {
+			return nil, nil, fmt.Errorf("list db revisions for cold promotion: %w", err)
+		}
+		for _, r := range dbRevs {
+			dbByRev[r.RevNo] = r
+		}
+	}
+	files := make(map[string]RevisionSnapshot, len(coldRevs))
+	var updatedDBFiles map[int]string
+	for _, snap := range coldRevs {
+		if snap.RevNo <= 0 {
+			continue
+		}
+		dbRev, hasDB := dbByRev[snap.RevNo]
+		var filename string
+		if hasDB && IsSafeRevisionFilename(dbRev.SnapshotFile) {
+			filename = dbRev.SnapshotFile
+			if snap.ID == "" {
+				snap.ID = dbRev.ID
+			}
+		} else {
+			if snap.ID == "" {
+				if hasDB && dbRev.ID != "" {
+					snap.ID = dbRev.ID
+				} else {
+					snap.ID = meta.NewID()
+				}
+			}
+			filename = fmt.Sprintf("rev_%04d_%s.json", snap.RevNo, SanitizeSlug(snap.ID))
+			if !IsSafeRevisionFilename(filename) {
+				return nil, nil, fmt.Errorf("generated unsafe revision filename %q", filename)
+			}
+			if hasDB && dbRev.SnapshotFile != filename {
+				if updatedDBFiles == nil {
+					updatedDBFiles = make(map[int]string)
+				}
+				updatedDBFiles[snap.RevNo] = filename
+			}
+		}
+		if snap.BodySHA256 == "" {
+			snap.BodySHA256 = BodySHA256(snap.ArticleMD)
+		}
+		files[filename] = snap
+	}
+	return files, updatedDBFiles, nil
 }

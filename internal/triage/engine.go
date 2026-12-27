@@ -262,7 +262,7 @@ func RescanLibrary(ctx context.Context, metaDB *meta.DB, vaultDir string, dryRun
 			if !applied {
 				continue
 			}
-			if sErr := vault.SyncArticleMeta(vaultDir, updated); sErr != nil {
+			if _, sErr := vault.SyncArticleMetaWithDB(ctx, vaultDir, metaDB, updated); sErr != nil {
 				logger.Warn("triage rescan: sync meta.json failed", "article_id", art.ID, "err", sErr)
 			}
 		}
