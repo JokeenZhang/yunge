@@ -9,10 +9,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1434,5 +1436,286 @@ func TestCommitPreservesArchivedPrefixesClearsEmptyRegexAndSyncErrorAndMigrate(t
 	}
 	if migrated.Config.DiscoveryEntryURL != "" || migrated.Config.DiscoveryOptions != nil || len(migrated.Config.SelectedPrefixes) != 0 {
 		t.Fatalf("expected MigrateSiteOrigin to clear stale discovery config, got %+v", migrated.Config)
+	}
+}
+
+func TestP1JSONFeedSitemapsPaginationAndTitleSuffix(t *testing.T) {
+	// 1. Suffix stripping on non-root paths while root stays intact.
+	if got := extractSiteTitle(`<html><head><title>Tony Bai - 归档</title></head></html>`, "https://tonybai.com/archives/"); got != "Tony Bai" {
+		t.Errorf("expected suffix stripped to Tony Bai, got %q", got)
+	}
+	if got := extractSiteTitle(`<html><head><title>Go Notes | Archives</title></head></html>`, "https://example.com/archive"); got != "Go Notes" {
+		t.Errorf("expected suffix stripped to Go Notes, got %q", got)
+	}
+	if got := extractSiteTitle(`<html><head><title>Blog | Archives</title></head></html>`, "https://example.com/"); got != "Blog | Archives" {
+		t.Errorf("expected root title preserved, got %q", got)
+	}
+
+	// 2. Taxonomy sitemap detection for WordPress 5.5+ native sitemaps.
+	for _, sm := range []string{
+		"https://wp.example.test/wp-sitemap-taxonomies-category-1.xml",
+		"https://wp.example.test/wp-sitemap-users-1.xml",
+	} {
+		if !IsTaxonomySitemapURL(sm) {
+			t.Errorf("expected taxonomy sitemap true for %q", sm)
+		}
+	}
+	if IsTaxonomySitemapURL("https://wp.example.test/wp-sitemap-posts-post-1.xml") {
+		t.Errorf("post sitemap must not be skipped as taxonomy")
+	}
+
+	// 3. Excluded prefixes.
+	for _, p := range []string{"/resume/", "/cv/", "/now/", "/uses/", "/guestbook/", "/wp-admin/"} {
+		if !IsDefaultExcludedPrefix(p) {
+			t.Errorf("expected %q default-excluded", p)
+		}
+	}
+	if !IsNonArticleAssetURL("https://wp.example.test/wp-login.php") {
+		t.Errorf("expected /wp-login.php treated as non-article URL")
+	}
+
+	// 4. Discovery via wp-sitemap.xml + JSON Feed + baidusitemap fallback.
+	var baseURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/wp-sitemap.xml":
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte(`<?xml version="1.0"?><sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+				<sitemap><loc>` + baseURL + `/wp-sitemap-taxonomies-category-1.xml</loc></sitemap>
+				<sitemap><loc>` + baseURL + `/wp-sitemap-posts-post-1.xml</loc></sitemap>
+			</sitemapindex>`))
+		case "/wp-sitemap-taxonomies-category-1.xml":
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte(`<urlset><url><loc>` + baseURL + `/posts/should-skip</loc></url></urlset>`))
+		case "/wp-sitemap-posts-post-1.xml":
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte(`<urlset><url><loc>` + baseURL + `/posts/from-wp-sm</loc></url></urlset>`))
+		case "/feed.json":
+			w.Header().Set("Content-Type", "application/feed+json")
+			_, _ = w.Write([]byte(`{"version":"https://jsonfeed.org/version/1.1","title":"Demo JSON","items":[{"url":"` + baseURL + `/posts/from-json-feed","title":"JSON Post","date_published":"2026-01-12T00:00:00Z"}]}`))
+		case "/":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><head><title>WP Site</title><link rel="alternate" type="application/feed+json" href="/feed.json"></head><body><main><ul class="page-navigator"><li><a href="/index_2.html">2</a></li></ul><a href="/posts/from-home">Home Post</a></main></body></html>`))
+		case "/index_2.html":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><body><main><a href="/posts/from-page2">Page 2 Post</a></main></body></html>`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	baseURL = srv.URL
+
+	tmp := t.TempDir()
+	metaDB, err := meta.Open(filepath.Join(tmp, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+	sched := queue.NewScheduler(metaDB)
+	eng := NewEngine(metaDB, nil, sched, filepath.Join(tmp, "vault"), "YungeTest/1.0", nil)
+	eng.SetHTTPClient(srv.Client())
+	eng.SetPageDelay(0)
+
+	// 4a. Default mode discovers wp-sitemap.xml (skipping taxonomy) and JSON Feed.
+	batchSM, err := eng.DiscoverWithOptions(context.Background(), srv.URL+"/", DiscoverOptions{})
+	if err != nil {
+		t.Fatalf("DiscoverWithOptions (sitemap+jsonfeed): %v", err)
+	}
+	foundSM := make(map[string]bool)
+	for _, c := range batchSM.Candidates {
+		foundSM[c.URL] = true
+	}
+	if !foundSM[srv.URL+"/posts/from-wp-sm"] {
+		t.Errorf("missing wp-sitemap post candidate: %+v", foundSM)
+	}
+	if foundSM[srv.URL+"/posts/should-skip"] {
+		t.Errorf("taxonomy wp-sitemap should have been skipped: %+v", foundSM)
+	}
+	if !foundSM[srv.URL+"/posts/from-json-feed"] {
+		t.Errorf("missing JSON Feed candidate: %+v", foundSM)
+	}
+
+	// 4b. FollowPagination mode follows Typecho .page-navigator and excludes index_2.html.
+	batchPage, err := eng.DiscoverWithOptions(context.Background(), srv.URL+"/", DiscoverOptions{FollowPagination: true})
+	if err != nil {
+		t.Fatalf("DiscoverWithOptions (pagination): %v", err)
+	}
+	foundPage := make(map[string]bool)
+	for _, c := range batchPage.Candidates {
+		foundPage[c.URL] = true
+	}
+	if !foundPage[srv.URL+"/posts/from-page2"] {
+		t.Errorf("missing page 2 post candidate: %+v", foundPage)
+	}
+	if foundPage[srv.URL+"/index_2.html"] {
+		t.Errorf("index_2.html should be recognized as pagination URL and excluded")
+	}
+
+	// 5. Fallback to baidusitemap.xml when sitemap.xml/sitemap_index/wp-sitemap are 404.
+	var bdURL string
+	bdSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/baidusitemap.xml":
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte(`<urlset><url><loc>` + bdURL + `/posts/from-baidu-sm</loc></url></urlset>`))
+		case "/":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><head><title>Hexo</title></head><body></body></html>`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer bdSrv.Close()
+	bdURL = bdSrv.URL
+	eng.SetHTTPClient(bdSrv.Client())
+	bdBatch, err := eng.DiscoverWithOptions(context.Background(), bdSrv.URL+"/", DiscoverOptions{})
+	if err != nil {
+		t.Fatalf("baidusitemap discover: %v", err)
+	}
+	bdFound := false
+	for _, c := range bdBatch.Candidates {
+		if c.URL == bdURL+"/posts/from-baidu-sm" {
+			bdFound = true
+		}
+	}
+	if !bdFound {
+		t.Fatalf("expected baidusitemap.xml candidate discovered, got %+v", bdBatch.Candidates)
+	}
+
+	// 6. Numeric page link inside .page-navigator (non-pagePathRE path /archives/2) is followed & excluded.
+	var navURL string
+	navSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><body><main><a href="/posts/p1">P1</a><ul class="page-navigator"><li><a href="/archives/2">2</a></li></ul></main></body></html>`))
+		case "/archives/2":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><body><main><a href="/posts/p2">P2</a></main></body></html>`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer navSrv.Close()
+	navURL = navSrv.URL
+	eng.SetHTTPClient(navSrv.Client())
+	navBatch, err := eng.DiscoverWithOptions(context.Background(), navURL+"/", DiscoverOptions{FollowPagination: true})
+	if err != nil {
+		t.Fatalf("page-navigator discover: %v", err)
+	}
+	navFound := make(map[string]bool)
+	for _, c := range navBatch.Candidates {
+		navFound[c.URL] = true
+	}
+	if !navFound[navURL+"/posts/p2"] {
+		t.Fatalf("expected numeric .page-navigator link /archives/2 followed to discover /posts/p2, got %+v", navFound)
+	}
+	if navFound[navURL+"/archives/2"] {
+		t.Fatalf("numeric .page-navigator link /archives/2 must not be added as an article candidate")
+	}
+
+	// 7. robots.txt relative Sitemap: path resolution.
+	var relURL string
+	relSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/robots.txt":
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte("User-agent: *\nSitemap: /custom-sm.xml\n"))
+		case "/custom-sm.xml":
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte(`<urlset><url><loc>` + relURL + `/posts/from-rel-robots</loc></url></urlset>`))
+		case "/":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><head><title>Rel SM</title></head><body></body></html>`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer relSrv.Close()
+	relURL = relSrv.URL
+	eng.SetHTTPClient(relSrv.Client())
+	relBatch, err := eng.DiscoverWithOptions(context.Background(), relURL+"/", DiscoverOptions{})
+	if err != nil {
+		t.Fatalf("relative robots sitemap discover: %v", err)
+	}
+	relFound := false
+	for _, c := range relBatch.Candidates {
+		if c.URL == relURL+"/posts/from-rel-robots" {
+			relFound = true
+		}
+	}
+	if !relFound {
+		t.Fatalf("expected relative Sitemap: /custom-sm.xml resolved and walked, got %+v", relBatch.Candidates)
+	}
+
+	// 8. Fallback sitemap stops early once /wp-sitemap.xml succeeds (no baidusitemap/sitemap-0 probes).
+	var muPaths sync.Mutex
+	requested := make(map[string]bool)
+	var stopURL string
+	stopSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		muPaths.Lock()
+		requested[r.URL.Path] = true
+		muPaths.Unlock()
+		switch r.URL.Path {
+		case "/wp-sitemap.xml":
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte(`<urlset><url><loc>` + stopURL + `/posts/early-stop</loc></url></urlset>`))
+		case "/":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><head><title>Stop</title></head><body></body></html>`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer stopSrv.Close()
+	stopURL = stopSrv.URL
+	eng.SetHTTPClient(stopSrv.Client())
+	if _, err := eng.DiscoverWithOptions(context.Background(), stopURL+"/", DiscoverOptions{}); err != nil {
+		t.Fatalf("early stop discover: %v", err)
+	}
+	muPaths.Lock()
+	badBaidu := requested["/baidusitemap.xml"]
+	badSM0 := requested["/sitemap-0.xml"]
+	muPaths.Unlock()
+	if badBaidu || badSM0 {
+		t.Fatalf("expected fallback stop after /wp-sitemap.xml hit; baidusitemap=%v sitemap-0=%v", badBaidu, badSM0)
+	}
+
+	// 9. /sitemap-0.xml fallback and page2.html / ?pageNo=2 pagination checks.
+	var sm0URL string
+	sm0Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/sitemap-0.xml":
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte(`<urlset><url><loc>` + sm0URL + `/posts/from-sm0</loc></url></urlset>`))
+		case "/":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><head><title>Astro</title></head><body></body></html>`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer sm0Srv.Close()
+	sm0URL = sm0Srv.URL
+	eng.SetHTTPClient(sm0Srv.Client())
+	sm0Batch, err := eng.DiscoverWithOptions(context.Background(), sm0URL+"/", DiscoverOptions{})
+	if err != nil {
+		t.Fatalf("sitemap-0 discover: %v", err)
+	}
+	sm0Found := false
+	for _, c := range sm0Batch.Candidates {
+		if c.URL == sm0URL+"/posts/from-sm0" {
+			sm0Found = true
+		}
+	}
+	if !sm0Found {
+		t.Fatalf("expected /sitemap-0.xml fallback candidate, got %+v", sm0Batch.Candidates)
+	}
+	for _, pu := range []string{"https://example.com/page2.html", "https://example.com/list?pageNo=2"} {
+		u, _ := url.Parse(pu)
+		if !isPurePaginationURL(u) {
+			t.Errorf("expected isPurePaginationURL(%q) = true", pu)
+		}
 	}
 }

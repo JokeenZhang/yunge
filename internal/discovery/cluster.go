@@ -35,6 +35,16 @@ var defaultExcludedPrefixes = map[string]bool{
 	"/signup":     true,
 	"/wp-content": true,
 	"/wp-json":    true,
+	"/wp-admin":   true,
+	"/wp-login":   true,
+	"/cdn-cgi":    true,
+	"/resume":     true,
+	"/cv":         true,
+	"/now":        true,
+	"/uses":       true,
+	"/guestbook":  true,
+	"/comment":    true,
+	"/comments":   true,
 	"/assets":     true,
 	"/static":     true,
 	"/sitemap":    true,
@@ -70,7 +80,7 @@ func IsNonArticleAssetURL(rawURL string) bool {
 		return false
 	}
 	lowerPath := strings.ToLower(u.Path)
-	if lowerPath == "/cdn-cgi" || strings.HasPrefix(lowerPath, "/cdn-cgi/") {
+	if lowerPath == "/cdn-cgi" || strings.HasPrefix(lowerPath, "/cdn-cgi/") || lowerPath == "/wp-login.php" {
 		return true
 	}
 	ext := strings.ToLower(path.Ext(u.Path))
@@ -130,7 +140,15 @@ func IsTaxonomySitemapURL(rawURL string) bool {
 		return false
 	}
 	base := strings.ToLower(path.Base(u.Path))
-	for _, token := range []string{"tag-sitemap", "post_tag-sitemap", "category-sitemap", "author-sitemap", "taxonomy-sitemap"} {
+	for _, token := range []string{
+		"tag-sitemap",
+		"post_tag-sitemap",
+		"category-sitemap",
+		"author-sitemap",
+		"taxonomy-sitemap",
+		"wp-sitemap-taxonomies-",
+		"wp-sitemap-users-",
+	} {
 		if strings.Contains(base, token) {
 			return true
 		}

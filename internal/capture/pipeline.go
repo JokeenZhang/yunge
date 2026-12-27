@@ -286,6 +286,18 @@ func (p *Pipeline) processAndStore(
 		if engine == "static" && p.RendererEnabled() {
 			needsBrowser = true
 		}
+		if rule, ok := DefaultSiteRule(host); ok {
+			switch rule.CaptureHint {
+			case "extension":
+				if engine != "extension" {
+					archiveDetail += "（站点「" + rule.Name + "」通常需要登录态或存在强校验，建议直接使用浏览器扩展剪藏）"
+				}
+			case "browser":
+				if engine == "static" {
+					archiveDetail += "（站点「" + rule.Name + "」为动态渲染页面，建议使用浏览器渲染或扩展剪藏）"
+				}
+			}
+		}
 	} else if ext.FailedImages > 0 {
 		archiveStatus = "partial"
 		archiveDetail = fmt.Sprintf("部分配图下载失败（失败 %d / 共 %d 张），正文已完整归档，可尝试重新抓取", ext.FailedImages, ext.TotalImages)
@@ -1306,15 +1318,91 @@ func CanonicalizeURL(raw string) (string, string, error) {
 	}
 	if u.RawQuery != "" {
 		q := u.Query()
+		hostStrip := hostTrackingParams(host)
 		for k := range q {
 			lk := strings.ToLower(k)
-			if strings.HasPrefix(lk, "utm_") || lk == "fbclid" || lk == "gclid" || lk == "spm" {
+			if strings.HasPrefix(lk, "utm_") || globalTrackingParams[lk] || hostStrip[lk] {
 				q.Del(k)
 			}
 		}
 		u.RawQuery = q.Encode()
 	}
 	return u.String(), host, nil
+}
+
+var globalTrackingParams = map[string]bool{
+	"fbclid":      true,
+	"gclid":       true,
+	"spm":         true,
+	"ref_src":     true,
+	"ref_url":     true,
+	"igshid":      true,
+	"mc_cid":      true,
+	"mc_eid":      true,
+	"yclid":       true,
+	"_hsenc":      true,
+	"_hsmi":       true,
+	"mkt_tok":   true,
+	"vd_source": true,
+}
+
+var wechatTrackingParams = map[string]bool{
+	"chksm":                  true,
+	"scene":                  true,
+	"mpshare":                true,
+	"from":                   true,
+	"isappinstalled":         true,
+	"srcid":                  true,
+	"sharer_shareinfo":       true,
+	"sharer_shareinfo_first": true,
+	"poc_token":              true,
+	"pass_ticket":            true,
+	"exportkey":              true,
+	"ascene":                 true,
+	"devicetype":             true,
+	"version":                true,
+	"nettype":                true,
+	"abtest_cookie":          true,
+	"wx_header":              true,
+}
+
+var zhihuTrackingParams = map[string]bool{
+	"share_code": true,
+	"utm_psn":    true,
+	"hb_pro":     true,
+}
+
+var juejinTrackingParams = map[string]bool{
+	"from": true,
+}
+
+var csdnTrackingParams = map[string]bool{
+	"ops_request_misc": true,
+	"request_id":       true,
+	"biz_id":           true,
+}
+
+var newsletterTrackingParams = map[string]bool{
+	"source":        true,
+	"r":             true,
+	"triedredirect": true,
+}
+
+func hostTrackingParams(host string) map[string]bool {
+	switch {
+	case host == "mp.weixin.qq.com":
+		return wechatTrackingParams
+	case host == "zhihu.com" || host == "www.zhihu.com" || host == "zhuanlan.zhihu.com":
+		return zhihuTrackingParams
+	case host == "juejin.cn" || host == "juejin.im":
+		return juejinTrackingParams
+	case host == "blog.csdn.net":
+		return csdnTrackingParams
+	case host == "medium.com" || strings.HasSuffix(host, ".medium.com") || strings.HasSuffix(host, ".substack.com"):
+		return newsletterTrackingParams
+	default:
+		return nil
+	}
 }
 
 // URLHash computes the SHA-256 hex digest of a canonical URL.

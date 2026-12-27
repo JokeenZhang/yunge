@@ -90,7 +90,51 @@ func PreprocessHTML(rawHTML string, baseURL string) (PreprocessResult, error) {
 		ns.ReplaceWithSelection(imgs.Clone())
 	})
 
-	// 2. Restore lazy-loaded images and resolve relative URLs.
+	// 2a. Resolve <picture><source srcset> when the fallback <img> lacks a usable URL.
+	// Skip AVIF sources because Go's image.DecodeConfig cannot decode AVIF.
+	doc.Find("picture").Each(func(_ int, pic *goquery.Selection) {
+		imgs := pic.Find("img")
+		if imgs.Length() != 1 {
+			return
+		}
+		img := imgs.First()
+		if best := pickBestImageURL(img); best != "" && !isPlaceholderImageURL(best) {
+			return
+		}
+		pic.Find("source").EachWithBreak(func(_ int, srcSel *goquery.Selection) bool {
+			typ := strings.ToLower(strings.TrimSpace(srcSel.AttrOr("type", "")))
+			if strings.Contains(typ, "avif") {
+				return true
+			}
+			if typ != "" && typ != "image/webp" && typ != "image/png" && typ != "image/jpeg" && typ != "image/jpg" && typ != "image/gif" {
+				return true
+			}
+			srcset := strings.TrimSpace(srcSel.AttrOr("srcset", ""))
+			if srcset == "" {
+				srcset = strings.TrimSpace(srcSel.AttrOr("data-srcset", ""))
+			}
+			if srcset == "" {
+				return true
+			}
+			candidate := pickHighestSrcset(srcset)
+			if candidate == "" || isPlaceholderImageURL(candidate) || isAVIFURL(candidate) {
+				return true
+			}
+			if abs := resolveURL(base, candidate); abs != "" {
+				img.SetAttr("src", abs)
+				// Clear placeholder srcset/lazy attrs immediately so step 2b cannot overwrite src.
+				img.RemoveAttr("srcset")
+				img.RemoveAttr("data-srcset")
+				for _, attr := range lazyImageAttrs {
+					img.RemoveAttr(attr)
+				}
+				return false
+			}
+			return true
+		})
+	})
+
+	// 2b. Restore lazy-loaded images and resolve relative URLs.
 	doc.Find("img").Each(func(_ int, img *goquery.Selection) {
 		best := pickBestImageURL(img)
 		if best != "" {
@@ -102,9 +146,12 @@ func PreprocessHTML(rawHTML string, baseURL string) (PreprocessResult, error) {
 				img.SetAttr("src", abs)
 			}
 		}
-		for _, attr := range []string{"data-src", "data-original", "data-lazy-src", "data-actualsrc", "srcset", "data-srcset", "loading"} {
+		for _, attr := range lazyImageAttrs {
 			img.RemoveAttr(attr)
 		}
+		img.RemoveAttr("srcset")
+		img.RemoveAttr("data-srcset")
+		img.RemoveAttr("loading")
 	})
 
 	doc.Find("a[href]").Each(func(_ int, a *goquery.Selection) {
@@ -215,8 +262,47 @@ func PreprocessHTML(rawHTML string, baseURL string) (PreprocessResult, error) {
 		}
 	})
 
-	// 4. Denoise code blocks: unwrap Hexo highlight tables, remove line numbers & copy buttons.
-	doc.Find("button.copy, .copy-btn, .copy-code-button, .code-copy, .highlight-copy-btn").Remove()
+	// 4. Denoise code blocks: remove line numbers & copy buttons BEFORE unwrapping tables.
+	doc.Find("button.copy, button.copy-code, .copy-btn, .copy-code-button, .code-copy, .highlight-copy-btn, .highlight__panel, .code-block-extension-header, .vp-code-copy").Remove()
+	doc.Find(".gutter, .line-numbers, .line-numbers-rows, .hljs-ln-numbers, .lineno, td.gutter, pre .lnt, pre .ln, .chroma .lnt, .chroma .ln, .highlight .lnt, .highlight .ln").Remove()
+	doc.Find("table.lntable").Each(func(_ int, tbl *goquery.Selection) {
+		cells := tbl.Find("tr").First().ChildrenFiltered("td.lntd")
+		if cells.Length() != 2 {
+			return
+		}
+		codeCell := cells.Eq(1).Find("pre").First()
+		if codeCell.Length() == 0 {
+			codeCell = cells.Eq(1)
+		}
+		lang := detectLangFromClasses(codeCell.Find("code").First().AttrOr("class", ""))
+		if lang == "" {
+			lang = detectLangFromClasses(codeCell.AttrOr("class", ""))
+		}
+		if lang == "" {
+			lang = detectLangFromClasses(tbl.AttrOr("class", ""))
+		}
+		parent := tbl.Parent()
+		if lang == "" {
+			lang = detectLangFromClasses(parent.AttrOr("class", ""))
+		}
+		if lang == "" && parent.Length() > 0 {
+			lang = detectLangFromClasses(parent.Parent().AttrOr("class", ""))
+		}
+		if lang == "" {
+			lang = detectLangFromDataAttrs(codeCell.Find("code").First(), codeCell, tbl, parent)
+		}
+		codeText := extractCodeLines(codeCell)
+		cls := ""
+		if lang != "" {
+			cls = ` class="language-` + html.EscapeString(lang) + `"`
+		}
+		replacement := `<pre><code` + cls + `>` + html.EscapeString(codeText) + `</code></pre>`
+		if parent.HasClass("chroma") && parent.Children().Length() == 1 {
+			parent.ReplaceWithHtml(replacement)
+		} else {
+			tbl.ReplaceWithHtml(replacement)
+		}
+	})
 	doc.Find("figure.highlight").Each(func(_ int, fig *goquery.Selection) {
 		lang := detectLangFromClasses(fig.AttrOr("class", ""))
 		codeCell := fig.Find("td.code pre").First()
@@ -233,8 +319,6 @@ func PreprocessHTML(rawHTML string, baseURL string) (PreprocessResult, error) {
 		}
 		fig.ReplaceWithHtml(`<pre><code` + cls + `>` + html.EscapeString(codeText) + `</code></pre>`)
 	})
-
-	doc.Find(".gutter, .line-numbers, .line-numbers-rows, .hljs-ln-numbers, .lineno, td.gutter").Remove()
 
 	doc.Find("pre").Each(func(_ int, pre *goquery.Selection) {
 		code := pre.Find("code").First()
@@ -453,15 +537,48 @@ func extractCodeText(sel *goquery.Selection) string {
 	return strings.TrimSuffix(b.String(), "\n")
 }
 
+var lazyImageAttrs = []string{
+	"data-actualsrc",
+	"data-src",
+	"data-original-src",
+	"data-original",
+	"data-lazy-src",
+	"data-lazy",
+	"data-url",
+	"data-echo",
+}
+
+func isLikelyLazyImageURL(attr, raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" || isPlaceholderImageURL(s) {
+		return false
+	}
+	lower := strings.ToLower(s)
+	if strings.HasPrefix(lower, "javascript:") || strings.HasPrefix(lower, "mailto:") {
+		return false
+	}
+	if attr == "data-lazy" || attr == "data-url" {
+		switch lower {
+		case "true", "false", "1", "0", "yes", "no", "null", "undefined", "lazy":
+			return false
+		}
+		// Require URL-like punctuation so boolean flags or labels never overwrite a valid src.
+		if !strings.ContainsAny(s, "/.:") {
+			return false
+		}
+	}
+	return true
+}
+
 func pickBestImageURL(img *goquery.Selection) string {
-	for _, attr := range []string{"data-src", "data-original", "data-lazy-src", "data-actualsrc"} {
-		if v := strings.TrimSpace(img.AttrOr(attr, "")); v != "" && !isPlaceholderImageURL(v) {
+	for _, attr := range lazyImageAttrs {
+		if v := strings.TrimSpace(img.AttrOr(attr, "")); isLikelyLazyImageURL(attr, v) {
 			return v
 		}
 	}
 	for _, attr := range []string{"data-srcset", "srcset"} {
 		if v := strings.TrimSpace(img.AttrOr(attr, "")); v != "" {
-			if best := pickHighestSrcset(v); best != "" {
+			if best := pickHighestSrcset(v); best != "" && !isPlaceholderImageURL(best) {
 				return best
 			}
 		}
@@ -469,26 +586,66 @@ func pickBestImageURL(img *goquery.Selection) string {
 	return strings.TrimSpace(img.AttrOr("src", ""))
 }
 
+func isAVIFURL(raw string) bool {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if idx := strings.IndexAny(s, "?#"); idx >= 0 {
+		s = s[:idx]
+	}
+	return strings.HasSuffix(s, ".avif")
+}
+
+func isSrcsetSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f'
+}
+
+// pickHighestSrcset parses srcset per the WHATWG image-candidate-string algorithm so
+// commas embedded in CDN transform paths (e.g. Substack/Cloudinary) stay intact.
 func pickHighestSrcset(srcset string) string {
-	parts := strings.Split(srcset, ",")
 	bestURL := ""
 	bestScore := -1.0
-	for _, part := range parts {
-		fields := strings.Fields(strings.TrimSpace(part))
-		if len(fields) == 0 {
+	i := 0
+	n := len(srcset)
+	for i < n {
+		for i < n && (isSrcsetSpace(srcset[i]) || srcset[i] == ',') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		urlStart := i
+		for i < n && !isSrcsetSpace(srcset[i]) {
+			i++
+		}
+		candidate := srcset[urlStart:i]
+		descriptor := ""
+		if strings.HasSuffix(candidate, ",") {
+			candidate = strings.TrimRight(candidate, ",")
+		} else {
+			for i < n && isSrcsetSpace(srcset[i]) {
+				i++
+			}
+			descStart := i
+			for i < n && srcset[i] != ',' {
+				i++
+			}
+			descriptor = strings.TrimSpace(srcset[descStart:i])
+			if i < n && srcset[i] == ',' {
+				i++
+			}
+		}
+		if candidate == "" {
 			continue
 		}
-		candidate := fields[0]
 		score := 1.0
-		if len(fields) >= 2 {
-			desc := strings.ToLower(fields[1])
+		if fields := strings.Fields(descriptor); len(fields) > 0 {
+			desc := strings.ToLower(fields[0])
 			if strings.HasSuffix(desc, "w") {
-				if n, err := strconv.ParseFloat(strings.TrimSuffix(desc, "w"), 64); err == nil {
-					score = n
+				if v, err := strconv.ParseFloat(strings.TrimSuffix(desc, "w"), 64); err == nil {
+					score = v
 				}
 			} else if strings.HasSuffix(desc, "x") {
-				if n, err := strconv.ParseFloat(strings.TrimSuffix(desc, "x"), 64); err == nil {
-					score = n * 1000
+				if v, err := strconv.ParseFloat(strings.TrimSuffix(desc, "x"), 64); err == nil {
+					score = v * 1000
 				}
 			}
 		}

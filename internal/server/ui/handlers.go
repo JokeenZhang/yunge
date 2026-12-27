@@ -985,6 +985,15 @@ func (h *Handler) DiscoverPage(w http.ResponseWriter, r *http.Request) {
 	if mp, err := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("max_pages"))); err == nil && mp >= 1 && mp <= 200 {
 		prefillMaxPages = mp
 	}
+	var prefillRuleName, prefillCaptureHint string
+	if prefillURL != "" {
+		if u, uErr := url.Parse(prefillURL); uErr == nil {
+			if rule, ok := capture.DefaultSiteRule(u.Hostname()); ok && (rule.CaptureHint == "extension" || rule.CaptureHint == "browser") {
+				prefillRuleName = rule.Name
+				prefillCaptureHint = rule.CaptureHint
+			}
+		}
+	}
 
 	h.exec(w, "discover.html", map[string]any{
 		"Title":                      "整站历史发现 · 芸阁",
@@ -1005,6 +1014,8 @@ func (h *Handler) DiscoverPage(w http.ResponseWriter, r *http.Request) {
 		"SampleURL":                  sampleURL,
 		"BuiltinRules":               capture.BuiltinSiteRules(),
 		"PrefillURL":                 prefillURL,
+		"PrefillRuleName":            prefillRuleName,
+		"PrefillCaptureHint":         prefillCaptureHint,
 		"PrefillEntryOnly":           prefillEntryOnly,
 		"PrefillFollowPagination":    prefillFollowPagination,
 		"PrefillRecursiveGitHubTree": prefillRecursiveGitHubTree,

@@ -106,7 +106,6 @@
         <div class="reader-topbar-title">{{.Article.Title}}</div>
         <div class="reader-topbar-meta">
           <a class="meta-link" href="/sites/{{.Article.SitePublicID}}">{{.Article.SiteDisplayName}}</a>
-          {{if .Article.Author}}<span aria-hidden="true">·</span><a class="meta-link" href="/sites/{{.Article.SitePublicID}}">{{.Article.Author}}</a>{{end}}
         </div>
       </div>
       <div class="reader-topbar-right">
@@ -254,7 +253,6 @@
       <h1 class="reader-title">{{.Article.Title}}</h1>
       <div class="meta-row" style="margin-bottom:18px; padding-bottom:14px; border-bottom:1px solid var(--border);">
         <a class="meta-link" href="/sites/{{.Article.SitePublicID}}" title="前往站点主页">{{.Article.SiteDisplayName}}</a>
-        {{if .Article.Author}}<a class="meta-link" href="/sites/{{.Article.SitePublicID}}" title="前往站点主页">作者：{{.Article.Author}}</a>{{end}}
         {{if .Article.PublishedAt}}<span>发布：{{shortDate .Article.PublishedAt}}</span>{{end}}
         <span>{{.Article.WordCount}} 字 · 约 {{.EstimatedMinutes}} 分钟</span>
         {{if eq .Article.ArchiveStatus "partial"}}
@@ -293,7 +291,7 @@
         {{end}}
       </div>
 
-      <div id="localize-result-banner" class="flash localize-result-banner" role="status" aria-live="polite" hidden></div>
+      <div id="localize-result-banner" class="flash localize-result-banner" role="status" aria-live="polite" data-flash-managed="1" hidden></div>
 
       {{if or (eq .Article.OriginStatus "dead_404") (eq .Article.OriginStatus "dead_dns")}}
       <div class="rescue-banner" role="note">

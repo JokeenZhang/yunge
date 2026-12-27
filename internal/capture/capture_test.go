@@ -8,6 +8,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/PuerkitoBio/goquery"
 	"github.com/yunge-org/yunge/internal/db/meta"
 	"github.com/yunge-org/yunge/internal/media"
 	"github.com/yunge-org/yunge/internal/vault"
@@ -1716,4 +1718,481 @@ func TestExtractDateSelectorCloneHTMLDateAndUndatedMigration(t *testing.T) {
 	if thinRes.Article.VaultRelPath != thinRel {
 		t.Fatalf("expected quality-gate failure NOT to migrate _undated dir, got %q want %q", thinRes.Article.VaultRelPath, thinRel)
 	}
+}
+
+func TestP0JSONLDChromaPictureAndDates(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "testdata", "hugo_chroma_jsonld.html"))
+	if err != nil {
+		t.Fatalf("read hugo_chroma_jsonld fixture: %v", err)
+	}
+	pre, err := PreprocessHTML(string(raw), "https://stack.example.test/post/chroma/")
+	if err != nil {
+		t.Fatalf("preprocess: %v", err)
+	}
+	if !strings.Contains(pre.HTML, `src="https://stack.example.test/img/photo-1200.webp"`) {
+		t.Fatalf("expected <picture> to pick highest non-AVIF WebP source, got html snippet:\n%s", pre.HTML)
+	}
+	if strings.Contains(pre.HTML, `src="https://stack.example.test/img/photo.avif"`) || strings.Contains(pre.HTML, `photo-2x.avif`) && strings.Contains(pre.HTML, `<img src="https://stack.example.test/img/photo-2x.avif"`) {
+		t.Fatalf("<picture> must not select AVIF source for <img>")
+	}
+	if strings.Contains(pre.HTML, `class="lntable"`) || strings.Contains(pre.HTML, `class="lnt"`) {
+		t.Fatalf("expected Hugo Chroma table.lntable to be unwrapped")
+	}
+	ext, err := ExtractAndLocalize(context.Background(), pre, "https://stack.example.test/post/chroma/", meta.SiteConfig{}, nil, nil, "YungeTest/1.0", nil)
+	if err != nil {
+		t.Fatalf("extract: %v", err)
+	}
+	if ext.PublishedAt != "2025-09-14T08:25:00Z" {
+		t.Fatalf("expected JSON-LD published_at 2025-09-14T08:25:00Z, got %q", ext.PublishedAt)
+	}
+	if ext.Author != "张小明" {
+		t.Fatalf("expected JSON-LD author 张小明, got %q", ext.Author)
+	}
+	if !strings.Contains(ext.ArticleMD, "```go\npackage main\nfunc main() {\n    println(\"chroma ok\")\n}\n```") {
+		t.Fatalf("expected clean Go code block without line numbers, got:\n%s", ext.ArticleMD)
+	}
+	if strings.Contains(ext.ArticleMD, "版权声明：转载请保留出处") {
+		t.Fatalf("expected Hugo Stack .article-copyright noise stripped:\n%s", ext.ArticleMD)
+	}
+
+	// Verify expanded lazy-load attributes.
+	for _, attr := range []string{"data-original-src", "data-lazy", "data-url", "data-echo"} {
+		htmlStr := `<html><body><img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" ` + attr + `="/img/` + attr + `.png"></body></html>`
+		pRes, pErr := PreprocessHTML(htmlStr, "https://blog.example.test/p/1")
+		if pErr != nil {
+			t.Fatalf("preprocess %s: %v", attr, pErr)
+		}
+		want := `src="https://blog.example.test/img/` + attr + `.png"`
+		if !strings.Contains(pRes.HTML, want) {
+			t.Fatalf("expected %s for %s, got %s", want, attr, pRes.HTML)
+		}
+	}
+
+	// M1: data-lazy="true" and non-URL data-url must not overwrite a valid src.
+	boolLazyHTML := `<html><body><img src="/real.png" data-lazy="true" data-url="bookmark"></body></html>`
+	pBool, err := PreprocessHTML(boolLazyHTML, "https://blog.example.test/p/1")
+	if err != nil {
+		t.Fatalf("preprocess bool lazy: %v", err)
+	}
+	if !strings.Contains(pBool.HTML, `src="https://blog.example.test/real.png"`) {
+		t.Fatalf("expected valid src preserved against boolean data-lazy/data-url, got %s", pBool.HTML)
+	}
+
+	// P1 #1: <picture> rescued <source srcset> must not be overwritten by placeholder img srcset/data-srcset.
+	picPlaceholderHTML := `<html><body><picture><source type="image/webp" srcset="/img/real-1200.webp 1200w"><img src="/img/placeholder.png" srcset="/img/placeholder.png 1x" data-srcset="/img/placeholder-2x.png 2x"></picture></body></html>`
+	pPic, err := PreprocessHTML(picPlaceholderHTML, "https://blog.example.test/p/pic")
+	if err != nil {
+		t.Fatalf("preprocess picture placeholder: %v", err)
+	}
+	if !strings.Contains(pPic.HTML, `src="https://blog.example.test/img/real-1200.webp"`) {
+		t.Fatalf("expected rescued <source> URL to survive step 2b, got %s", pPic.HTML)
+	}
+
+	// P2 #4: WHATWG srcset parsing keeps commas inside CDN transform paths intact (e.g. Substack).
+	substackSrcsetHTML := `<html><body><picture><source type="image/webp" srcset="https://substackcdn.com/image/fetch/w_424,c_limit,f_webp/https%3A%2F%2Fa.jpg 424w, https://substackcdn.com/image/fetch/w_1456,c_limit,f_webp/https%3A%2F%2Fa.jpg 1456w"><img src="data:image/gif;base64,R0lGODlhAQABAAAAACw="></picture></body></html>`
+	pSub, err := PreprocessHTML(substackSrcsetHTML, "https://notes.substack.com/p/demo")
+	if err != nil {
+		t.Fatalf("preprocess substack srcset: %v", err)
+	}
+	wantSubURL := `src="https://substackcdn.com/image/fetch/w_1456,c_limit,f_webp/https%3A%2F%2Fa.jpg"`
+	if !strings.Contains(pSub.HTML, wantSubURL) {
+		t.Fatalf("expected intact Substack 1456w URL, got %s", pSub.HTML)
+	}
+
+	// P3: JSON-LD symmetric backfill (BlogPosting before WebPage) and WebPage.mainEntity recursion.
+	ldSymDoc, err := goquery.NewDocumentFromReader(strings.NewReader(`<html><head><script type="application/ld+json">{"@graph":[{"@type":"BlogPosting","headline":"Article Title","datePublished":"2025-11-01T10:00:00Z"},{"@type":"WebPage","description":"Page Desc","author":"Page Author"}]}</script></head></html>`))
+	if err != nil {
+		t.Fatalf("parse json-ld symmetric doc: %v", err)
+	}
+	ldTitle, ldAuthor, ldDate, ldDesc := extractJSONLDMetadata(ldSymDoc)
+	if ldTitle != "Article Title" || ldDate != "2025-11-01T10:00:00Z" || ldAuthor != "Page Author" || ldDesc != "Page Desc" {
+		t.Fatalf("unexpected symmetric JSON-LD metadata: title=%q author=%q date=%q desc=%q", ldTitle, ldAuthor, ldDate, ldDesc)
+	}
+	ldNestedDoc, err := goquery.NewDocumentFromReader(strings.NewReader(`<html><head><script type="application/ld+json">{"@type":"WebPage","description":"Outer","mainEntity":{"@type":"TechArticle","headline":"Inner Tech","datePublished":"2025-12-01T00:00:00Z"}}</script></head></html>`))
+	if err != nil {
+		t.Fatalf("parse json-ld mainEntity doc: %v", err)
+	}
+	nTitle, _, nDate, nDesc := extractJSONLDMetadata(ldNestedDoc)
+	if nTitle != "Inner Tech" || nDate != "2025-12-01T00:00:00Z" || nDesc != "Outer" {
+		t.Fatalf("unexpected mainEntity JSON-LD metadata: title=%q date=%q desc=%q", nTitle, nDate, nDesc)
+	}
+
+	// M5: body .ln outside code containers must survive, while .ln inside code is stripped.
+	lnHTML := `<html><body><p class="ln">正文段落保留</p><pre><code><span class="ln">1</span>hello</code></pre></body></html>`
+	pLN, err := PreprocessHTML(lnHTML, "https://blog.example.test/p/2")
+	if err != nil {
+		t.Fatalf("preprocess ln scope: %v", err)
+	}
+	if !strings.Contains(pLN.HTML, "正文段落保留") {
+		t.Fatalf("body .ln paragraph was wrongly stripped: %s", pLN.HTML)
+	}
+	if strings.Contains(pLN.HTML, `<span class="ln">1</span>`) {
+		t.Fatalf("code .ln line number was not stripped: %s", pLN.HTML)
+	}
+
+	// M3: structured meta date beats loose extraSelectors text, and CSDN/lowercase English prefixes normalize.
+	metaDoc, err := goquery.NewDocumentFromReader(strings.NewReader(`<html><head><meta property="article:published_time" content="2025-03-01T12:00:00Z"></head><body><span class="time">2026-01-01</span></body></html>`))
+	if err != nil {
+		t.Fatalf("parse meta precedence doc: %v", err)
+	}
+	if got := extractDateFallback(metaDoc.Selection, "span.time"); got != "2025-03-01T12:00:00Z" {
+		t.Fatalf("expected meta article:published_time to beat extraSelector span.time, got %q", got)
+	}
+	if got := normalizeDate(stripDateLabelPrefix("于 2024-05-12 10:20:30 首次发布")); got != "2024-05-12T10:20:30Z" {
+		t.Fatalf("expected CSDN date normalized, got %q", got)
+	}
+	if got := normalizeDate(stripDateLabelPrefix("published on Feb 14, 2025")); got != "2025-02-14T00:00:00Z" {
+		t.Fatalf("expected case-insensitive English prefix normalized, got %q", got)
+	}
+
+	// Verify normalizeDate English, dot, and RFC1123 layouts.
+	dateCases := map[string]string{
+		"Jan 2, 2006":                "2006-01-02T00:00:00Z",
+		"January 5, 2026":            "2026-01-05T00:00:00Z",
+		"2 Jan 2024":                 "2024-01-02T00:00:00Z",
+		"2025.09.14 08:30":           "2025-09-14T08:30:00Z",
+		// Raw normalizeDate does not strip label prefixes.
+		"Published on Feb 14, 2025":  "",
+		"Mon, 01 Dec 2025 12:00:00 GMT": "2025-12-01T12:00:00Z",
+	}
+	for rawIn, want := range dateCases {
+		if got := normalizeDate(rawIn); got != want {
+			t.Errorf("normalizeDate(%q) = %q; want %q", rawIn, got, want)
+		}
+	}
+	if got := normalizeDate(stripDateLabelPrefix("Published on Feb 14, 2025")); got != "2025-02-14T00:00:00Z" {
+		t.Errorf("stripDateLabelPrefix+normalizeDate failed: got %q", got)
+	}
+
+	// Verify URL YYYY-MM-DD-slug extraction and invalid date rejection.
+	if got := extractDateFromURL("https://blog.example.test/posts/2024-05-12-go-tips.html"); got != "2024-05-12T00:00:00Z" {
+		t.Errorf("expected 2024-05-12T00:00:00Z, got %q", got)
+	}
+	if got := extractDateFromURL("https://blog.example.test/posts/2024-02-31-bad-date/"); got != "" {
+		t.Errorf("expected empty string for invalid dash date, got %q", got)
+	}
+	if got := extractDateFromURL("https://blog.example.test/2024/02/2024-02-31-bad.html"); got != "" {
+		t.Errorf("expected invalid dash date NOT to fall back to /YYYY/MM/, got %q", got)
+	}
+}
+
+func TestP0FrameworkFingerprintsAndFixtures(t *testing.T) {
+	fixtures := []struct {
+		file     string
+		url      string
+		wantName string
+		wantDrop string
+	}{
+		{"hexo_next_post.html", "https://next.example.test/post/1/", "Hexo NexT", "赞赏支持作者"},
+		{"ghost_post.html", "https://ghost.example.test/post/", "Ghost", "Subscribe to our weekly newsletter"},
+		{"substack_custom_domain.html", "https://notes.custom.test/p/hello", "Substack (自定义域名)", "Type your email to subscribe"},
+	}
+	for _, f := range fixtures {
+		t.Run(f.file, func(t *testing.T) {
+			raw, err := os.ReadFile(filepath.Join("..", "..", "testdata", f.file))
+			if err != nil {
+				t.Fatalf("read %s: %v", f.file, err)
+			}
+			doc, err := goquery.NewDocumentFromReader(strings.NewReader(string(raw)))
+			if err != nil {
+				t.Fatalf("parse %s: %v", f.file, err)
+			}
+			fw, ok := DetectFrameworkRule(doc)
+			if !ok || fw.Name != f.wantName {
+				t.Fatalf("DetectFrameworkRule(%s) = (%+v, %v); want %q", f.file, fw, ok, f.wantName)
+			}
+			pre, err := PreprocessHTML(string(raw), f.url)
+			if err != nil {
+				t.Fatalf("preprocess: %v", err)
+			}
+			ext, err := ExtractAndLocalize(context.Background(), pre, f.url, meta.SiteConfig{}, nil, nil, "YungeTest/1.0", nil)
+			if err != nil {
+				t.Fatalf("extract: %v", err)
+			}
+			if strings.Contains(ext.ArticleMD, f.wantDrop) {
+				t.Fatalf("expected noise %q removed in %s:\n%s", f.wantDrop, f.file, ext.ArticleMD)
+			}
+		})
+	}
+
+	inlineCases := []struct {
+		name string
+		html string
+		want string
+	}{
+		{"hugo blowfish", `<html><head><meta name="generator" content="Hugo 0.130"></head><body><div class="article-content prose"><p>hi</p></div></body></html>`, "Hugo Blowfish"},
+		{"hexo butterfly", `<html><head><meta name="generator" content="Hexo 7.0"></head><body><div id="article-container"><p>hi</p></div></body></html>`, "Hexo Butterfly"},
+		{"hexo fluid", `<html><head><meta name="generator" content="Hexo 7.0"></head><body><div class="markdown-body"><p>hi</p></div></body></html>`, "Hexo Fluid"},
+		{"medium custom", `<html><head><meta property="al:ios:app_name" content="Medium"></head><body><article><p>hi</p></article></body></html>`, "Medium (自定义域名)"},
+		{"wordpress", `<html><head><link rel="stylesheet" href="/wp-content/themes/x/style.css"></head><body><div class="entry-content"><p>hi</p></div></body></html>`, "WordPress"},
+		{"typecho", `<html><head><meta name="generator" content="Typecho 1.2"></head><body><div class="post-content"><p>hi</p></div></body></html>`, "Typecho"},
+		{"halo", `<html><head><meta name="generator" content="Halo 2.15"></head><body><div class="post-detail__content"><p>hi</p></div></body></html>`, "Halo"},
+		{"astro starlight", `<html><body><div class="sl-markdown-content"><p>hi</p></div></body></html>`, "Astro Starlight"},
+		{"vuepress", `<html><body><div class="theme-default-content"><p>hi</p></div></body></html>`, "VuePress"},
+		{"nextra", `<html><body><article class="nextra-content"><p>hi</p></article></body></html>`, "Nextra"},
+		{"gitbook", `<html><body><section class="normal markdown-section"><p>hi</p></section></body></html>`, "GitBook"},
+	}
+	for _, tc := range inlineCases {
+		t.Run(tc.name, func(t *testing.T) {
+			doc, err := goquery.NewDocumentFromReader(strings.NewReader(tc.html))
+			if err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			fw, ok := DetectFrameworkRule(doc)
+			if !ok || fw.Name != tc.want {
+				t.Fatalf("DetectFrameworkRule(%s) = (%+v, %v); want %q", tc.name, fw, ok, tc.want)
+			}
+		})
+	}
+}
+
+func TestP1CanonicalizeURLPlatformParams(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "wechat keeps identity and drops tracking",
+			raw:  "https://mp.weixin.qq.com/s?__biz=MzA=&mid=2650&idx=1&sn=abcd&chksm=xyz&scene=21&from=singlemessage&mpshare=1&isappinstalled=0&pass_ticket=secret",
+			want: "https://mp.weixin.qq.com/s?__biz=MzA%3D&idx=1&mid=2650&sn=abcd",
+		},
+		{
+			name: "wordpress preserves p param and strips global tracking",
+			raw:  "https://wp.example.test/?p=1234&utm_source=rss&fbclid=aaa&mc_cid=bbb",
+			want: "https://wp.example.test/?p=1234",
+		},
+		{
+			name: "zhihu strips share_code and utm_psn",
+			raw:  "https://zhuanlan.zhihu.com/p/123?share_code=abc&utm_psn=999&hb_pro=1",
+			want: "https://zhuanlan.zhihu.com/p/123",
+		},
+		{
+			name: "juejin strips from",
+			raw:  "https://juejin.cn/post/777?from=search",
+			want: "https://juejin.cn/post/777",
+		},
+		{
+			name: "csdn strips ops params",
+			raw:  "https://blog.csdn.net/u/article/details/1?ops_request_misc=x&request_id=y&biz_id=z",
+			want: "https://blog.csdn.net/u/article/details/1",
+		},
+		{
+			name: "substack strips newsletter referral params but keeps medium sk friend link",
+			raw:  "https://notes.substack.com/p/hello?r=abc&triedRedirect=true&source=copy_link",
+			want: "https://notes.substack.com/p/hello",
+		},
+		{
+			name: "medium keeps sk friend link token",
+			raw:  "https://medium.com/@author/post-1?source=rss&sk=friend-secret",
+			want: "https://medium.com/@author/post-1?sk=friend-secret",
+		},
+		{
+			name: "global preserves share_token access credential",
+			raw:  "https://docs.example.test/page?share_token=tok123&utm_source=x",
+			want: "https://docs.example.test/page?share_token=tok123",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, _, err := CanonicalizeURL(tc.raw)
+			if err != nil {
+				t.Fatalf("CanonicalizeURL error: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("CanonicalizeURL(%q)\n got: %q\nwant: %q", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestP2CommunityRulesWeChatScriptDateAndNoReferer(t *testing.T) {
+	// 1. WeChat var ct Unix timestamp fallback.
+	wxHTML := `<html><head><script>var ct = "1736908800";</script></head><body><h1 id="activity-name">微信日期测试</h1><div id="js_content"><p>公众号正文用于测试 var ct 脚本时间戳提取能力，当页面没有 #publish_time 文本时应当自动从内联 script 中提取发布时间并转换为 RFC3339。</p></div></body></html>`
+	preWX, err := PreprocessHTML(wxHTML, "https://mp.weixin.qq.com/s/test")
+	if err != nil {
+		t.Fatalf("preprocess wechat: %v", err)
+	}
+	extWX, err := ExtractAndLocalize(context.Background(), preWX, "https://mp.weixin.qq.com/s/test", meta.SiteConfig{}, nil, nil, "YungeTest/1.0", nil)
+	if err != nil {
+		t.Fatalf("extract wechat: %v", err)
+	}
+	if extWX.PublishedAt != "2025-01-15T02:40:00Z" {
+		t.Fatalf("expected WeChat ct timestamp 2025-01-15T02:40:00Z, got %q", extWX.PublishedAt)
+	}
+
+	// 2. New built-in community site rules and CaptureHint values.
+	ruleCases := []struct {
+		host     string
+		wantName string
+		wantHint string
+	}{
+		{"tech.meituan.com", "美团技术团队", "static"},
+		{"developer.aliyun.com", "阿里云开发者社区", "browser"},
+		{"cloud.tencent.com", "腾讯云开发者社区", "browser"},
+		{"my.oschina.net", "开源中国 (OSChina)", "static"},
+		{"blog.51cto.com", "51CTO 博客", "static"},
+		{"www.liaoxuefeng.com", "廖雪峰的官方网站", "static"},
+		{"docs.feishu.cn", "飞书文档", "extension"},
+		{"team.larkoffice.com", "飞书文档", "extension"},
+		{"dev.to", "DEV Community", "static"},
+		{"demo.hashnode.dev", "Hashnode", "static"},
+		{"zenn.dev", "Zenn", "static"},
+		{"qiita.com", "Qiita", "static"},
+	}
+	for _, tc := range ruleCases {
+		r, ok := DefaultSiteRule(tc.host)
+		if !ok || r.Name != tc.wantName || r.CaptureHint != tc.wantHint {
+			t.Errorf("DefaultSiteRule(%q) = (%+v, %v); want name=%q hint=%q", tc.host, r, ok, tc.wantName, tc.wantHint)
+		}
+	}
+
+	// 3. ShouldOmitImageReferer matches known hotlink-protected CDNs.
+	for _, u := range []string{
+		"https://mmbiz.qpic.cn/mmbiz_png/abc/0",
+		"https://mmbiz.qlogo.cn/mmbiz_png/abc/0",
+		"https://pic1.zhimg.com/v2-abc.jpg",
+		"https://img-blog.csdnimg.cn/test.png",
+		"https://i-blog.csdnimg.cn/test.png",
+		"https://upload-images.jianshu.io/upload_images/1.png",
+	} {
+		if !ShouldOmitImageReferer(u) {
+			t.Errorf("expected ShouldOmitImageReferer(%q) = true", u)
+		}
+	}
+	if ShouldOmitImageReferer("https://example.com/img.png") {
+		t.Errorf("expected ShouldOmitImageReferer(example.com) = false")
+	}
+
+	// 4. fetchImageWithRefererFallback omits Referer on first attempt for mmbiz.qpic.cn.
+	var seenRefs []string
+	var refMu sync.Mutex
+	rt := captureRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		refMu.Lock()
+		seenRefs = append(seenRefs, req.Header.Get("Referer"))
+		refMu.Unlock()
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"image/png"}},
+			Body:       io.NopCloser(bytes.NewReader(tinyPNG(t, 10, 20, 30))),
+		}, nil
+	})
+	client := &http.Client{Transport: rt}
+	if _, _, err := fetchImageWithRefererFallback(context.Background(), client, "https://mmbiz.qpic.cn/mmbiz_png/abc/0", "https://mp.weixin.qq.com/s/test", "YungeTest/1.0"); err != nil {
+		t.Fatalf("fetchImageWithRefererFallback mmbiz: %v", err)
+	}
+	if len(seenRefs) != 1 || seenRefs[0] != "" {
+		t.Fatalf("expected single request with empty Referer for mmbiz.qpic.cn, got %#v", seenRefs)
+	}
+
+	// 5. CaptureURL enriches quality-gate archiveDetail with CaptureHint advisory for WeChat.
+	wxThinRT := captureRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/html; charset=utf-8"}},
+			Body:       io.NopCloser(strings.NewReader(`<html><body><div id="js_content"><p>短</p></div></body></html>`)),
+		}, nil
+	})
+	tmp := t.TempDir()
+	vaultDir := filepath.Join(tmp, "vault")
+	metaDB, err := meta.Open(filepath.Join(tmp, "meta.sqlite"))
+	if err != nil {
+		t.Fatalf("open meta: %v", err)
+	}
+	defer func() { _ = metaDB.Close() }()
+	mediaStore := media.NewStore(vaultDir, metaDB, media.NewTranscoder("missing", "missing", nil), nil)
+	pipe := NewPipeline(vaultDir, metaDB, mediaStore, "", "YungeTest/1.0", nil)
+	pipe.SetHTTPClient(&http.Client{Transport: wxThinRT})
+	wxRes, err := pipe.CaptureURL(context.Background(), "https://mp.weixin.qq.com/s/thin", "manual", "wx-hint-test")
+	if err != nil {
+		t.Fatalf("CaptureURL wechat thin: %v", err)
+	}
+	if !strings.Contains(wxRes.Article.ArchiveDetail, "浏览器扩展剪藏") {
+		t.Fatalf("expected CaptureHint extension advisory in archiveDetail, got %q", wxRes.Article.ArchiveDetail)
+	}
+
+	// 6. Symmetric Referer retry: mmbiz.qpic.cn rejects empty Referer with 403 -> retries once WITH referer.
+	var retryRefs []string
+	var retryMu sync.Mutex
+	retryRT := captureRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		ref := req.Header.Get("Referer")
+		retryMu.Lock()
+		retryRefs = append(retryRefs, ref)
+		retryMu.Unlock()
+		if ref == "" {
+			return &http.Response{
+				StatusCode: http.StatusForbidden,
+				Header:     http.Header{"Content-Type": []string{"text/plain"}},
+				Body:       io.NopCloser(strings.NewReader("forbidden")),
+			}, nil
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"image/png"}},
+			Body:       io.NopCloser(bytes.NewReader(tinyPNG(t, 10, 20, 30))),
+		}, nil
+	})
+	retryClient := &http.Client{Transport: retryRT}
+	const wxReferer = "https://mp.weixin.qq.com/s/test"
+	if _, _, err := fetchImageWithRefererFallback(context.Background(), retryClient, "https://mmbiz.qpic.cn/mmbiz_png/abc/1", wxReferer, "YungeTest/1.0"); err != nil {
+		t.Fatalf("expected symmetric retry with referer to succeed: %v", err)
+	}
+	if len(retryRefs) != 2 || retryRefs[0] != "" || retryRefs[1] != wxReferer {
+		t.Fatalf("expected retryRefs=[%q %q], got %#v", "", wxReferer, retryRefs)
+	}
+
+	// 7. When caller referer is empty and first request returns 403, do not send a duplicate request.
+	var emptyRefs []string
+	var emptyMu sync.Mutex
+	emptyRT := captureRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		emptyMu.Lock()
+		emptyRefs = append(emptyRefs, req.Header.Get("Referer"))
+		emptyMu.Unlock()
+		return &http.Response{
+			StatusCode: http.StatusForbidden,
+			Header:     http.Header{"Content-Type": []string{"text/plain"}},
+			Body:       io.NopCloser(strings.NewReader("forbidden")),
+		}, nil
+	})
+	if _, _, err := fetchImageWithRefererFallback(context.Background(), &http.Client{Transport: emptyRT}, "https://mmbiz.qpic.cn/mmbiz_png/abc/2", "", "YungeTest/1.0"); err == nil {
+		t.Fatal("expected 403 error when referer is empty")
+	}
+	if len(emptyRefs) != 1 {
+		t.Fatalf("expected single request when firstRef == secondRef, got %#v", emptyRefs)
+	}
+
+	// 8. IngestClip (engine=extension) on thin WeChat page must NOT duplicate extension advisory.
+	clipRes, err := pipe.IngestClip(context.Background(), ClipIngestRequest{
+		URL:  "https://mp.weixin.qq.com/s/thin-clip",
+		HTML: `<html><body><div id="js_content"><p>短</p></div></body></html>`,
+	})
+	if err != nil {
+		t.Fatalf("IngestClip wechat thin: %v", err)
+	}
+	if strings.Contains(clipRes.Article.ArchiveDetail, "建议直接使用浏览器扩展剪藏") {
+		t.Fatalf("extension ingest must not suggest extension again: %q", clipRes.Article.ArchiveDetail)
+	}
+
+	// 9. Static CaptureURL on thin Juejin (CaptureHint=browser) includes dynamic rendering advisory.
+	juejinRT := captureRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/html; charset=utf-8"}},
+			Body:       io.NopCloser(strings.NewReader(`<html><body><div class="markdown-body"><p>短</p></div></body></html>`)),
+		}, nil
+	})
+	pipe.SetHTTPClient(&http.Client{Transport: juejinRT})
+	jjRes, err := pipe.CaptureURL(context.Background(), "https://juejin.cn/post/thin", "manual", "jj-hint-test")
+	if err != nil {
+		t.Fatalf("CaptureURL juejin thin: %v", err)
+	}
+	if !strings.Contains(jjRes.Article.ArchiveDetail, "动态渲染页面") {
+		t.Fatalf("expected browser CaptureHint advisory for juejin, got %q", jjRes.Article.ArchiveDetail)
+	}
+}
+
+type captureRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f captureRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
 }

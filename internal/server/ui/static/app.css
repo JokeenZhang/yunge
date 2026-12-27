@@ -128,6 +128,11 @@
   box-sizing: border-box;
 }
 
+/* Ensure HTML hidden attribute always overrides author display rules (e.g. .flash flex). */
+[hidden] {
+  display: none !important;
+}
+
 body {
   margin: 0;
   background: var(--bg);
@@ -5517,6 +5522,16 @@ body:has(.bulk-action-bar.open) .toast-container {
 .discover-incomplete-opt {
   display: flex;
   margin-bottom: var(--space-3);
+}
+
+.discover-hint-note {
+  margin-top: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--warn-border);
+  border-radius: var(--radius-sm);
+  background: var(--warn-soft);
+  color: var(--warn-fg);
+  font-size: var(--text-sm);
 }
 
 .prefix-row.is-hidden {

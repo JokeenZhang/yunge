@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="generator" content="Hugo 0.145.0">
+  <title>Hugo Chroma 与 JSON-LD 测试</title>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "WebSite",
+        "name": "示例博客"
+      },
+      {
+        "@type": "BlogPosting",
+        "headline": "Hugo Chroma 行号清洗与 JSON-LD 元数据",
+        "description": "验证 Hugo Stack 主题下 table.lntable 行号剥离、JSON-LD 日期与作者提取以及 picture source 选择。",
+        "datePublished": "2025-09-14T16:25:00+08:00",
+        "author": {"@type": "Person", "name": "张小明"}
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <article class="article-content">
+    <p>这是用于测试 Hugo Stack 主题指纹识别、JSON-LD 元数据解析、Chroma 表格代码块行号清洗以及 picture 标签图片降级逻辑的回归样例文章。我们希望最终提取到的 Markdown 正文与代码内容干净准确，不包含任何多余行号或版权尾巴。</p>
+    <div class="highlight"><div class="chroma"><table class="lntable"><tbody><tr>
+      <td class="lntd"><pre class="chroma"><code><span class="lnt">1</span>
+<span class="lnt">2</span>
+<span class="lnt">3</span></code></pre></td>
+      <td class="lntd"><pre class="chroma"><code class="language-go" data-lang="go"><span class="line"><span class="cl">package main</span></span>
+<span class="line"><span class="cl">func main() {</span></span>
+<span class="line"><span class="cl">    println("chroma ok")</span></span>
+<span class="line"><span class="cl">}</span></span></code></pre></td>
+    </tr></tbody></table></div></div>
+    <picture>
+      <source type="image/avif" srcset="/img/photo.avif 1x, /img/photo-2x.avif 2x">
+      <source type="image/webp" srcset="/img/photo-400.webp 400w, /img/photo-1200.webp 1200w">
+      <img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" alt="示意图">
+    </picture>
+    <div class="article-copyright">版权声明：转载请保留出处</div>
+    <p>为了通过质量门禁，这里补充一段说明文字，确认在去除版权声明和代码行号后，文章主体字数仍然完整且段落排版保持一致。</p>
+  </article>
+</body>
+</html>

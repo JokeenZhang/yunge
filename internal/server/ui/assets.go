@@ -161,16 +161,13 @@ func LoadSharedAssets(logger *slog.Logger) (*SharedAssets, error) {
 				return ""
 			}
 		},
-		"engineLabel": func(e string) string {
-			switch strings.ToLower(strings.TrimSpace(e)) {
-			case "static":
-				return "静态抓取"
-			case "browser":
-				return "浏览器渲染"
-			case "extension":
-				return "扩展剪藏"
+		"engineLabel": engineLabelText,
+		"captureHintLabel": func(h string) string {
+			switch strings.ToLower(strings.TrimSpace(h)) {
+			case "browser", "extension":
+				return engineLabelText(h)
 			default:
-				return e
+				return engineLabelText("static")
 			}
 		},
 		"ruleFieldLabel": func(f string) string {
@@ -417,6 +414,19 @@ var svgIconPaths = map[string]string{
 	"arrow-right":     `<path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>`,
 	"copy":            `<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>`,
 	"link":            `<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>`,
+}
+
+func engineLabelText(e string) string {
+	switch strings.ToLower(strings.TrimSpace(e)) {
+	case "static":
+		return "静态抓取"
+	case "browser":
+		return "浏览器渲染"
+	case "extension":
+		return "扩展剪藏"
+	default:
+		return e
+	}
 }
 
 func originLabelText(status string) string {

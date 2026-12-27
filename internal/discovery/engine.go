@@ -520,10 +520,16 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 			smBudget = 5 * time.Second
 		}
 		smCtx, cancelSM := context.WithTimeout(fetchCtx, smBudget)
-		sitemaps := e.findSitemapURLs(smCtx, baseOrigin, site.Config.SitemapURL)
+		explicitSMs, fallbackSMs := e.findSitemapURLs(smCtx, baseOrigin, site.Config.SitemapURL)
 		smVisited := make(map[string]bool)
-		for _, sm := range sitemaps {
+		for _, sm := range explicitSMs {
 			if smCtx.Err() != nil || activeCount >= maxDiscoveryURLs || len(smVisited) >= maxSitemapFetches {
+				break
+			}
+			e.walkSitemap(smCtx, sm, host, 0, smVisited, addCandidate)
+		}
+		for _, sm := range fallbackSMs {
+			if smCtx.Err() != nil || activeCount > 0 || activeCount >= maxDiscoveryURLs || len(smVisited) >= maxSitemapFetches {
 				break
 			}
 			e.walkSitemap(smCtx, sm, host, 0, smVisited, addCandidate)
@@ -584,7 +590,9 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 				baseOrigin + "/archive",
 				baseOrigin + "/blog/archives.html",
 				baseOrigin + "/blog/",
+				baseOrigin + "/posts/",
 				baseOrigin + "/posts",
+				baseOrigin + "/articles/",
 				baseOrigin + "/articles",
 			}
 			if entryErr == nil {
@@ -1158,18 +1166,24 @@ func extractGitHubBranch(rawURL string) string {
 	return ""
 }
 
-func (e *Engine) findSitemapURLs(ctx context.Context, baseOrigin, configured string) []string {
-	var list []string
+func (e *Engine) findSitemapURLs(ctx context.Context, baseOrigin, configured string) (explicit, fallbacks []string) {
 	seen := make(map[string]bool)
-	push := func(u string) {
+	base, _ := url.Parse(baseOrigin)
+	push := func(dst *[]string, u string) {
 		u = strings.TrimSpace(u)
-		if u != "" && !seen[u] {
+		if u == "" {
+			return
+		}
+		if ref, err := url.Parse(u); err == nil && !ref.IsAbs() && base != nil {
+			u = base.ResolveReference(ref).String()
+		}
+		if !seen[u] {
 			seen[u] = true
-			list = append(list, u)
+			*dst = append(*dst, u)
 		}
 	}
 	if configured != "" {
-		push(configured)
+		push(&explicit, configured)
 	}
 	if robotsBytes, _, err := e.fetchRaw(ctx, baseOrigin+"/robots.txt", 1<<20); err == nil {
 		scanner := bufio.NewScanner(bytes.NewReader(robotsBytes))
@@ -1177,13 +1191,20 @@ func (e *Engine) findSitemapURLs(ctx context.Context, baseOrigin, configured str
 			line := strings.TrimSpace(scanner.Text())
 			if strings.HasPrefix(strings.ToLower(line), "sitemap:") {
 				smURL := strings.TrimSpace(line[len("sitemap:"):])
-				push(smURL)
+				push(&explicit, smURL)
 			}
 		}
 	}
-	push(baseOrigin + "/sitemap.xml")
-	push(baseOrigin + "/sitemap_index.xml")
-	return list
+	for _, candidate := range []string{
+		baseOrigin + "/sitemap.xml",
+		baseOrigin + "/sitemap_index.xml",
+		baseOrigin + "/wp-sitemap.xml",
+		baseOrigin + "/baidusitemap.xml",
+		baseOrigin + "/sitemap-0.xml",
+	} {
+		push(&fallbacks, candidate)
+	}
+	return explicit, fallbacks
 }
 
 type sitemapIndexXML struct {
@@ -1500,10 +1521,13 @@ func findFeedURLs(pageHTML, pageURL, targetHost string) []string {
 			return
 		}
 		typ := strings.ToLower(s.AttrOr("type", ""))
-		if !strings.Contains(typ, "rss") && !strings.Contains(typ, "atom") {
+		href := strings.TrimSpace(s.AttrOr("href", ""))
+		title := strings.ToLower(s.AttrOr("title", ""))
+		isXMLFeed := strings.Contains(typ, "rss") || strings.Contains(typ, "atom")
+		isJSONFeed := strings.Contains(typ, "feed+json") || (strings.Contains(typ, "json") && (strings.Contains(strings.ToLower(href), "feed") || strings.Contains(title, "feed")))
+		if !isXMLFeed && !isJSONFeed {
 			return
 		}
-		href := strings.TrimSpace(s.AttrOr("href", ""))
 		if href == "" {
 			return
 		}
@@ -1541,10 +1565,13 @@ func findFaviconURL(pageHTML, pageURL string) string {
 	return ""
 }
 
-var archiveTitlePrefixRE = regexp.MustCompile(`(?i)^(归档|文章归档|全部文章|所有文章|文章|目录|专栏|博客|标签|分类|archives?|posts|articles|blog|all\s+posts|tags|categories)\s*[|\-–—·•:：/]\s*(.+)$`)
+var (
+	archiveTitlePrefixRE = regexp.MustCompile(`(?i)^(归档|文章归档|全部文章|所有文章|文章|目录|专栏|博客|标签|分类|archives?|posts|articles|blog|all\s+posts|tags|categories)\s*[|\-–—·•:：/]\s*(.+)$`)
+	archiveTitleSuffixRE = regexp.MustCompile(`(?i)^(.+?)\s*[|\-–—·•:：/]\s*(归档|文章归档|全部文章|所有文章|目录|archives?|all\s+posts)$`)
+)
 
 // extractSiteTitle prefers site-level metadata (og:site_name / application-name)
-// and strips common section prefixes such as "归档 | " when discovered from a non-root path.
+// and strips common section prefixes/suffixes such as "归档 | " or " - Archives" when discovered from a non-root path.
 func extractSiteTitle(pageHTML, entryURL string) string {
 	doc, err := goquery.NewDocumentFromReader(strings.NewReader(pageHTML))
 	if err != nil {
@@ -1567,6 +1594,11 @@ func extractSiteTitle(pageHTML, entryURL string) string {
 		if trimmedPath := strings.Trim(u.Path, "/"); trimmedPath != "" {
 			if m := archiveTitlePrefixRE.FindStringSubmatch(title); len(m) == 3 {
 				if stripped := strings.TrimSpace(m[2]); stripped != "" {
+					return stripped
+				}
+			}
+			if m := archiveTitleSuffixRE.FindStringSubmatch(title); len(m) == 3 {
+				if stripped := strings.TrimSpace(m[1]); stripped != "" {
 					return stripped
 				}
 			}
@@ -1731,12 +1763,13 @@ func (e *Engine) discoverEntryPageMeta(ctx context.Context, siteID, entryURL, ba
 }
 
 var (
-	pagePathRE           = regexp.MustCompile(`(?i)/(?:page|p)/\d+(?:/|$)`)
+	pagePathRE           = regexp.MustCompile(`(?i)(?:/(?:page|p)/\d+(?:/|$)|/index_\d+\.html?$|/page\d+\.html?$)`)
 	archiveIndexRE       = regexp.MustCompile(`(?i)(?:^/(?:blog|posts|articles)/?$|/blog/archives(?:\.html)?/?$|/archives?/?$|/blog/\d{4}/(?:\d{2}/)?(?:index\.html)?$|/archives/\d{4}/(?:\d{2}/)?$)`)
 	priorityArchiveIdxRE = regexp.MustCompile(`(?i)(?:^/blog/archives(?:\.html)?/?$|^/archives?/?$)`)
 	monthlyArchiveRE     = regexp.MustCompile(`(?i)^/\d{4}/\d{2}/?$`)
+	numericPageLabelRE   = regexp.MustCompile(`^[0-9]{1,4}$`)
 	pagerLabelWordRE     = regexp.MustCompile(`(?i)\b(?:older(?:\s+(?:posts?|entries|articles?))?|next(?:\s+page)?|prev(?:ious)?(?:\s+(?:posts?|entries|page))?)\b`)
-	pagerContainerSel    = ".pagination, .pager, .page-numbers, .nav-links, .nav-previous, .archive-nav, .module-archives"
+	pagerContainerSel    = `.pagination, .pager, .page-numbers, .page-navigator, .gh-pagination, .nav-links, .nav-previous, .archive-nav, .module-archives, nav[aria-label*="pagination" i], nav[aria-label*="分页"]`
 	categoryContainerSel = ".module-categories, .categories, .category-list, .widget_categories, .cat-item"
 	categoryArchiveRoots = map[string]bool{
 		"blog":       true,
@@ -1787,7 +1820,7 @@ func isPaginationOrArchiveLink(a *goquery.Selection, abs *url.URL) bool {
 	if hasClassToken(cls, "next") || hasClassToken(cls, "prev") || hasClassToken(cls, "page-numbers") {
 		return true
 	}
-	if a.ParentsFiltered(pagerContainerSel).Length() > 0 && monthlyArchiveRE.MatchString(abs.Path) {
+	if a.ParentsFiltered(pagerContainerSel).Length() > 0 && (monthlyArchiveRE.MatchString(abs.Path) || numericPageLabelRE.MatchString(strings.TrimSpace(a.Text()))) {
 		return true
 	}
 	if a.ParentsFiltered(categoryContainerSel).Length() > 0 && isCategoryArchivePath(abs) {
@@ -1829,7 +1862,7 @@ func isPurePaginationURL(abs *url.URL) bool {
 	}
 	q := abs.Query()
 	// Intentionally exclude "p" so WordPress post permalinks like /?p=1234 are kept as articles.
-	for _, key := range []string{"page", "paged"} {
+	for _, key := range []string{"page", "paged", "pageNo"} {
 		if val := strings.TrimSpace(q.Get(key)); val != "" {
 			allDigits := true
 			for _, r := range val {

@@ -21,6 +21,20 @@ func TestParseFeedRSSAndAtom(t *testing.T) {
 	if err != nil || title != "Atom Feed" || len(items) != 1 {
 		t.Fatalf("unexpected atom parse: title=%q items=%+v err=%v", title, items, err)
 	}
+
+	jsonFeed := `{"version":"https://jsonfeed.org/version/1.1","title":"JSON Blog","items":[{"url":"https://blog.test/json/1","title":"J1","date_published":"2026-01-10T08:00:00Z"},{"external_url":"https://blog.test/json/2","title":"J2","date_modified":"2026-01-11T09:00:00Z"}]}`
+	title, items, err = ParseFeed([]byte(jsonFeed))
+	if err != nil || title != "JSON Blog" || len(items) != 2 || items[0].URL != "https://blog.test/json/1" || items[1].URL != "https://blog.test/json/2" || items[1].Published != "2026-01-11T09:00:00Z" {
+		t.Fatalf("unexpected json feed parse: title=%q items=%+v err=%v", title, items, err)
+	}
+	// Arbitrary JSON objects with only a title must be rejected.
+	if _, _, err := ParseFeed([]byte(`{"title":"Not Found"}`)); err == nil {
+		t.Fatalf("expected non-feed JSON object to return error")
+	}
+	// JSON objects without jsonfeed version and without any valid item URL must be rejected.
+	if _, _, err := ParseFeed([]byte(`{"items":[{"id":1,"name":"not-a-feed"}]}`)); err == nil {
+		t.Fatalf("expected JSON without version or valid item URLs to return error")
+	}
 }
 
 func TestParseNetscapeBookmarksAndLinkding(t *testing.T) {

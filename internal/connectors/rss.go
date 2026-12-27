@@ -2,12 +2,13 @@ package connectors
 
 import (
 	"bytes"
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"strings"
 )
 
-// FeedItem represents a normalized entry from an RSS 2.0 or Atom feed.
+// FeedItem represents a normalized entry from an RSS 2.0, Atom, or JSON Feed.
 type FeedItem struct {
 	URL       string
 	Title     string
@@ -38,11 +39,52 @@ type atomDoc struct {
 	} `xml:"entry"`
 }
 
-// ParseFeed parses RSS 2.0 or Atom XML bytes into a normalized slice of FeedItem.
+type jsonFeedDoc struct {
+	Version string `json:"version"`
+	Title   string `json:"title"`
+	Items   []struct {
+		URL           string `json:"url"`
+		ExternalURL   string `json:"external_url"`
+		Title         string `json:"title"`
+		DatePublished string `json:"date_published"`
+		DateModified  string `json:"date_modified"`
+	} `json:"items"`
+}
+
+// ParseFeed parses RSS 2.0, Atom XML, or JSON Feed 1.0/1.1 bytes into a normalized slice of FeedItem.
 func ParseFeed(data []byte) (string, []FeedItem, error) {
-	trimmed := bytes.TrimSpace(data)
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF}))
 	if len(trimmed) == 0 {
 		return "", nil, fmt.Errorf("empty feed body")
+	}
+
+	if trimmed[0] == '{' {
+		var jf jsonFeedDoc
+		if err := json.Unmarshal(trimmed, &jf); err == nil {
+			items := make([]FeedItem, 0, len(jf.Items))
+			for _, it := range jf.Items {
+				link := strings.TrimSpace(it.URL)
+				if link == "" {
+					link = strings.TrimSpace(it.ExternalURL)
+				}
+				if link == "" {
+					continue
+				}
+				pub := strings.TrimSpace(it.DatePublished)
+				if pub == "" {
+					pub = strings.TrimSpace(it.DateModified)
+				}
+				items = append(items, FeedItem{
+					URL:       link,
+					Title:     strings.TrimSpace(it.Title),
+					Published: pub,
+				})
+			}
+			if strings.Contains(jf.Version, "jsonfeed.org/version/") || len(items) > 0 {
+				return strings.TrimSpace(jf.Title), items, nil
+			}
+		}
+		return "", nil, fmt.Errorf("unrecognized JSON feed format")
 	}
 
 	var rss rssDoc

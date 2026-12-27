@@ -3,6 +3,7 @@ package capture
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -125,13 +126,20 @@ func ExtractAndLocalize(
 	var result ExtractedArticle
 	contentHTML := ""
 
+	var matchedRule SiteRule
+	if parsedURL != nil {
+		if rule, ok := DefaultSiteRule(parsedURL.Hostname()); ok {
+			matchedRule = rule
+		}
+	}
 	selector := strings.TrimSpace(siteCfg.ContentSelector)
 	removeSelectors := append([]string{}, siteCfg.RemoveSelectors...)
-	if selector == "" && parsedURL != nil {
-		if rule, ok := DefaultSiteRule(parsedURL.Hostname()); ok {
-			selector = rule.ContentSelector
-			removeSelectors = append(removeSelectors, rule.RemoveSelectors...)
+	if selector == "" {
+		if matchedRule.ContentSelector != "" {
+			selector = matchedRule.ContentSelector
+			removeSelectors = append(removeSelectors, matchedRule.RemoveSelectors...)
 		} else if fw, ok := DetectFrameworkRule(doc); ok {
+			matchedRule = fw
 			selector = fw.ContentSelector
 			removeSelectors = append(removeSelectors, fw.RemoveSelectors...)
 		}
@@ -157,7 +165,7 @@ func ExtractAndLocalize(
 			result.Title = extractTitleFallback(doc.Selection)
 			result.Author = extractAuthorFallback(doc.Selection)
 			result.Excerpt = extractExcerptFallback(doc.Selection)
-			result.PublishedAt = extractDateFallback(doc.Selection)
+			result.PublishedAt = extractDateFallback(doc.Selection, matchedRule.DateSelectors...)
 		} else {
 			logger.Warn("configured content_selector matched no element, falling back to trafilatura",
 				"url", logging.RedactURL(finalURL),
@@ -204,19 +212,37 @@ func ExtractAndLocalize(
 		}
 	}
 
+	ldTitle, ldAuthor, ldPublishedAt, ldExcerpt := extractJSONLDMetadata(doc)
 	if result.Title == "" {
 		result.Title = extractTitleFallback(doc.Selection)
+	}
+	if result.Title == "" {
+		result.Title = ldTitle
 	}
 	if result.Author == "" {
 		result.Author = extractAuthorFallback(doc.Selection)
 	}
+	if result.Author == "" {
+		result.Author = ldAuthor
+	}
+	if result.Excerpt == "" {
+		result.Excerpt = ldExcerpt
+	}
 	if result.PublishedAt == "" {
-		result.PublishedAt = extractDateFallback(doc.Selection)
+		result.PublishedAt = extractDateFallback(doc.Selection, matchedRule.DateSelectors...)
 	} else if strings.HasSuffix(result.PublishedAt, "T00:00:00Z") {
-		// Upgrade date-only guesses from trafilatura when <time datetime> carries exact time.
-		if fb := extractDateFallback(doc.Selection); fb != "" && !strings.HasSuffix(fb, "T00:00:00Z") && len(fb) >= 10 && fb[:10] == result.PublishedAt[:10] {
+		// Upgrade date-only guesses when meta/<time>/JSON-LD carries an exact timestamp on the same date.
+		if fb := extractDateFallback(doc.Selection, matchedRule.DateSelectors...); fb != "" && !strings.HasSuffix(fb, "T00:00:00Z") && len(fb) >= 10 && fb[:10] == result.PublishedAt[:10] {
 			result.PublishedAt = fb
+		} else if ldPublishedAt != "" && !strings.HasSuffix(ldPublishedAt, "T00:00:00Z") && len(ldPublishedAt) >= 10 && ldPublishedAt[:10] == result.PublishedAt[:10] {
+			result.PublishedAt = ldPublishedAt
 		}
+	}
+	if result.PublishedAt == "" {
+		result.PublishedAt = ldPublishedAt
+	}
+	if result.PublishedAt == "" && parsedURL != nil {
+		result.PublishedAt = extractWeChatScriptDate(doc, parsedURL.Hostname())
 	}
 	if result.PublishedAt == "" {
 		result.PublishedAt = extractDateWithHTMLDate(doc, true)
@@ -541,13 +567,17 @@ func isStandaloneBlockCode(sel *goquery.Selection) bool {
 }
 
 func fetchImageWithRefererFallback(ctx context.Context, client *http.Client, imgURL, referer, userAgent string) ([]byte, string, error) {
-	data, ct, status, _, err := fetchBytes(ctx, client, imgURL, referer, userAgent, security.MaxImageBytes)
+	firstRef, secondRef := referer, ""
+	if ShouldOmitImageReferer(imgURL) {
+		firstRef, secondRef = "", referer
+	}
+	data, ct, status, _, err := fetchBytes(ctx, client, imgURL, firstRef, userAgent, security.MaxImageBytes)
 	if err == nil {
 		return data, ct, nil
 	}
-	// Retry once without Referer when hotlink protection returns 401/403.
-	if status == http.StatusForbidden || status == http.StatusUnauthorized {
-		data2, ct2, _, _, err2 := fetchBytes(ctx, client, imgURL, "", userAgent, security.MaxImageBytes)
+	// Retry once with the alternate Referer strategy when hotlink protection returns 401/403.
+	if (status == http.StatusForbidden || status == http.StatusUnauthorized) && firstRef != secondRef {
+		data2, ct2, _, _, err2 := fetchBytes(ctx, client, imgURL, secondRef, userAgent, security.MaxImageBytes)
 		if err2 == nil {
 			return data2, ct2, nil
 		}
@@ -655,9 +685,219 @@ func extractDateWithHTMLDate(doc *goquery.Document, skipExtensive bool) string {
 	return res.DateTime.UTC().Format(time.RFC3339)
 }
 
+const maxJSONLDScripts = 16
+
+type jsonLDMeta struct {
+	priority    int
+	title       string
+	author      string
+	publishedAt string
+	excerpt     string
+}
+
+func extractJSONLDMetadata(doc *goquery.Document) (title, author, publishedAt, excerpt string) {
+	if doc == nil {
+		return "", "", "", ""
+	}
+	var best jsonLDMeta
+	var visit func(v any, depth int)
+	visit = func(v any, depth int) {
+		if depth > 8 || v == nil {
+			return
+		}
+		switch node := v.(type) {
+		case []any:
+			for _, item := range node {
+				visit(item, depth+1)
+			}
+		case map[string]any:
+			if graph, ok := node["@graph"]; ok {
+				visit(graph, depth+1)
+			}
+			if mainEntity, ok := node["mainEntity"]; ok {
+				visit(mainEntity, depth+1)
+			}
+			prio := jsonLDTypePriority(node["@type"])
+			if prio == 0 {
+				return
+			}
+			cand := jsonLDMeta{
+				priority: prio,
+				title:    firstNonEmptyString(stringVal(node["headline"]), stringVal(node["name"])),
+				author:   extractJSONLDAuthor(node["author"]),
+				excerpt:  stringVal(node["description"]),
+			}
+			if rawDate := firstNonEmptyString(stringVal(node["datePublished"]), stringVal(node["dateCreated"])); rawDate != "" {
+				cand.publishedAt = normalizeDate(rawDate)
+			}
+			if best.priority == 0 || cand.priority > best.priority {
+				if cand.title == "" {
+					cand.title = best.title
+				}
+				if cand.author == "" {
+					cand.author = best.author
+				}
+				if cand.publishedAt == "" {
+					cand.publishedAt = best.publishedAt
+				}
+				if cand.excerpt == "" {
+					cand.excerpt = best.excerpt
+				}
+				best = cand
+			} else {
+				// Symmetrically fill missing fields from equal- or lower-priority nodes (e.g. WebPage).
+				if best.title == "" {
+					best.title = cand.title
+				}
+				if best.author == "" {
+					best.author = cand.author
+				}
+				if best.publishedAt == "" {
+					best.publishedAt = cand.publishedAt
+				}
+				if best.excerpt == "" {
+					best.excerpt = cand.excerpt
+				}
+			}
+		}
+	}
+
+	scripts := doc.Find(`script[type^="application/ld+json" i]`)
+	scripts.EachWithBreak(func(i int, s *goquery.Selection) bool {
+		if i >= maxJSONLDScripts {
+			return false
+		}
+		raw := strings.TrimSpace(s.Text())
+		if raw == "" {
+			return true
+		}
+		var parsed any
+		if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+			return true
+		}
+		visit(parsed, 0)
+		return true
+	})
+	return best.title, best.author, best.publishedAt, best.excerpt
+}
+
+func jsonLDTypePriority(raw any) int {
+	check := func(s string) int {
+		s = strings.ToLower(strings.TrimSpace(s))
+		if idx := strings.LastIndex(s, "/"); idx >= 0 {
+			s = s[idx+1:]
+		}
+		switch s {
+		case "blogposting", "techarticle", "newsarticle", "article", "report":
+			return 2
+		case "webpage":
+			return 1
+		default:
+			return 0
+		}
+	}
+	switch t := raw.(type) {
+	case string:
+		return check(t)
+	case []any:
+		maxP := 0
+		for _, item := range t {
+			if s, ok := item.(string); ok {
+				if p := check(s); p > maxP {
+					maxP = p
+				}
+			}
+		}
+		return maxP
+	default:
+		return 0
+	}
+}
+
+func extractJSONLDAuthor(raw any) string {
+	var names []string
+	var add func(v any)
+	add = func(v any) {
+		switch a := v.(type) {
+		case string:
+			if s := strings.TrimSpace(a); s != "" {
+				names = append(names, s)
+			}
+		case map[string]any:
+			if s := stringVal(a["name"]); s != "" {
+				names = append(names, s)
+			}
+		case []any:
+			for _, item := range a {
+				add(item)
+			}
+		}
+	}
+	add(raw)
+	return strings.Join(names, ", ")
+}
+
+func stringVal(v any) string {
+	s, ok := v.(string)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(s)
+}
+
+func firstNonEmptyString(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
 var (
-	urlYMDRE = regexp.MustCompile(`/(199\d|20\d{2})/(0[1-9]|1[0-2])/(0[1-9]|[12]\d|3[01])(?:/|$)`)
-	urlYMRE  = regexp.MustCompile(`/(199\d|20\d{2})/(0[1-9]|1[0-2])/[^/]+`)
+	wechatCTRE          = regexp.MustCompile(`(?m)\b(?:var\s+)?ct\s*=\s*["']?(\d{10})["']?`)
+	wechatPublishTimeRE = regexp.MustCompile(`(?m)\bpublish_time\s*=\s*["']?(\d{4}-\d{2}-\d{2})["']?`)
+)
+
+func extractWeChatScriptDate(doc *goquery.Document, host string) string {
+	if doc == nil || !strings.EqualFold(strings.TrimSpace(host), "mp.weixin.qq.com") {
+		return ""
+	}
+	maxYear := time.Now().UTC().Year() + 1
+	found := ""
+	doc.Find("script").EachWithBreak(func(_ int, s *goquery.Selection) bool {
+		if s.AttrOr("src", "") != "" {
+			return true
+		}
+		body := s.Text()
+		if body == "" {
+			return true
+		}
+		if m := wechatCTRE.FindStringSubmatch(body); len(m) == 2 {
+			if sec, err := strconv.ParseInt(m[1], 10, 64); err == nil {
+				t := time.Unix(sec, 0).UTC()
+				if t.Year() >= 2012 && t.Year() <= maxYear {
+					found = t.Format(time.RFC3339)
+					return false
+				}
+			}
+		}
+		if found == "" {
+			if m := wechatPublishTimeRE.FindStringSubmatch(body); len(m) == 2 {
+				if norm := normalizeDate(m[1]); norm != "" {
+					found = norm
+				}
+			}
+		}
+		return true
+	})
+	return found
+}
+
+var (
+	urlYMDRE     = regexp.MustCompile(`/(199\d|20\d{2})/(0[1-9]|1[0-2])/(0[1-9]|[12]\d|3[01])(?:/|$)`)
+	urlDashYMDRE = regexp.MustCompile(`/(?:[^/]+/)*(199\d|20\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])(?:[-/_.]|$)`)
+	urlYMRE      = regexp.MustCompile(`/(199\d|20\d{2})/(0[1-9]|1[0-2])/[^/]+`)
 )
 
 func extractDateFromURL(rawURL string) string {
@@ -666,18 +906,25 @@ func extractDateFromURL(rawURL string) string {
 		return ""
 	}
 	maxYear := time.Now().UTC().Year() + 1
-	if m := urlYMDRE.FindStringSubmatch(u.Path); len(m) == 4 {
-		y, _ := strconv.Atoi(m[1])
-		mo, _ := strconv.Atoi(m[2])
-		d, _ := strconv.Atoi(m[3])
+	validateYMD := func(ys, ms, ds string) string {
+		y, _ := strconv.Atoi(ys)
+		mo, _ := strconv.Atoi(ms)
+		d, _ := strconv.Atoi(ds)
 		if y >= 1995 && y <= maxYear {
 			t := time.Date(y, time.Month(mo), d, 0, 0, 0, 0, time.UTC)
 			if t.Year() == y && int(t.Month()) == mo && t.Day() == d {
 				return t.Format(time.RFC3339)
 			}
 		}
-		// Reject invalid Y/M/D dates (e.g. /2024/02/31/) instead of falling back to /YYYY/MM/.
 		return ""
+	}
+	if m := urlYMDRE.FindStringSubmatch(u.Path); len(m) == 4 {
+		// Reject invalid Y/M/D dates (e.g. /2024/02/31/) instead of falling back to /YYYY/MM/.
+		return validateYMD(m[1], m[2], m[3])
+	}
+	if m := urlDashYMDRE.FindStringSubmatch(u.Path); len(m) == 4 {
+		// Reject invalid YYYY-MM-DD dates (e.g. /posts/2024-02-31-foo) without falling back to /YYYY/MM/.
+		return validateYMD(m[1], m[2], m[3])
 	}
 	if m := urlYMRE.FindStringSubmatch(u.Path); len(m) == 3 {
 		y, _ := strconv.Atoi(m[1])
@@ -715,7 +962,8 @@ func extractLabeledChineseDate(doc *goquery.Selection) string {
 	return found
 }
 
-func extractDateFallback(doc *goquery.Selection) string {
+func extractDateFallback(doc *goquery.Selection, extraSelectors ...string) string {
+	// Structured meta tags and semantic datetime attributes take precedence over loose text selectors.
 	for _, sel := range []string{
 		`meta[property="article:published_time"]`,
 		`meta[name="pubdate"]`,
@@ -747,11 +995,37 @@ func extractDateFallback(doc *goquery.Selection) string {
 			}
 		}
 	}
+	for _, sel := range extraSelectors {
+		sel = strings.TrimSpace(sel)
+		if sel == "" {
+			continue
+		}
+		el := doc.Find(sel).First()
+		if el.Length() == 0 {
+			continue
+		}
+		for _, attr := range []string{"datetime", "content", "title"} {
+			if v := strings.TrimSpace(el.AttrOr(attr, "")); v != "" {
+				if norm := normalizeDate(v); norm != "" {
+					return norm
+				}
+			}
+		}
+		if raw := strings.TrimSpace(el.Text()); raw != "" {
+			if norm := normalizeDate(stripDateLabelPrefix(raw)); norm != "" {
+				return norm
+			}
+		}
+	}
 	for _, sel := range []string{
 		"abbr.published",
 		"time.published",
 		".asset-meta .published",
 		".entry-date",
+		"#post-date",
+		".ContentItem-time",
+		".post-date",
+		".article-time",
 	} {
 		if raw := strings.TrimSpace(doc.Find(sel).First().Text()); raw != "" {
 			if norm := normalizeDate(stripDateLabelPrefix(raw)); norm != "" {
@@ -764,9 +1038,32 @@ func extractDateFallback(doc *goquery.Selection) string {
 
 func stripDateLabelPrefix(raw string) string {
 	s := strings.TrimSpace(raw)
-	for _, prefix := range []string{"日期：", "日期:", "发布于：", "发布于:", "发布于", "发布时间：", "发布时间:"} {
+	for _, prefix := range []string{
+		"日期：", "日期:",
+		"发布于：", "发布于:", "发布于",
+		"发表于：", "发表于:", "发表于",
+		"编辑于 ", "编辑于",
+		"更新于：", "更新于:",
+		"发布时间：", "发布时间:",
+		"已于 ", "已于",
+		"于 ", "于",
+	} {
 		if strings.HasPrefix(s, prefix) {
-			return strings.TrimSpace(strings.TrimPrefix(s, prefix))
+			s = strings.TrimSpace(strings.TrimPrefix(s, prefix))
+			break
+		}
+	}
+	lower := strings.ToLower(s)
+	for _, prefix := range []string{"published on ", "posted on "} {
+		if strings.HasPrefix(lower, prefix) {
+			s = strings.TrimSpace(s[len(prefix):])
+			break
+		}
+	}
+	for _, suffix := range []string{"首次发布", "发布", "修改", "更新"} {
+		if strings.HasSuffix(s, suffix) {
+			s = strings.TrimSpace(strings.TrimSuffix(s, suffix))
+			break
 		}
 	}
 	return s
@@ -777,6 +1074,11 @@ func normalizeDate(raw string) string {
 	layouts := []string{
 		time.RFC3339Nano,
 		time.RFC3339,
+		time.RFC1123Z,
+		time.RFC1123,
+		time.RFC822Z,
+		time.RFC822,
+		"2006-01-02T15:04:05",
 		"2006-01-02T15:04Z07:00",
 		"2006-01-02T15:04",
 		"2006-01-02 15:04:05",
@@ -785,11 +1087,20 @@ func normalizeDate(raw string) string {
 		"2006/01/02 15:04:05",
 		"2006/01/02 15:04",
 		"2006/01/02",
+		"2006.01.02 15:04:05",
+		"2006.01.02 15:04",
+		"2006.01.02",
 		"2006-1-2",
 		"2006/1/2",
 		"2006年1月2日 15:04:05",
 		"2006年1月2日 15:04",
 		"2006年1月2日",
+		"Jan 2, 2006 15:04",
+		"January 2, 2006 15:04",
+		"Jan 2, 2006",
+		"January 2, 2006",
+		"2 Jan 2006",
+		"2 January 2006",
 	}
 	maxYear := time.Now().UTC().Year() + 1
 	for _, l := range layouts {

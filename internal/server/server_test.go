@@ -1621,8 +1621,8 @@ func TestGlobalSearchAPIAndUI(t *testing.T) {
 	artUIReq.AddCookie(cookie)
 	artUIRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(artUIRec, artUIReq)
-	if artUIRec.Code != http.StatusOK || !strings.Contains(artUIRec.Body.String(), `href="/sites/`+art.SitePublicID()+`"`) || !strings.Contains(artUIRec.Body.String(), `>作者：Ferris</a>`) {
-		t.Fatalf("article page missing clickable site/author link: status=%d", artUIRec.Code)
+	if artUIRec.Code != http.StatusOK || !strings.Contains(artUIRec.Body.String(), `href="/sites/`+art.SitePublicID()+`"`) || strings.Contains(artUIRec.Body.String(), `作者：Ferris`) {
+		t.Fatalf("article page unexpected site/author rendering: status=%d", artUIRec.Code)
 	}
 }
 
@@ -2908,7 +2908,7 @@ func TestUIFeedbackPolishContracts(t *testing.T) {
 		t.Fatalf("GET article failed: %d", recArt.Code)
 	}
 	artHTML := recArt.Body.String()
-	for _, forbidden := range []string{`id="reading-progress"`, `reader-title-link`, `reader-title-ext`, `↗`, `原站可访问`} {
+	for _, forbidden := range []string{`id="reading-progress"`, `reader-title-link`, `reader-title-ext`, `↗`, `原站可访问`, `作者：宝玉`} {
 		if strings.Contains(artHTML, forbidden) {
 			t.Errorf("article page must not contain %q", forbidden)
 		}
@@ -2917,7 +2917,7 @@ func TestUIFeedbackPolishContracts(t *testing.T) {
 		`id="reader-topbar-context"`,
 		`href="/sites/` + site.PublicID() + `"`,
 		`>宝玉的分享</a>`,
-		`>作者：宝玉</a>`,
+		`id="localize-result-banner" class="flash localize-result-banner" role="status" aria-live="polite" data-flash-managed="1" hidden`,
 		`data-tooltip="统一 Markdown 排版`,
 		`data-tooltip="在隔离沙盒中保留清洗后的原始 HTML`,
 		`data-tooltip="部分缺图：` + detail + `"`,
@@ -2926,6 +2926,18 @@ func TestUIFeedbackPolishContracts(t *testing.T) {
 		if !strings.Contains(artHTML, required) {
 			t.Errorf("article page missing expected snippet %q", required)
 		}
+	}
+
+	// Verify static CSS/JS guards for managed flash banners and HTML hidden attribute.
+	recCSS := httptest.NewRecorder()
+	h.ServeHTTP(recCSS, httptest.NewRequest(http.MethodGet, "/static/app.css", nil))
+	if recCSS.Code != http.StatusOK || !strings.Contains(recCSS.Body.String(), "[hidden]") || !strings.Contains(recCSS.Body.String(), "display: none !important;") {
+		t.Errorf("app.css missing [hidden] { display: none !important; } rule")
+	}
+	recJS := httptest.NewRecorder()
+	h.ServeHTTP(recJS, httptest.NewRequest(http.MethodGet, "/static/app.js", nil))
+	if recJS.Code != http.StatusOK || !strings.Contains(recJS.Body.String(), `.flash:not([data-flash-managed])`) {
+		t.Errorf("app.js setupFlashDismiss must skip data-flash-managed banners")
 	}
 
 	// 2. List page checks (#10, #11).
@@ -3507,5 +3519,63 @@ func TestReaderListPaginationFTSAndRecentActivityContexts(t *testing.T) {
 		if len(newerResp.Items) != 1 || newerResp.Items[0].ID != "rp4" || !newerResp.HasPrev {
 			t.Fatalf("unexpected newer (%s) resp: %+v", listCtx, newerResp)
 		}
+	}
+}
+
+func TestP2DiscoverCaptureHintLabelsAndPrefillAdvisory(t *testing.T) {
+	srv, _, _, _ := newTestServer(t, "")
+	h := srv.Handler()
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/discover?url="+url.QueryEscape("https://mp.weixin.qq.com/s/demo"), nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /discover failed: status=%d", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		"<th>推荐方式</th>",
+		"discover-hint-note",
+		"微信公众号 (WeChat)",
+		"扩展剪藏",
+		"浏览器渲染",
+		"静态抓取",
+		"美团技术团队",
+		"DEV Community",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("/discover missing expected text %q", want)
+		}
+	}
+	// Ensure no raw English CaptureHint enum leaks inside the rules table badges.
+	for _, forbidden := range []string{">extension</span>", ">browser</span>", ">static</span>"} {
+		if strings.Contains(body, forbidden) {
+			t.Errorf("/discover leaked raw English CaptureHint enum %q", forbidden)
+		}
+	}
+
+	// browser hint prefill shows browser advisory (not extension advisory).
+	recBrowser := httptest.NewRecorder()
+	h.ServeHTTP(recBrowser, httptest.NewRequest(http.MethodGet, "/discover?url="+url.QueryEscape("https://juejin.cn/post/1"), nil))
+	if recBrowser.Code != http.StatusOK {
+		t.Fatalf("GET /discover juejin failed: status=%d", recBrowser.Code)
+	}
+	browserBody := recBrowser.Body.String()
+	for _, want := range []string{"discover-hint-note", "浏览器渲染", "动态渲染页面"} {
+		if !strings.Contains(browserBody, want) {
+			t.Errorf("/discover juejin missing %q", want)
+		}
+	}
+	if strings.Contains(browserBody, "该平台通常需要登录态或存在强校验") {
+		t.Errorf("/discover juejin must not show extension-only advisory")
+	}
+
+	// static hint prefill must not render discover-hint-note.
+	recStatic := httptest.NewRecorder()
+	h.ServeHTTP(recStatic, httptest.NewRequest(http.MethodGet, "/discover?url="+url.QueryEscape("https://dev.to/user/post"), nil))
+	if recStatic.Code != http.StatusOK {
+		t.Fatalf("GET /discover dev.to failed: status=%d", recStatic.Code)
+	}
+	if strings.Contains(recStatic.Body.String(), `class="discover-hint-note"`) {
+		t.Errorf("/discover dev.to (static) must not render discover-hint-note")
 	}
 }

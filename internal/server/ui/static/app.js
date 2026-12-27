@@ -936,7 +936,7 @@
   }
 
   function setupFlashDismiss() {
-    document.querySelectorAll(".flash").forEach(function (box) {
+    document.querySelectorAll(".flash:not([data-flash-managed])").forEach(function (box) {
       var closeBtn = document.createElement("button");
       closeBtn.type = "button";
       closeBtn.className = "flash-close";
