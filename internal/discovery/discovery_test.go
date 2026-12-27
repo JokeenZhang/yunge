@@ -24,23 +24,57 @@ import (
 	"github.com/yunge-org/yunge/internal/vault"
 )
 
+type hostRewriteRoundTripper struct {
+	base       http.RoundTripper
+	publicHost string
+	targetURL  *url.URL
+}
+
+func (rt hostRewriteRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if strings.EqualFold(req.URL.Hostname(), rt.publicHost) {
+		cloned := req.Clone(req.Context())
+		u := *req.URL
+		u.Scheme = rt.targetURL.Scheme
+		u.Host = rt.targetURL.Host
+		cloned.URL = &u
+		cloned.Host = rt.targetURL.Host
+		return rt.base.RoundTrip(cloned)
+	}
+	return rt.base.RoundTrip(req)
+}
+
+func newMappedTestClient(srv *httptest.Server, publicHost string) *http.Client {
+	target, _ := url.Parse(srv.URL)
+	base := srv.Client().Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return &http.Client{
+		Transport: hostRewriteRoundTripper{
+			base:       base,
+			publicHost: publicHost,
+			targetURL:  target,
+		},
+	}
+}
+
 func TestDiscoverSitemapGzipAndCommit(t *testing.T) {
 	var gzBuf bytes.Buffer
 	gw := gzip.NewWriter(&gzBuf)
 	_, _ = gw.Write([]byte(`<?xml version="1.0"?><urlset><url><loc>URL_PLACEHOLDER/posts/one</loc><lastmod>2025-11-01</lastmod></url><url><loc>URL_PLACEHOLDER/posts/two</loc></url><url><loc>URL_PLACEHOLDER/tags/go</loc></url></urlset>`))
 	_ = gw.Close()
 
-	var srvURL string
+	const pubOrigin = "https://sample.example.test"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/robots.txt":
-			_, _ = w.Write([]byte("Sitemap: " + srvURL + "/sitemap_index.xml\n"))
+			_, _ = w.Write([]byte("Sitemap: " + pubOrigin + "/sitemap_index.xml\n"))
 		case "/sitemap_index.xml":
-			_, _ = w.Write([]byte(`<?xml version="1.0"?><sitemapindex><sitemap><loc>` + srvURL + `/sitemap-posts.xml.gz</loc></sitemap></sitemapindex>`))
+			_, _ = w.Write([]byte(`<?xml version="1.0"?><sitemapindex><sitemap><loc>` + pubOrigin + `/sitemap-posts.xml.gz</loc></sitemap></sitemapindex>`))
 		case "/sitemap-posts.xml.gz":
 			var b bytes.Buffer
 			g := gzip.NewWriter(&b)
-			_, _ = g.Write([]byte(`<?xml version="1.0"?><urlset><url><loc>` + srvURL + `/posts/one</loc><lastmod>2025-11-01</lastmod></url><url><loc>` + srvURL + `/posts/two</loc></url><url><loc>` + srvURL + `/tags/go</loc></url></urlset>`))
+			_, _ = g.Write([]byte(`<?xml version="1.0"?><urlset><url><loc>` + pubOrigin + `/posts/one</loc><lastmod>2025-11-01</lastmod></url><url><loc>` + pubOrigin + `/posts/two</loc></url><url><loc>` + pubOrigin + `/tags/go</loc></url></urlset>`))
 			_ = g.Close()
 			w.Header().Set("Content-Type", "application/gzip")
 			_, _ = w.Write(b.Bytes())
@@ -48,13 +82,12 @@ func TestDiscoverSitemapGzipAndCommit(t *testing.T) {
 			w.Header().Set("Content-Type", "text/html")
 			_, _ = w.Write([]byte(`<html><head><title>Sample Blog</title><link rel="alternate" type="application/rss+xml" href="/feed.xml"></head><body>hello</body></html>`))
 		case "/feed.xml":
-			_, _ = w.Write([]byte(`<?xml version="1.0"?><rss version="2.0"><channel><title>Sample</title><item><link>` + srvURL + `/posts/three</link></item></channel></rss>`))
+			_, _ = w.Write([]byte(`<?xml version="1.0"?><rss version="2.0"><channel><title>Sample</title><item><link>` + pubOrigin + `/posts/three</link></item></channel></rss>`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
 	defer srv.Close()
-	srvURL = srv.URL
 
 	dir := t.TempDir()
 	metaDB, err := meta.Open(filepath.Join(dir, "meta.sqlite"))
@@ -64,9 +97,9 @@ func TestDiscoverSitemapGzipAndCommit(t *testing.T) {
 	defer func() { _ = metaDB.Close() }()
 	sched := queue.NewScheduler(metaDB)
 	eng := NewEngine(metaDB, nil, sched, filepath.Join(dir, "vault"), "YungeTest/1.0", nil)
-	eng.SetHTTPClient(srv.Client())
+	eng.SetHTTPClient(newMappedTestClient(srv, "sample.example.test"))
 
-	view, err := eng.Discover(context.Background(), srv.URL)
+	view, err := eng.Discover(context.Background(), pubOrigin)
 	if err != nil {
 		t.Fatalf("discover: %v", err)
 	}
@@ -621,6 +654,7 @@ func TestArchiveIndexMonthlyCrawlAndAntiBotFallback(t *testing.T) {
 }
 
 func TestDiscoverPersistsValidRSSFeedWithoutOverwritingManual(t *testing.T) {
+	const pubOrigin = "https://feed.example.test"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/":
@@ -628,7 +662,7 @@ func TestDiscoverPersistsValidRSSFeedWithoutOverwritingManual(t *testing.T) {
 			_, _ = w.Write([]byte(`<html><head><title>Feed Blog</title><link rel="alternate" type="application/rss+xml" href="/broken.xml"><link rel="alternate" type="application/rss+xml" href="/feed.xml"></head><body><a href="/posts/a">A</a></body></html>`))
 		case "/feed.xml":
 			w.Header().Set("Content-Type", "application/rss+xml")
-			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Feed Blog</title><link>` + "http://" + r.Host + `</link><item><title>Feed Post</title><link>` + "http://" + r.Host + `/posts/from-feed</link></item></channel></rss>`))
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Feed Blog</title><link>` + pubOrigin + `</link><item><title>Feed Post</title><link>` + pubOrigin + `/posts/from-feed</link></item></channel></rss>`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -644,14 +678,14 @@ func TestDiscoverPersistsValidRSSFeedWithoutOverwritingManual(t *testing.T) {
 	defer func() { _ = metaDB.Close() }()
 
 	eng := NewEngine(metaDB, nil, queue.NewScheduler(metaDB), vaultDir, "YungeTest/1.0", nil)
-	eng.SetHTTPClient(srv.Client())
+	eng.SetHTTPClient(newMappedTestClient(srv, "feed.example.test"))
 
 	// New site: skips 404 /broken.xml and persists valid /feed.xml.
-	view, err := eng.Discover(context.Background(), srv.URL+"/")
+	view, err := eng.Discover(context.Background(), pubOrigin+"/")
 	if err != nil {
 		t.Fatalf("discover: %v", err)
 	}
-	wantRSS := srv.URL + "/feed.xml"
+	wantRSS := pubOrigin + "/feed.xml"
 	if view.Site.Config.RSSURL != wantRSS {
 		t.Fatalf("expected discovered rss_url=%q, got %q", wantRSS, view.Site.Config.RSSURL)
 	}
@@ -663,7 +697,7 @@ func TestDiscoverPersistsValidRSSFeedWithoutOverwritingManual(t *testing.T) {
 	if _, err := metaDB.UpdateSite(context.Background(), view.Site.ID, meta.SitePatch{Mode: &trackedMode, Config: &emptyCfg}); err != nil {
 		t.Fatalf("clear rss_url: %v", err)
 	}
-	viewExisting, err := eng.Discover(context.Background(), srv.URL+"/")
+	viewExisting, err := eng.Discover(context.Background(), pubOrigin+"/")
 	if err != nil {
 		t.Fatalf("existing-site discover: %v", err)
 	}
@@ -676,13 +710,13 @@ func TestDiscoverPersistsValidRSSFeedWithoutOverwritingManual(t *testing.T) {
 	}
 
 	// Manual rss_url must NOT be overwritten on subsequent discovery.
-	manualRSS := srv.URL + "/manual-feed.xml"
+	manualRSS := pubOrigin + "/manual-feed.xml"
 	cfg := view.Site.Config
 	cfg.RSSURL = manualRSS
 	if _, err := metaDB.UpdateSite(context.Background(), view.Site.ID, meta.SitePatch{Config: &cfg}); err != nil {
 		t.Fatalf("update manual rss_url: %v", err)
 	}
-	view2, err := eng.Discover(context.Background(), srv.URL+"/")
+	view2, err := eng.Discover(context.Background(), pubOrigin+"/")
 	if err != nil {
 		t.Fatalf("second discover: %v", err)
 	}

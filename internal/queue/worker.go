@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
+	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -16,8 +19,22 @@ import (
 	"github.com/yunge-org/yunge/internal/vault"
 )
 
-// DiscoverFunc executes a discover_site job (injected from cmd/yunge to avoid import cycles).
-type DiscoverFunc func(ctx context.Context, targetURL, siteID string) (int, error)
+// DiscoverFunc executes a discover_site job (injected from cmd/yunge or tenant to avoid import cycles).
+// When manual is false, the discovery engine runs automatic incremental sync policies (limits, backoff, lightweight probing).
+type DiscoverFunc func(ctx context.Context, targetURL, siteID string, manual bool) (int, error)
+
+// HTTPStatusError allows discovery errors to expose the upstream HTTP status for rate-limit backoff.
+type HTTPStatusError interface {
+	HTTPStatus() int
+}
+
+// AutoSyncDeferredError marks an automatic sync failure that has already persisted its
+// exponential backoff summary on the site and should not be retried by crawl_jobs.
+type AutoSyncDeferredError interface {
+	IsAutoSyncDeferred() bool
+	HTTPStatus() int
+	SafeNote() string
+}
 
 // TenantHandle exposes the per-user storage and capture dependencies required by workers.
 type TenantHandle struct {
@@ -724,17 +741,32 @@ func (r *Runner) executeJob(ctx context.Context, workerID string, job meta.Crawl
 			}
 			return
 		}
-		enqueued, err := discoverFn(ctx, job.TargetURL, job.SiteID)
+		manual := job.ForceOverwrite
+		enqueued, err := discoverFn(ctx, job.TargetURL, job.SiteID, manual)
 		stopHB()
 		cooldown := resolveSiteCooldown(ctx, metaDB, job.SiteID, job.TargetHost, r.logger)
 		if err != nil {
-			r.logger.Warn("discover_site job failed", "job_id", job.ID, "err", err)
-			if failErr := r.scheduler.FailWithCooldown(ctx, job, 0, err, cooldown); failErr != nil {
+			var deferredErr AutoSyncDeferredError
+			if !manual && errors.As(err, &deferredErr) && deferredErr.IsAutoSyncDeferred() {
+				r.logger.Warn("auto discover_site deferred with site backoff",
+					"job_id", job.ID, "site_id", job.SiteID, "http_status", deferredErr.HTTPStatus(), "note", deferredErr.SafeNote())
+				if cErr := r.scheduler.CompleteAutoSyncWithStatus(ctx, job, deferredErr.HTTPStatus(), cooldown, deferredErr.SafeNote()); cErr != nil {
+					r.logger.Error("failed finalizing deferred auto discover job", "job_id", job.ID, "err", cErr)
+				}
+				return
+			}
+			httpStatus := 0
+			var stErr HTTPStatusError
+			if errors.As(err, &stErr) {
+				httpStatus = stErr.HTTPStatus()
+			}
+			r.logger.Warn("discover_site job failed", "job_id", job.ID, "manual", manual, "http_status", httpStatus, "err", err)
+			if failErr := r.scheduler.FailWithCooldown(ctx, job, httpStatus, err, cooldown); failErr != nil {
 				r.logger.Error("failed recording discover job failure", "job_id", job.ID, "err", failErr)
 			}
 			return
 		}
-		r.logger.Info("discover_site completed", "job_id", job.ID, "enqueued", enqueued)
+		r.logger.Info("discover_site completed", "job_id", job.ID, "manual", manual, "enqueued", enqueued)
 		if err := r.scheduler.CompleteWithCooldown(ctx, job, 200, cooldown); err != nil {
 			r.logger.Error("failed completing discover job", "job_id", job.ID, "err", err)
 		}
@@ -951,17 +983,144 @@ func (r *Runner) acquireMetaForScan(ctx context.Context, userID string) (*meta.D
 	return h.MetaDB, release, nil
 }
 
+func parseSyncTime(raw string) (time.Time, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}, false
+	}
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t, true
+	}
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t, true
+	}
+	return time.Time{}, false
+}
+
+// IsSiteSyncDue reports whether a tracked auto-sync site is eligible to be enqueued at now.
+// Prioritizes LastSyncSummary.At over LastDiscoveredAt so rebuild-index never triggers a sync storm.
+func IsSiteSyncDue(s meta.Site, now time.Time) bool {
+	if s.Mode != "tracked" || !s.SyncEnabled {
+		return false
+	}
+	if s.Config.LastSyncSummary != nil && s.Config.LastSyncSummary.NextRetryAfter != "" {
+		if nextRetry, ok := parseSyncTime(s.Config.LastSyncSummary.NextRetryAfter); ok && now.Before(nextRetry) {
+			return false
+		}
+	}
+	baseRaw := ""
+	if s.Config.LastSyncSummary != nil && strings.TrimSpace(s.Config.LastSyncSummary.At) != "" {
+		baseRaw = s.Config.LastSyncSummary.At
+	} else {
+		baseRaw = s.LastDiscoveredAt
+	}
+	baseTime, ok := parseSyncTime(baseRaw)
+	if !ok {
+		return true
+	}
+	interval := time.Duration(s.EffectiveSyncIntervalHours()) * time.Hour
+	return !now.Before(baseTime.Add(interval))
+}
+
+// EnqueueDueSyncSites scans enabled automatic sync sites for userID and enqueues up to limit
+// due discover_site jobs using ForceOverwrite=false and PrioritySiteAutoSync (85).
+func (r *Runner) EnqueueDueSyncSites(ctx context.Context, userID string, metaDB *meta.DB, now time.Time, limit int) (int, error) {
+	if limit <= 0 || r.scheduler.IsPaused() {
+		return 0, nil
+	}
+	sites, err := metaDB.ListSyncEnabledTrackedSites(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if len(sites) == 0 {
+		return 0, nil
+	}
+	pausedHosts, err := r.scheduler.ListPausedHostsForUser(ctx, userID)
+	if err != nil {
+		return 0, err
+	}
+	activeSiteIDs, err := r.scheduler.ListActiveDiscoverSiteIDs(ctx, userID)
+	if err != nil {
+		return 0, err
+	}
+
+	type dueItem struct {
+		site   meta.Site
+		baseAt time.Time
+		entry  string
+	}
+	due := make([]dueItem, 0, len(sites))
+	for _, s := range sites {
+		if activeSiteIDs[s.ID] {
+			continue
+		}
+		entry := s.EffectiveDiscoveryEntryURL()
+		if entry == "" {
+			continue
+		}
+		if pausedHosts[strings.ToLower(strings.TrimSpace(s.Host))] {
+			continue
+		}
+		if u, uErr := url.Parse(entry); uErr == nil {
+			if pausedHosts[strings.ToLower(strings.TrimSpace(u.Hostname()))] {
+				continue
+			}
+		}
+		if !IsSiteSyncDue(s, now) {
+			continue
+		}
+		var baseAt time.Time
+		if s.Config.LastSyncSummary != nil && s.Config.LastSyncSummary.At != "" {
+			baseAt, _ = parseSyncTime(s.Config.LastSyncSummary.At)
+		} else if s.LastDiscoveredAt != "" {
+			baseAt, _ = parseSyncTime(s.LastDiscoveredAt)
+		}
+		due = append(due, dueItem{site: s, baseAt: baseAt, entry: entry})
+	}
+	if len(due) == 0 {
+		return 0, nil
+	}
+	sort.Slice(due, func(i, j int) bool {
+		if !due[i].baseAt.Equal(due[j].baseAt) {
+			return due[i].baseAt.Before(due[j].baseAt)
+		}
+		return due[i].site.ID < due[j].site.ID
+	})
+	enqueued := 0
+	for _, it := range due {
+		if enqueued >= limit {
+			break
+		}
+		if _, err := r.scheduler.EnqueueForUserWithOptions(
+			ctx, userID, "discover_site", it.entry, it.site.ID, "", PrioritySiteAutoSync, EnqueueOptions{ForceOverwrite: false},
+		); err != nil {
+			r.logger.Warn("enqueue auto site sync failed", "user_id", userID, "site_id", it.site.ID, "err", err)
+			continue
+		}
+		enqueued++
+	}
+	return enqueued, nil
+}
+
 func (r *Runner) maintenanceLoop(ctx context.Context) {
+	const (
+		maxSyncPerUserPerTick = 5
+		maxSyncGlobalPerTick  = 10
+	)
 	leaseTicker := time.NewTicker(30 * time.Second)
 	idleTicker := time.NewTicker(5 * time.Minute)
+	syncTicker := time.NewTicker(30 * time.Minute)
 	pruneTicker := time.NewTicker(6 * time.Hour)
 	watchTicker := time.NewTicker(1 * time.Hour)
 	originTicker := time.NewTicker(12 * time.Hour)
 	defer leaseTicker.Stop()
 	defer idleTicker.Stop()
+	defer syncTicker.Stop()
 	defer pruneTicker.Stop()
 	defer watchTicker.Stop()
 	defer originTicker.Stop()
+
+	syncUserCursor := 0
 
 	for {
 		select {
@@ -970,6 +1129,58 @@ func (r *Runner) maintenanceLoop(ctx context.Context) {
 		case <-idleTicker.C:
 			if r.idleHook != nil {
 				r.idleHook(ctx)
+			}
+		case <-syncTicker.C:
+			if r.scheduler.IsPaused() {
+				continue
+			}
+			now := time.Now().UTC()
+			if r.resolver != nil {
+				uids, err := r.resolver.ListActiveUserIDs(ctx)
+				if err != nil {
+					r.logger.Warn("list active users for auto site sync failed", "err", err)
+					continue
+				}
+				if len(uids) == 0 {
+					continue
+				}
+				start := syncUserCursor % len(uids)
+				syncUserCursor = (start + 1) % len(uids)
+				total := 0
+				for i := 0; i < len(uids) && total < maxSyncGlobalPerTick; i++ {
+					uid := uids[(start+i)%len(uids)]
+					mdb, release, aErr := r.acquireMetaForScan(ctx, uid)
+					if aErr != nil {
+						if errors.Is(aErr, ErrTenantMaintenance) || errors.Is(aErr, os.ErrNotExist) {
+							r.logger.Debug("auto site sync: skipping tenant", "user_id", uid, "err", aErr)
+						} else {
+							r.logger.Warn("auto site sync: acquire meta failed", "user_id", uid, "err", aErr)
+						}
+						continue
+					}
+					perUser := maxSyncPerUserPerTick
+					if remain := maxSyncGlobalPerTick - total; remain < perUser {
+						perUser = remain
+					}
+					n, sErr := r.EnqueueDueSyncSites(ctx, uid, mdb, now, perUser)
+					release()
+					if sErr != nil {
+						r.logger.Warn("enqueue due auto sync sites failed", "user_id", uid, "err", sErr)
+						continue
+					}
+					total += n
+				}
+				if total > 0 {
+					r.logger.Info("enqueued automatic site sync jobs", "count", total)
+					r.NotifyJob()
+				}
+			} else if r.discoverFn != nil {
+				if n, err := r.EnqueueDueSyncSites(ctx, "", r.metaDB, now, maxSyncPerUserPerTick); err != nil {
+					r.logger.Warn("enqueue due auto sync sites failed", "err", err)
+				} else if n > 0 {
+					r.logger.Info("enqueued automatic site sync jobs", "count", n)
+					r.NotifyJob()
+				}
 			}
 		case <-leaseTicker.C:
 			if n, err := r.scheduler.RecoverStaleLeases(ctx); err != nil {

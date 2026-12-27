@@ -386,14 +386,14 @@ func (d *DB) MigrateSiteOrigin(ctx context.Context, siteID string, req SiteMigra
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var curHost, curBaseURL, curCfgJSON, curPrevJSON string
+	var curHost, curBaseURL, curCfgJSON, curPrevJSON, curMode string
 	var curSync, curWatch, curInterval int
 	if err := tx.QueryRowContext(
 		ctx,
-		`SELECT host, base_url, config_json, previous_hosts_json, sync_enabled, watch_enabled, watch_interval_hours
+		`SELECT host, base_url, config_json, previous_hosts_json, mode, sync_enabled, watch_enabled, watch_interval_hours
 		 FROM sites WHERE id = ?`,
 		siteID,
-	).Scan(&curHost, &curBaseURL, &curCfgJSON, &curPrevJSON, &curSync, &curWatch, &curInterval); err != nil {
+	).Scan(&curHost, &curBaseURL, &curCfgJSON, &curPrevJSON, &curMode, &curSync, &curWatch, &curInterval); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Site{}, ErrNotFound
 		}
@@ -403,6 +403,9 @@ func (d *DB) MigrateSiteOrigin(ctx context.Context, siteID string, req SiteMigra
 	rawBase := strings.TrimRight(strings.TrimSpace(req.NewBaseURL), "/")
 	if rawBase == "" {
 		rawBase = curBaseURL
+	}
+	if err := ValidateSiteFeedURL(rawBase); err != nil {
+		return Site{}, fmt.Errorf("invalid new_base_url: %w", err)
 	}
 	u, err := url.Parse(rawBase)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
@@ -442,29 +445,32 @@ func (d *DB) MigrateSiteOrigin(ctx context.Context, siteID string, req SiteMigra
 	}
 	if req.SitemapURL != nil {
 		sm := strings.TrimSpace(*req.SitemapURL)
-		if sm != "" {
-			if su, pErr := url.Parse(sm); pErr != nil || (su.Scheme != "http" && su.Scheme != "https") || su.Hostname() == "" {
-				return Site{}, fmt.Errorf("invalid sitemap_url %q: must be an http/https URL", sm)
-			}
+		if err := ValidateSiteFeedURL(sm); err != nil {
+			return Site{}, fmt.Errorf("invalid sitemap_url: %w", err)
 		}
 		cfg.SitemapURL = sm
 	}
 	if req.RSSURL != nil {
 		rs := strings.TrimSpace(*req.RSSURL)
-		if rs != "" {
-			if ru, pErr := url.Parse(rs); pErr != nil || (ru.Scheme != "http" && ru.Scheme != "https") || ru.Hostname() == "" {
-				return Site{}, fmt.Errorf("invalid rss_url %q: must be an http/https URL", rs)
-			}
+		if err := ValidateSiteFeedURL(rs); err != nil {
+			return Site{}, fmt.Errorf("invalid rss_url: %w", err)
 		}
 		cfg.RSSURL = rs
 	}
+	clearSiteSyncBackoff(&cfg)
 	encodedCfg, err := EncodeSiteConfig(cfg)
 	if err != nil {
 		return Site{}, err
 	}
 	syncVal := curSync
 	if req.SyncEnabled != nil {
+		if curMode == "adhoc" && *req.SyncEnabled {
+			return Site{}, fmt.Errorf("invalid sync_enabled: automatic sync is only supported for tracked sites")
+		}
 		syncVal = boolToInt(*req.SyncEnabled)
+	}
+	if curMode == "adhoc" {
+		syncVal = 0
 	}
 	watchVal := curWatch
 	if req.WatchEnabled != nil {
@@ -537,6 +543,7 @@ type SitePatch struct {
 	Mode               *string
 	SortOrder          *int
 	Config             *SiteConfig
+	ConfigPatch        *SiteConfigPatch
 	SyncEnabled        *bool
 	WatchEnabled       *bool
 	WatchIntervalHours *int
@@ -544,12 +551,55 @@ type SitePatch struct {
 	MigratedAt         *string
 }
 
-// UpdateSite applies partial updates to a site record.
+// UpdateSite applies partial updates to a site record inside a single write transaction
+// so concurrent sync summary updates or feed edits never clobber each other.
 func (d *DB) UpdateSite(ctx context.Context, id string, patch SitePatch) (Site, error) {
-	s, err := d.GetSite(ctx, id)
+	resolvedID, err := d.ResolveSiteID(ctx, id)
 	if err != nil {
-		return s, err
+		return Site{}, err
 	}
+	tx, err := d.write.BeginTx(ctx, nil)
+	if err != nil {
+		return Site{}, fmt.Errorf("begin update site tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var s Site
+	var groupID sql.NullString
+	var prevHostsJSON string
+	var syncInt, watchInt int
+	err = tx.QueryRowContext(
+		ctx,
+		`SELECT id, COALESCE(short_id, ''), site_key, host, group_id, title, description, base_url,
+		        favicon_blob_sha256, mode, sort_order, config_json, sync_enabled, watch_enabled,
+		        watch_interval_hours, COALESCE(previous_hosts_json, '[]'), COALESCE(migrated_at, ''),
+		        COALESCE(sitemap_etag, ''), COALESCE(sitemap_last_modified, ''), created_at, updated_at
+		 FROM sites WHERE id = ?`,
+		resolvedID,
+	).Scan(
+		&s.ID, &s.ShortID, &s.SiteKey, &s.Host, &groupID, &s.Title, &s.Description, &s.BaseURL,
+		&s.FaviconBlobSHA256, &s.Mode, &s.SortOrder, &s.ConfigJSON, &syncInt, &watchInt,
+		&s.WatchIntervalHours, &prevHostsJSON, &s.MigratedAt,
+		&s.SitemapETag, &s.SitemapLastModified, &s.CreatedAt, &s.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Site{}, ErrNotFound
+	}
+	if err != nil {
+		return Site{}, fmt.Errorf("load site for update: %w", err)
+	}
+	if groupID.Valid {
+		s.GroupID = groupID.String
+	}
+	s.SyncEnabled = syncInt != 0
+	s.WatchEnabled = watchInt != 0
+	s.Config = ParseSiteConfig(s.ConfigJSON)
+	s.PreviousHosts = decodeHostList(prevHostsJSON)
+
+	origSyncEnabled := s.SyncEnabled
+	origRSS := strings.TrimSpace(s.Config.RSSURL)
+	origSitemap := strings.TrimSpace(s.Config.SitemapURL)
+
 	if patch.Host != nil && strings.TrimSpace(*patch.Host) != "" {
 		s.Host = strings.ToLower(strings.TrimSpace(*patch.Host))
 	}
@@ -575,18 +625,49 @@ func (d *DB) UpdateSite(ctx context.Context, id string, patch SitePatch) (Site, 
 		s.SortOrder = *patch.SortOrder
 	}
 	if patch.Config != nil {
-		if err := ValidateSiteRateLimitMS(patch.Config.RateLimitMS); err != nil {
-			return s, err
-		}
-		encoded, err := EncodeSiteConfig(*patch.Config)
-		if err != nil {
-			return s, err
-		}
 		s.Config = *patch.Config
-		s.ConfigJSON = encoded
+	}
+	if patch.ConfigPatch != nil {
+		cp := patch.ConfigPatch
+		if cp.ContentSelector != nil {
+			s.Config.ContentSelector = strings.TrimSpace(*cp.ContentSelector)
+		}
+		if cp.RemoveSelectors != nil {
+			s.Config.RemoveSelectors = append([]string(nil), (*cp.RemoveSelectors)...)
+		}
+		if cp.IncludePatterns != nil {
+			s.Config.IncludePatterns = append([]string(nil), (*cp.IncludePatterns)...)
+		}
+		if cp.ExcludePatterns != nil {
+			s.Config.ExcludePatterns = append([]string(nil), (*cp.ExcludePatterns)...)
+		}
+		if cp.SitemapURL != nil {
+			s.Config.SitemapURL = strings.TrimSpace(*cp.SitemapURL)
+		}
+		if cp.RSSURL != nil {
+			s.Config.RSSURL = strings.TrimSpace(*cp.RSSURL)
+		}
+		if cp.RateLimitMS != nil {
+			s.Config.RateLimitMS = *cp.RateLimitMS
+		}
+		if cp.SyncIntervalHours != nil {
+			if err := ValidateSiteSyncIntervalHours(*cp.SyncIntervalHours, false); err != nil {
+				return s, err
+			}
+			s.Config.SyncIntervalHours = *cp.SyncIntervalHours
+		}
+	}
+	if err := ValidateSiteSyncConfig(s.Config); err != nil {
+		return s, err
 	}
 	if patch.SyncEnabled != nil {
+		if s.Mode == "adhoc" && *patch.SyncEnabled {
+			return s, fmt.Errorf("invalid sync_enabled: automatic sync is only supported for tracked sites")
+		}
 		s.SyncEnabled = *patch.SyncEnabled
+	}
+	if s.Mode == "adhoc" {
+		s.SyncEnabled = false
 	}
 	if patch.WatchEnabled != nil {
 		s.WatchEnabled = *patch.WatchEnabled
@@ -606,23 +687,41 @@ func (d *DB) UpdateSite(ctx context.Context, id string, patch SitePatch) (Site, 
 	if s.WatchIntervalHours <= 0 {
 		s.WatchIntervalHours = 24
 	}
+
+	feedChanged := strings.TrimSpace(s.Config.RSSURL) != origRSS || strings.TrimSpace(s.Config.SitemapURL) != origSitemap
+	reEnabledSync := !origSyncEnabled && s.SyncEnabled
+	if feedChanged || reEnabledSync {
+		s.SitemapETag = ""
+		s.SitemapLastModified = ""
+		clearSiteSyncBackoff(&s.Config)
+	}
+
+	encoded, err := EncodeSiteConfig(s.Config)
+	if err != nil {
+		return s, err
+	}
+	s.ConfigJSON = encoded
 	s.UpdatedAt = NowRFC3339()
 
-	_, err = d.write.ExecContext(
+	_, err = tx.ExecContext(
 		ctx,
 		`UPDATE sites
 		 SET host = ?, base_url = ?, group_id = ?, title = ?, description = ?, mode = ?, sort_order = ?,
 		     config_json = ?, sync_enabled = ?, watch_enabled = ?, watch_interval_hours = ?,
-		     previous_hosts_json = ?, migrated_at = ?, updated_at = ?
+		     previous_hosts_json = ?, migrated_at = ?, sitemap_etag = ?, sitemap_last_modified = ?, updated_at = ?
 		 WHERE id = ?`,
 		s.Host, s.BaseURL, nullIfEmpty(s.GroupID), s.Title, s.Description, s.Mode, s.SortOrder,
 		s.ConfigJSON, boolToInt(s.SyncEnabled), boolToInt(s.WatchEnabled), s.WatchIntervalHours,
-		encodeHostList(s.PreviousHosts), s.MigratedAt, s.UpdatedAt, s.ID,
+		encodeHostList(s.PreviousHosts), s.MigratedAt,
+		nullIfEmpty(s.SitemapETag), nullIfEmpty(s.SitemapLastModified), s.UpdatedAt, s.ID,
 	)
 	if err != nil {
 		return s, fmt.Errorf("update site: %w", err)
 	}
-	return d.GetSite(ctx, id)
+	if err := tx.Commit(); err != nil {
+		return s, fmt.Errorf("commit update site tx: %w", err)
+	}
+	return d.GetSite(ctx, s.ID)
 }
 
 // DeleteEmptySite deletes a site inside a write transaction only when it has zero archived articles

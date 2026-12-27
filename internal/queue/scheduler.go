@@ -23,8 +23,11 @@ const (
 	// PriorityBatchRemediation is assigned to bulk remediation and selector-change recapture jobs,
 	// running in ClaimBulk so they never starve the single-goroutine manual fast lane.
 	PriorityBatchRemediation = 50
-	// PrioritySiteHarvest is assigned to bulk whole-site harvest jobs.
+	// PrioritySiteHarvest is assigned to manual bulk whole-site harvest and discovery jobs.
 	PrioritySiteHarvest = 80
+	// PrioritySiteAutoSync is assigned to background automatic incremental site sync jobs
+	// so manual checks (80) run ahead of scheduled syncs (85) without blocking manual captures (10).
+	PrioritySiteAutoSync = 85
 	// PriorityContentWatch is assigned to periodic content-change monitoring checks.
 	PriorityContentWatch = 90
 	// PriorityOriginCheck is assigned to periodic dead-link health checks.
@@ -1094,6 +1097,163 @@ func (s *Scheduler) FailWithCooldown(ctx context.Context, job meta.CrawlJob, htt
 		}
 	}
 	return tx.Commit()
+}
+
+// CompleteAutoSyncWithStatus finalizes an automatic discover_site job without triggering
+// crawl_jobs retries or dead_letter entries. On HTTP 429/503 it increments consecutive_429
+// and applies host-level exponential backoff instead of resetting the counter.
+func (s *Scheduler) CompleteAutoSyncWithStatus(ctx context.Context, job meta.CrawlJob, httpStatus int, cooldown time.Duration, note string) error {
+	now := s.nowFn()
+	nowStr := now.Format(queueTimeLayout)
+	if len(note) > 500 {
+		note = string([]rune(note)[:160])
+	}
+
+	tx, err := s.metaDB.WritePool().BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(
+		ctx,
+		`UPDATE crawl_jobs
+		 SET status = 'done', locked_by = NULL, lease_expires_at = NULL,
+		     last_http_status = ?, last_error = ?, finished_at = ?
+		 WHERE id = ? AND status = 'running' AND locked_by = ?`,
+		nullInt(httpStatus), note, nowStr, job.ID, job.LockedBy,
+	)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrLeaseLost
+	}
+
+	if httpStatus == 429 || httpStatus == 503 {
+		var consec int
+		_ = tx.QueryRowContext(ctx, `SELECT consecutive_429 FROM host_rate_limits WHERE host = ?`, job.TargetHost).Scan(&consec)
+		consec++
+		hostDelay := time.Duration(1<<min(consec, 6)) * 10 * time.Second
+		nextHost := now.Add(hostDelay).Format(queueTimeLayout)
+		if _, err := tx.ExecContext(
+			ctx,
+			`UPDATE host_rate_limits
+			 SET in_flight = 0, next_allowed_at = ?, consecutive_429 = ?, updated_at = ?
+			 WHERE host = ?`,
+			nextHost, consec, nowStr, job.TargetHost,
+		); err != nil {
+			return err
+		}
+	} else {
+		hostCooldown := cooldown
+		if hostCooldown <= 0 {
+			hostCooldown = time.Duration(2000+rand.Intn(2001)) * time.Millisecond
+		}
+		nextHost := now.Add(hostCooldown).Format(queueTimeLayout)
+		if _, err := tx.ExecContext(
+			ctx,
+			`UPDATE host_rate_limits
+			 SET in_flight = 0, next_allowed_at = ?, updated_at = ?
+			 WHERE host = ?`,
+			nextHost, nowStr, job.TargetHost,
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// ListActiveDiscoverSiteIDs returns site IDs that already have a queued, running, or retrying
+// discover_site job for userID so scheduled sync deduplicates by site_id across URL variants.
+func (s *Scheduler) ListActiveDiscoverSiteIDs(ctx context.Context, userID string) (map[string]bool, error) {
+	if s.scopeUserID != "" {
+		userID = s.scopeUserID
+	}
+	rows, err := s.metaDB.ReadPool().QueryContext(
+		ctx,
+		`SELECT DISTINCT site_id FROM crawl_jobs
+		 WHERE user_id = ? AND job_type = 'discover_site'
+		   AND status IN ('queued', 'running', 'retrying')
+		   AND site_id IS NOT NULL AND site_id != ''`,
+		userID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make(map[string]bool)
+	for rows.Next() {
+		var sid string
+		if sErr := rows.Scan(&sid); sErr != nil {
+			return nil, sErr
+		}
+		out[sid] = true
+	}
+	return out, rows.Err()
+}
+
+// ListRecentFailedURLsForSite returns article URLs for siteID that ended in dead_letter or canceled
+// since the given cutoff timestamp so automatic sync avoids repeatedly re-enqueueing permanent failures.
+func (s *Scheduler) ListRecentFailedURLsForSite(ctx context.Context, userID, siteID string, since time.Time) (map[string]bool, error) {
+	if s.scopeUserID != "" {
+		userID = s.scopeUserID
+	}
+	cutoff := since.UTC().Format(queueTimeLayout)
+	rows, err := s.metaDB.ReadPool().QueryContext(
+		ctx,
+		`SELECT DISTINCT target_url FROM crawl_jobs
+		 WHERE user_id = ? AND site_id = ?
+		   AND job_type IN ('capture_static', 'capture_browser')
+		   AND status IN ('dead_letter', 'canceled')
+		   AND finished_at IS NOT NULL AND finished_at >= ?`,
+		userID, siteID, cutoff,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make(map[string]bool)
+	for rows.Next() {
+		var u string
+		if sErr := rows.Scan(&u); sErr != nil {
+			return nil, sErr
+		}
+		out[u] = true
+	}
+	return out, rows.Err()
+}
+
+// ListActiveCaptureURLsForSite returns target URLs with queued/running/retrying capture jobs
+// for (userID, siteID) so automatic sync excludes active jobs before capping at MaxAutoSyncEnqueue.
+func (s *Scheduler) ListActiveCaptureURLsForSite(ctx context.Context, userID, siteID string) (map[string]bool, error) {
+	if s.scopeUserID != "" {
+		userID = s.scopeUserID
+	}
+	rows, err := s.metaDB.ReadPool().QueryContext(
+		ctx,
+		`SELECT DISTINCT target_url FROM crawl_jobs
+		 WHERE user_id = ? AND site_id = ?
+		   AND job_type IN ('capture_static', 'capture_browser')
+		   AND status IN ('queued', 'running', 'retrying')`,
+		userID, siteID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make(map[string]bool)
+	for rows.Next() {
+		var u string
+		if sErr := rows.Scan(&u); sErr != nil {
+			return nil, sErr
+		}
+		out[u] = true
+	}
+	return out, rows.Err()
 }
 
 // DeferForMaintenance releases a claimed job back to queued/retrying without burning an attempt

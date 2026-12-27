@@ -256,10 +256,14 @@ func TestDegradedArchiveRemediationMultiUserAndUI(t *testing.T) {
 		t.Fatalf("update site failed: %d", updRec.Code)
 	}
 	loc := updRec.Header().Get("Location")
-	if !strings.Contains(loc, "recapture_site="+site.PublicID()) || !strings.Contains(loc, url.QueryEscape("已保存站点设置")) {
+	if !strings.Contains(loc, "recapture_site="+site.PublicID()) || !strings.Contains(loc, url.QueryEscape("已保存站点设置")) || !strings.HasSuffix(loc, "#site-"+site.PublicID()) {
 		t.Fatalf("unexpected redirect after selector change: %q", loc)
 	}
-	manageReq := httptest.NewRequest(http.MethodGet, loc, nil)
+	reqTarget := loc
+	if idx := strings.IndexByte(reqTarget, '#'); idx >= 0 {
+		reqTarget = reqTarget[:idx]
+	}
+	manageReq := httptest.NewRequest(http.MethodGet, reqTarget, nil)
 	manageReq.AddCookie(aliceCookie)
 	manageRec := httptest.NewRecorder()
 	h.ServeHTTP(manageRec, manageReq)

@@ -19,9 +19,42 @@ var (
 	articleLocksMu sync.Mutex
 	articleLocks   = make(map[articleLockKey]*refCountMutex)
 
+	siteLocksMu sync.Mutex
+	siteLocks   = make(map[articleLockKey]*refCountMutex)
+
 	coldLocksMu sync.Mutex
 	coldLocks   = make(map[string]*refCountMutex)
 )
+
+// LockSite serializes site.json writes per (canonical vaultDir, siteKey) across concurrent sync/edit calls.
+func LockSite(vaultDir, siteKey string) func() {
+	if siteKey == "" {
+		return func() {}
+	}
+	key := articleLockKey{
+		vaultKey: normalizeVaultKey(vaultDir),
+		urlHash:  siteKey,
+	}
+	siteLocksMu.Lock()
+	entry, ok := siteLocks[key]
+	if !ok {
+		entry = &refCountMutex{}
+		siteLocks[key] = entry
+	}
+	entry.refs++
+	siteLocksMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		siteLocksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(siteLocks, key)
+		}
+		siteLocksMu.Unlock()
+	}
+}
 
 // normalizeVaultKey resolves vaultDir to a canonical absolute path so multi-user
 // workspaces sharing the same URL hash or relative cold path never collide on locks.

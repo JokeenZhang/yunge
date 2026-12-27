@@ -127,7 +127,12 @@ func TestSingleUserOPMLAndMonitoredFiltering(t *testing.T) {
 		t.Fatalf("GET /manage failed: %d", manageRec.Code)
 	}
 	manageBody := manageRec.Body.String()
-	for _, want := range []string{"导出监控中 OPML (2)", "导出全部追踪站点 OPML (3)", "/manage/opml/export?monitored=1", "RSS: https://sync.example.com/rss.xml"} {
+	for _, want := range []string{
+		`<span>导出监控中 OPML</span><span class="nav-count">2</span>`,
+		`<span>导出全部追踪站点 OPML</span><span class="nav-count">3</span>`,
+		"/manage/opml/export?monitored=1",
+		"订阅源：https://sync.example.com/rss.xml",
+	} {
 		if !strings.Contains(manageBody, want) {
 			t.Fatalf("GET /manage missing %q", want)
 		}

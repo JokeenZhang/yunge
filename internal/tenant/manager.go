@@ -782,8 +782,8 @@ func (a QueueAdapter) Acquire(ctx context.Context, userID string) (queue.TenantH
 	if err != nil {
 		return queue.TenantHandle{}, nil, err
 	}
-	discFn := func(dCtx context.Context, targetURL, siteID string) (int, error) {
-		return ws.Discovery.SyncSite(dCtx, targetURL, siteID)
+	discFn := func(dCtx context.Context, targetURL, siteID string, manual bool) (int, error) {
+		return ws.Discovery.SyncSiteWithMode(dCtx, targetURL, siteID, manual)
 	}
 	return queue.TenantHandle{
 		UserID:   ws.UserID,

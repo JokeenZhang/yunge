@@ -8,6 +8,9 @@ import (
 	"strings"
 )
 
+// MaxFeedItems caps items parsed from a single RSS/Atom/JSON Feed to bound memory usage.
+const MaxFeedItems = 5000
+
 // FeedItem represents a normalized entry from an RSS 2.0, Atom, or JSON Feed.
 type FeedItem struct {
 	URL       string
@@ -63,6 +66,9 @@ func ParseFeed(data []byte) (string, []FeedItem, error) {
 		if err := json.Unmarshal(trimmed, &jf); err == nil {
 			items := make([]FeedItem, 0, len(jf.Items))
 			for _, it := range jf.Items {
+				if len(items) >= MaxFeedItems {
+					break
+				}
 				link := strings.TrimSpace(it.URL)
 				if link == "" {
 					link = strings.TrimSpace(it.ExternalURL)
@@ -91,6 +97,9 @@ func ParseFeed(data []byte) (string, []FeedItem, error) {
 	if err := xml.Unmarshal(trimmed, &rss); err == nil && len(rss.Channel.Items) > 0 {
 		items := make([]FeedItem, 0, len(rss.Channel.Items))
 		for _, it := range rss.Channel.Items {
+			if len(items) >= MaxFeedItems {
+				break
+			}
 			link := strings.TrimSpace(it.Link)
 			if link == "" {
 				continue
@@ -108,6 +117,9 @@ func ParseFeed(data []byte) (string, []FeedItem, error) {
 	if err := xml.Unmarshal(trimmed, &atom); err == nil && (len(atom.Entries) > 0 || atom.Title != "") {
 		items := make([]FeedItem, 0, len(atom.Entries))
 		for _, e := range atom.Entries {
+			if len(items) >= MaxFeedItems {
+				break
+			}
 			href := ""
 			for _, l := range e.Links {
 				if l.Rel == "" || l.Rel == "alternate" {

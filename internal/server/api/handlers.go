@@ -406,11 +406,11 @@ func (h *Handler) SyncSite(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to load site")
 		return
 	}
-	entryURL := site.BaseURL
-	if saved := strings.TrimSpace(site.Config.DiscoveryEntryURL); saved != "" {
-		entryURL = saved
-	}
-	job, err := h.scheduler.Enqueue(r.Context(), "discover_site", entryURL, site.ID, "", queue.PrioritySiteHarvest)
+	entryURL := site.EffectiveDiscoveryEntryURL()
+	job, err := h.scheduler.EnqueueWithOptions(
+		r.Context(), "discover_site", entryURL, site.ID, "", queue.PrioritySiteHarvest,
+		queue.EnqueueOptions{ForceOverwrite: true},
+	)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to enqueue sync job")
 		return
@@ -475,7 +475,11 @@ func (h *Handler) MigrateSite(w http.ResponseWriter, r *http.Request) {
 	}
 	var syncJob *meta.CrawlJob
 	if req.TriggerSync && h.scheduler != nil {
-		job, jErr := h.scheduler.Enqueue(r.Context(), "discover_site", updated.BaseURL, updated.ID, "", queue.PrioritySiteHarvest)
+		entryURL := updated.EffectiveDiscoveryEntryURL()
+		job, jErr := h.scheduler.EnqueueWithOptions(
+			r.Context(), "discover_site", entryURL, updated.ID, "", queue.PrioritySiteHarvest,
+			queue.EnqueueOptions{ForceOverwrite: true},
+		)
 		if jErr != nil {
 			h.logger.Warn("enqueue post-migration sync failed", "site_id", updated.ID, "err", jErr)
 		} else {
@@ -2085,19 +2089,61 @@ func (h *Handler) GetSite(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) UpdateSite(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var req struct {
-		GroupID            *string          `json:"group_id"`
-		Title              *string          `json:"title"`
-		Description        *string          `json:"description"`
-		Mode               *string          `json:"mode"`
-		SortOrder          *int             `json:"sort_order"`
-		Config             *meta.SiteConfig `json:"config"`
-		SyncEnabled        *bool            `json:"sync_enabled"`
-		WatchEnabled       *bool            `json:"watch_enabled"`
-		WatchIntervalHours *int             `json:"watch_interval_hours"`
+		GroupID     *string `json:"group_id"`
+		Title       *string `json:"title"`
+		Description *string `json:"description"`
+		Mode        *string `json:"mode"`
+		SortOrder   *int    `json:"sort_order"`
+		Config      *struct {
+			ContentSelector   *string   `json:"content_selector"`
+			RemoveSelectors   *[]string `json:"remove_selectors"`
+			IncludePatterns   *[]string `json:"include_patterns"`
+			ExcludePatterns   *[]string `json:"exclude_patterns"`
+			SitemapURL        *string   `json:"sitemap_url"`
+			RSSURL            *string   `json:"rss_url"`
+			RateLimitMS       *int      `json:"rate_limit_ms"`
+			SyncIntervalHours *int      `json:"sync_interval_hours"`
+		} `json:"config"`
+		SyncIntervalHours  *int    `json:"sync_interval_hours"`
+		RSSURL             *string `json:"rss_url"`
+		SitemapURL         *string `json:"sitemap_url"`
+		SyncEnabled        *bool   `json:"sync_enabled"`
+		WatchEnabled       *bool   `json:"watch_enabled"`
+		WatchIntervalHours *int    `json:"watch_interval_hours"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	var cfgPatch *meta.SiteConfigPatch
+	if req.Config != nil || req.SyncIntervalHours != nil || req.RSSURL != nil || req.SitemapURL != nil {
+		cp := &meta.SiteConfigPatch{}
+		if req.Config != nil {
+			cp.ContentSelector = req.Config.ContentSelector
+			cp.RemoveSelectors = req.Config.RemoveSelectors
+			cp.IncludePatterns = req.Config.IncludePatterns
+			cp.ExcludePatterns = req.Config.ExcludePatterns
+			cp.SitemapURL = req.Config.SitemapURL
+			cp.RSSURL = req.Config.RSSURL
+			cp.RateLimitMS = req.Config.RateLimitMS
+			cp.SyncIntervalHours = req.Config.SyncIntervalHours
+		}
+		if req.SyncIntervalHours != nil {
+			cp.SyncIntervalHours = req.SyncIntervalHours
+		}
+		if req.RSSURL != nil {
+			cp.RSSURL = req.RSSURL
+		}
+		if req.SitemapURL != nil {
+			cp.SitemapURL = req.SitemapURL
+		}
+		if cp.SyncIntervalHours != nil {
+			if err := meta.ValidateSiteSyncIntervalHours(*cp.SyncIntervalHours, false); err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
+		cfgPatch = cp
 	}
 	s, err := h.metaDB.UpdateSite(r.Context(), id, meta.SitePatch{
 		GroupID:            req.GroupID,
@@ -2105,7 +2151,7 @@ func (h *Handler) UpdateSite(w http.ResponseWriter, r *http.Request) {
 		Description:        req.Description,
 		Mode:               req.Mode,
 		SortOrder:          req.SortOrder,
-		Config:             req.Config,
+		ConfigPatch:        cfgPatch,
 		SyncEnabled:        req.SyncEnabled,
 		WatchEnabled:       req.WatchEnabled,
 		WatchIntervalHours: req.WatchIntervalHours,

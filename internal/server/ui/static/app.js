@@ -699,7 +699,9 @@
       'form[action^="/discover/"][action$="/commit"]',
       'form[action="/manage/triage/rescan"]',
       'form[action="/import/bookmarks"]',
-      'form[action="/import/linkding"]'
+      'form[action="/import/linkding"]',
+      'form[action^="/manage/sites/"]',
+      'form[action^="/sites/"][action$="/sync"]'
     ].join(", ");
     var forms = document.querySelectorAll(selector);
     function loadingLabel(action) {
@@ -709,6 +711,10 @@
       if (action === "/manage/triage/rescan") return "重扫中…";
       if (action === "/import/bookmarks") return "导入中…";
       if (action === "/import/linkding") return "拉取中…";
+      if (action.slice(-8) === "/migrate") return "迁移中…";
+      if (action.slice(-5) === "/sync") return "提交中…";
+      if (action.slice(-7) === "/delete") return "删除中…";
+      if (action.indexOf("/manage/sites/") === 0) return "保存中…";
       return "处理中…";
     }
     forms.forEach(function (form) {
@@ -3141,7 +3147,15 @@
     setupBackupUIPrefsButtons();
     setupTriageDryRun();
     setupConfirmModal();
-    setupTabGroup("manage", "sites");
+    setupTabGroup("manage", "sites", function () {
+      var hash = window.location.hash || "";
+      if (hash.indexOf("#site-") === 0) {
+        return "sites";
+      }
+      var params = new URLSearchParams(window.location.search || "");
+      return params.get("tab") || "sites";
+    }, "#site-");
+    setupSiteManageCards();
     setupTabGroup("backup", "sync", function () {
       var params = new URLSearchParams(window.location.search || "");
       if (params.get("tab") === "integrations" || window.location.hash === "#siyuan") {
@@ -6440,10 +6454,10 @@
           form.submit();
         }
       });
-    });
+    }, true);
   }
 
-  function setupTabGroup(prefix, defaultTab, resolveInitial) {
+  function setupTabGroup(prefix, defaultTab, resolveInitial, clearHashPrefix) {
     var tabAttr = "data-" + prefix + "-tab";
     var panelAttr = "data-" + prefix + "-panel";
     var tabs = Array.from(document.querySelectorAll("[" + tabAttr + "]"));
@@ -6468,7 +6482,11 @@
         } else {
           u.searchParams.set("tab", name);
         }
-        window.history.replaceState({}, "", u.pathname + (u.search ? u.search : "") + u.hash);
+        var nextHash = u.hash;
+        if (clearHashPrefix && name !== defaultTab && nextHash.indexOf(clearHashPrefix) === 0) {
+          nextHash = "";
+        }
+        window.history.replaceState({}, "", u.pathname + (u.search ? u.search : "") + nextHash);
       }
     }
     tabs.forEach(function (btn) {
@@ -6478,6 +6496,50 @@
     });
     if (typeof resolveInitial === "function") {
       activate(resolveInitial() || defaultTab, false);
+    }
+  }
+
+  function setupSiteManageCards() {
+    var cards = document.querySelectorAll(".site-manage-card");
+    if (cards.length === 0) {
+      return;
+    }
+    cards.forEach(function (card) {
+      var modeSel = card.querySelector(".js-site-mode-select");
+      var syncLabel = card.querySelector(".js-site-sync-label");
+      var syncCb = card.querySelector(".js-site-sync-toggle");
+      var intervalInput = card.querySelector(".js-site-sync-interval");
+      var modeHint = card.querySelector(".js-site-mode-hint");
+      if (!modeSel || !syncCb) {
+        return;
+      }
+      function syncState() {
+        var isAdhoc = modeSel.value === "adhoc";
+        if (isAdhoc) {
+          syncCb.checked = false;
+        }
+        syncCb.disabled = isAdhoc;
+        if (syncLabel) {
+          syncLabel.classList.toggle("is-disabled", isAdhoc);
+        }
+        if (intervalInput) {
+          intervalInput.disabled = isAdhoc || !syncCb.checked;
+        }
+        if (modeHint) {
+          modeHint.hidden = !isAdhoc;
+        }
+      }
+      modeSel.addEventListener("change", syncState);
+      syncCb.addEventListener("change", syncState);
+      syncState();
+    });
+    if (window.location.hash && window.location.hash.indexOf("#site-") === 0) {
+      var target = document.getElementById(window.location.hash.slice(1));
+      if (target && typeof target.scrollIntoView === "function") {
+        setTimeout(function () {
+          target.scrollIntoView({ behavior: smoothScrollBehavior(), block: "start" });
+        }, 40);
+      }
     }
   }
 

@@ -333,6 +333,9 @@ func ExportUserData(ctx context.Context, metaDB *meta.DB) (UserDataBundle, error
 	}
 	siteEntries := make([]SiteEntry, 0, len(sites))
 	for _, s := range sites {
+		// Strip runtime sync summary so backups never pollute backoff state across instances.
+		cfgCopy := s.Config
+		cfgCopy.LastSyncSummary = nil
 		siteEntries = append(siteEntries, SiteEntry{
 			SiteKey:            s.SiteKey,
 			Host:               s.Host,
@@ -342,7 +345,7 @@ func ExportUserData(ctx context.Context, metaDB *meta.DB) (UserDataBundle, error
 			BaseURL:            s.BaseURL,
 			Mode:               s.Mode,
 			SortOrder:          s.SortOrder,
-			Config:             s.Config,
+			Config:             cfgCopy,
 			SyncEnabled:        s.SyncEnabled,
 			WatchEnabled:       s.WatchEnabled,
 			WatchIntervalHours: s.WatchIntervalHours,
@@ -484,8 +487,8 @@ func ImportUserData(ctx context.Context, metaDB *meta.DB, vaultDir string, b Use
 		}
 	}
 	for _, s := range b.Sites {
-		if err := meta.ValidateSiteRateLimitMS(s.Config.RateLimitMS); err != nil {
-			return ImportUserDataReport{}, fmt.Errorf("%w: invalid rate_limit_ms for site %q: %v", ErrInvalidBackup, s.SiteKey, err)
+		if err := meta.ValidateSiteSyncConfig(s.Config); err != nil {
+			return ImportUserDataReport{}, fmt.Errorf("%w: invalid site config for site %q: %v", ErrInvalidBackup, s.SiteKey, err)
 		}
 	}
 
@@ -557,6 +560,15 @@ func ImportUserData(ctx context.Context, metaDB *meta.DB, vaultDir string, b Use
 			}
 		}
 
+		cfg := se.Config
+		cfg.LastSyncSummary = nil
+		if existingSite, exErr := metaDB.GetSiteByKey(ctx, key); exErr == nil && existingSite.Config.LastSyncSummary != nil {
+			cfg.LastSyncSummary = existingSite.Config.LastSyncSummary
+		}
+		syncOn := se.SyncEnabled
+		if siteMode == "adhoc" {
+			syncOn = false
+		}
 		site, uErr := metaDB.UpsertSite(ctx, meta.Site{
 			SiteKey:            key,
 			Host:               strings.ToLower(strings.TrimSpace(se.Host)),
@@ -566,8 +578,8 @@ func ImportUserData(ctx context.Context, metaDB *meta.DB, vaultDir string, b Use
 			BaseURL:            strings.TrimSpace(se.BaseURL),
 			Mode:               siteMode,
 			SortOrder:          se.SortOrder,
-			Config:             se.Config,
-			SyncEnabled:        se.SyncEnabled,
+			Config:             cfg,
+			SyncEnabled:        syncOn,
 			WatchEnabled:       se.WatchEnabled,
 			WatchIntervalHours: interval,
 			PreviousHosts:      se.PreviousHosts,
@@ -582,8 +594,6 @@ func ImportUserData(ctx context.Context, metaDB *meta.DB, vaultDir string, b Use
 		}
 		desc := strings.TrimSpace(se.Description)
 		so := se.SortOrder
-		cfg := se.Config
-		syncOn := se.SyncEnabled
 		watchOn := se.WatchEnabled
 		patch := meta.SitePatch{
 			GroupID:            &groupID,

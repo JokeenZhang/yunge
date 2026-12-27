@@ -183,4 +183,55 @@ func TestDesignSystemRegressionGuards(t *testing.T) {
 	if MaintHealthLabel("healthy") != "健康" || MaintTaskTypeLabel("pack_cold") != "冷归档" || MaintTaskStatusBadge("running") != "badge-accent" {
 		t.Errorf("maintenance UI label helpers returned unexpected values")
 	}
+
+	// 8. Guard auto-site-sync governance blocks and unified terminology across templates.
+	for _, tplName := range []string{"sites.html", "site_home.html", "discover.html", "admin_subscriptions.html", "backup.html", "jobs.html"} {
+		raw, rErr := fs.ReadFile(embeddedFS, "templates/"+tplName)
+		if rErr != nil {
+			t.Fatalf("read template %s: %v", tplName, rErr)
+		}
+		txt := string(raw)
+		for _, forbidden := range []string{"保存设置", "增量同步", "自动同步"} {
+			if strings.Contains(txt, forbidden) {
+				t.Errorf("template %s still uses deprecated term %q", tplName, forbidden)
+			}
+		}
+		if tplName == "sites.html" {
+			if idx := strings.Index(txt, `class="site-manage-card"`); idx >= 0 {
+				end := strings.Index(txt[idx:], `{{else}}`)
+				section := txt[idx:]
+				if end > 0 {
+					section = txt[idx : idx+end]
+				}
+				if strings.Contains(section, `style="`) {
+					t.Errorf("sites.html .site-manage-card block must not contain inline style attributes")
+				}
+				if strings.Contains(section, "11.5px") {
+					t.Errorf("sites.html .site-manage-card block must not use 11.5px font size")
+				}
+			} else {
+				t.Errorf("sites.html missing .site-manage-card block")
+			}
+		}
+		if tplName == "site_home.html" {
+			if idx := strings.Index(txt, `class="card site-home-header"`); idx >= 0 {
+				end := strings.Index(txt[idx:], `</details>`)
+				section := txt[idx:]
+				if end > 0 {
+					section = txt[idx : idx+end]
+				}
+				if strings.Contains(section, `class="site-home-topbar"`) && strings.Contains(txt[idx:idx+strings.Index(txt[idx:], `<form method="get"`)], `style="`) {
+					t.Errorf("site_home.html header block must not contain inline style attributes")
+				}
+				if migIdx := strings.Index(txt, `class="site-migrate-details"`); migIdx >= 0 && end > 0 && migIdx < idx+end {
+					if strings.Contains(txt[migIdx:idx+end], `style="`) {
+						t.Errorf("site_home.html .site-migrate-details must not contain inline style attributes")
+					}
+				}
+				_ = section
+			} else {
+				t.Errorf("site_home.html missing .site-home-header block")
+			}
+		}
+	}
 }

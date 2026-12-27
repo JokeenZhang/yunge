@@ -142,6 +142,10 @@ func NewSafeHTTPClient(timeout time.Duration) *http.Client {
 			if err := ValidateURLScheme(req.URL.Scheme); err != nil {
 				return err
 			}
+			// Reject embedded credentials on redirect targets to prevent secret leakage or auth confusion.
+			if req.URL.User != nil {
+				return fmt.Errorf("%w: redirect URL must not contain embedded credentials", ErrDisallowedScheme)
+			}
 			// Also pre-validate literal IP redirects before dialing.
 			if addr, err := netip.ParseAddr(req.URL.Hostname()); err == nil && IsBlockedIP(addr) {
 				return fmt.Errorf("%w: redirect to %s", ErrBlockedIP, addr.String())

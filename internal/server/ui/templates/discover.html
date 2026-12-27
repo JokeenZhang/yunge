@@ -198,7 +198,7 @@
       </div>
       <label style="display:flex; align-items:center; gap:6px; padding-top:20px;">
         <input type="checkbox" name="sync_enabled" value="1" {{if .DefaultSyncEnabled}}checked{{end}}>
-        开启增量同步追踪
+        开启自动追更新文章
       </label>
     </div>
 
@@ -218,8 +218,8 @@
           <input type="text" name="exclude_regex" value="{{.DefaultExcludeRegex}}" placeholder="如 /drafts/">
         </div>
         <div>
-          <div class="nav-label" style="padding:0 0 4px;">单站抓取间隔 (ms)</div>
-          <input type="number" name="rate_limit_ms" min="200" max="60000" step="1" value="{{if gt .DefaultRateLimitMS 0}}{{.DefaultRateLimitMS}}{{end}}" placeholder="默认 2000-4000">
+          <div class="nav-label" style="padding:0 0 4px;">单站抓取间隔（毫秒）</div>
+          <input type="number" name="rate_limit_ms" min="0" max="60000" step="1" value="{{if gt .DefaultRateLimitMS 0}}{{.DefaultRateLimitMS}}{{end}}" placeholder="默认 2000–4000">
         </div>
       </div>
       <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:10px;">

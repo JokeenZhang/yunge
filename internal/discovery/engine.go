@@ -40,7 +40,7 @@ const (
 	maxSitemapFetches   = 40
 	maxFeedFetches      = 5
 	maxArchiveDepth     = 5
-	maxSitemapXMLBytes  = 25 << 20
+	maxSitemapXMLBytes  = 10 << 20
 	maxPaginationVisits = 40
 	maxFollowPagesLimit = 200
 )
@@ -54,6 +54,10 @@ type httpStatusError struct {
 
 func (e httpStatusError) Error() string {
 	return fmt.Sprintf("HTTP %d", e.status)
+}
+
+func (e httpStatusError) HTTPStatus() int {
+	return e.status
 }
 
 func isChallengeStatus(status int) bool {
@@ -522,17 +526,22 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 		smCtx, cancelSM := context.WithTimeout(fetchCtx, smBudget)
 		explicitSMs, fallbackSMs := e.findSitemapURLs(smCtx, baseOrigin, site.Config.SitemapURL)
 		smVisited := make(map[string]bool)
+		smBudgetTotal := int64(maxTotalSitemapBytes)
 		for _, sm := range explicitSMs {
-			if smCtx.Err() != nil || activeCount >= maxDiscoveryURLs || len(smVisited) >= maxSitemapFetches {
+			if smCtx.Err() != nil || activeCount >= maxDiscoveryURLs || len(smVisited) >= maxSitemapFetches || smBudgetTotal <= 0 {
 				break
 			}
-			e.walkSitemap(smCtx, sm, host, 0, smVisited, addCandidate)
+			if sErr := e.walkSitemapBudgeted(smCtx, sm, site, 0, smVisited, &smBudgetTotal, sm == site.Config.SitemapURL, addCandidate); sErr != nil {
+				e.logger.Warn("discovery explicit sitemap fetch failed", "url", logging.RedactURL(sm), "err", sErr)
+			}
 		}
 		for _, sm := range fallbackSMs {
-			if smCtx.Err() != nil || activeCount > 0 || activeCount >= maxDiscoveryURLs || len(smVisited) >= maxSitemapFetches {
+			if smCtx.Err() != nil || activeCount > 0 || activeCount >= maxDiscoveryURLs || len(smVisited) >= maxSitemapFetches || smBudgetTotal <= 0 {
 				break
 			}
-			e.walkSitemap(smCtx, sm, host, 0, smVisited, addCandidate)
+			if sErr := e.walkSitemapBudgeted(smCtx, sm, site, 0, smVisited, &smBudgetTotal, false, addCandidate); sErr != nil {
+				e.logger.Warn("discovery fallback sitemap fetch failed", "url", logging.RedactURL(sm), "err", sErr)
+			}
 		}
 		cancelSM()
 		sitemapCount := activeCount
@@ -636,8 +645,12 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 			site.Title = pendingTitle
 		}
 		if discoveredRSSURL != "" && site.Config.RSSURL == "" {
-			site.Config.RSSURL = discoveredRSSURL
-			site.ConfigJSON = ""
+			if meta.ValidateSiteFeedURL(discoveredRSSURL) == nil {
+				site.Config.RSSURL = discoveredRSSURL
+				site.ConfigJSON = ""
+			} else {
+				e.logger.Warn("skip persisting unsafe discovered rss_url", "rss_url", logging.RedactURL(discoveredRSSURL))
+			}
 		}
 		created, uErr := e.metaDB.UpsertSite(ctx, site)
 		if uErr != nil {
@@ -656,27 +669,30 @@ func (e *Engine) DiscoverWithOptions(ctx context.Context, entryURL string, opts 
 		if gErr != nil {
 			e.logger.Warn("reload site before persisting discovered rss_url failed", "site_id", site.ID, "err", gErr)
 		} else if latest.Config.RSSURL == "" {
-			cfg := latest.Config
-			cfg.RSSURL = discoveredRSSURL
-			updated, uErr := e.metaDB.UpdateSite(ctx, latest.ID, meta.SitePatch{Config: &cfg})
-			if uErr != nil {
-				e.logger.Warn("persist discovered rss_url failed", "site_id", latest.ID, "rss_url", logging.RedactURL(discoveredRSSURL), "err", uErr)
+			if vErr := meta.ValidateSiteFeedURL(discoveredRSSURL); vErr != nil {
+				e.logger.Warn("skip persisting unsafe discovered rss_url", "site_id", latest.ID, "rss_url", logging.RedactURL(discoveredRSSURL), "err", vErr)
 			} else {
-				site = updated
-				gName, gIcon := "", ""
-				groupOK := true
-				if site.GroupID != "" {
-					g, grpErr := e.metaDB.GetSiteGroup(ctx, site.GroupID)
-					if grpErr != nil {
-						groupOK = false
-						e.logger.Warn("load site group before syncing site.json failed", "site_id", site.ID, "group_id", site.GroupID, "err", grpErr)
-					} else {
-						gName, gIcon = g.Name, g.Icon
+				rss := discoveredRSSURL
+				updated, uErr := e.metaDB.UpdateSite(ctx, latest.ID, meta.SitePatch{ConfigPatch: &meta.SiteConfigPatch{RSSURL: &rss}})
+				if uErr != nil {
+					e.logger.Warn("persist discovered rss_url failed", "site_id", latest.ID, "rss_url", logging.RedactURL(discoveredRSSURL), "err", uErr)
+				} else {
+					site = updated
+					gName, gIcon := "", ""
+					groupOK := true
+					if site.GroupID != "" {
+						g, grpErr := e.metaDB.GetSiteGroup(ctx, site.GroupID)
+						if grpErr != nil {
+							groupOK = false
+							e.logger.Warn("load site group before syncing site.json failed", "site_id", site.ID, "group_id", site.GroupID, "err", grpErr)
+						} else {
+							gName, gIcon = g.Name, g.Icon
+						}
 					}
-				}
-				if groupOK {
-					if sErr := vault.SyncSiteMeta(e.vaultDir, site, gName, gIcon); sErr != nil {
-						e.logger.Warn("sync site.json after persisting rss_url failed", "site_id", site.ID, "err", sErr)
+					if groupOK {
+						if sErr := vault.SyncSiteMeta(e.vaultDir, site, gName, gIcon); sErr != nil {
+							e.logger.Warn("sync site.json after persisting rss_url failed", "site_id", site.ID, "err", sErr)
+						}
 					}
 				}
 			}
@@ -717,14 +733,9 @@ func (e *Engine) persistSiteSyncSummary(ctx context.Context, siteID string, summ
 	if siteID == "" {
 		return
 	}
-	latest, err := e.metaDB.GetSite(ctx, siteID)
-	if err != nil {
-		e.logger.Warn("reload site before saving sync summary failed", "site_id", siteID, "err", err)
-		return
-	}
-	cfg := latest.Config
-	cfg.LastSyncSummary = &summary
-	updated, uErr := e.metaDB.UpdateSite(ctx, latest.ID, meta.SitePatch{Config: &cfg})
+	updated, uErr := e.metaDB.UpdateSiteSyncSummary(ctx, siteID, func(cur *meta.SiteSyncSummary) {
+		*cur = summary
+	}, nil, nil, false)
 	if uErr != nil {
 		e.logger.Warn("persist site sync summary failed", "site_id", siteID, "err", uErr)
 		return
@@ -747,83 +758,6 @@ func normalizeUniqueSorted(items []string) []string {
 	return out
 }
 
-// SyncSite re-runs discovery for a tracked site using its persisted discovery configuration,
-// filters out already-archived articles, enqueues only newly discovered URLs, and records
-// a sync summary regardless of whether automatic SyncEnabled is turned on.
-func (e *Engine) SyncSite(ctx context.Context, targetURL, siteID string) (int, error) {
-	var site meta.Site
-	if strings.TrimSpace(siteID) != "" {
-		s, err := e.metaDB.GetSite(ctx, siteID)
-		if err != nil {
-			e.logger.Warn("site sync load site failed", "site_id", siteID, "err", err)
-			return 0, fmt.Errorf("load site for sync: %w", err)
-		}
-		site = s
-	}
-
-	entryURL := strings.TrimSpace(targetURL)
-	if site.ID != "" {
-		savedEntry := strings.TrimSpace(site.Config.DiscoveryEntryURL)
-		if savedEntry != "" && (entryURL == "" || strings.TrimRight(entryURL, "/") == strings.TrimRight(site.BaseURL, "/")) {
-			entryURL = savedEntry
-		} else if entryURL == "" {
-			entryURL = site.BaseURL
-		}
-	}
-	opts := fromSiteDiscoveryOptions(site.Config.DiscoveryOptions)
-
-	view, err := e.DiscoverWithOptions(ctx, entryURL, opts)
-	if err != nil {
-		e.persistSiteSyncSummary(ctx, site.ID, meta.SiteSyncSummary{
-			At:    meta.NowRFC3339(),
-			Error: err.Error(),
-		})
-		return 0, err
-	}
-
-	// Re-read the latest site row after network probing so concurrent edits to sync_enabled,
-	// group_id, or selected_prefixes made during discovery are never clobbered.
-	commitSite := site
-	targetSiteID := site.ID
-	if targetSiteID == "" {
-		targetSiteID = view.Site.ID
-	}
-	if targetSiteID != "" {
-		latest, gErr := e.metaDB.GetSite(ctx, targetSiteID)
-		if gErr != nil {
-			e.logger.Warn("reload site before sync commit failed; falling back to snapshot", "site_id", targetSiteID, "err", gErr)
-		} else {
-			commitSite = latest
-		}
-	}
-
-	res, err := e.Commit(ctx, view.BatchID, CommitRequest{
-		SelectedPrefixes:   commitSite.Config.SelectedPrefixes,
-		GroupID:            commitSite.GroupID,
-		SyncEnabled:        commitSite.SyncEnabled,
-		IncludeIncomplete:  false,
-		ExpandYearPrefixes: true,
-	})
-	if err != nil {
-		e.persistSiteSyncSummary(ctx, site.ID, meta.SiteSyncSummary{
-			At:              meta.NowRFC3339(),
-			DiscoveredTotal: view.Total,
-			Error:           err.Error(),
-		})
-		return 0, err
-	}
-
-	e.logger.Info("site sync finished",
-		"site_id", res.SiteID,
-		"entry_url", logging.RedactURL(entryURL),
-		"discovered", res.DiscoveredTotal,
-		"filtered_archived", res.FilteredArchived,
-		"enqueued", res.EnqueuedCount,
-		"skipped", res.SkippedCount,
-	)
-	return res.EnqueuedCount, nil
-}
-
 // Commit marks selected candidates from a Dry-Run batch, updates site config/group as tracked,
 // syncs site.json, and enqueues capture_static jobs at PrioritySiteHarvest (80).
 func (e *Engine) Commit(ctx context.Context, batchID string, req CommitRequest) (CommitResult, error) {
@@ -832,25 +766,43 @@ func (e *Engine) Commit(ctx context.Context, batchID string, req CommitRequest) 
 		return CommitResult{}, err
 	}
 
-	var incRE, excRE *regexp.Regexp
-	incPattern := strings.TrimSpace(req.IncludeRegex)
-	if !req.ClearEmptyRegex && incPattern == "" && len(view.Site.Config.IncludePatterns) > 0 {
-		incPattern = strings.TrimSpace(view.Site.Config.IncludePatterns[0])
-	}
-	if incPattern != "" {
-		incRE, err = regexp.Compile(incPattern)
-		if err != nil {
-			return CommitResult{}, fmt.Errorf("invalid include_regex: %w", err)
+	var incREs, excREs []*regexp.Regexp
+	if strings.TrimSpace(req.IncludeRegex) != "" {
+		re, cErr := regexp.Compile(strings.TrimSpace(req.IncludeRegex))
+		if cErr != nil {
+			return CommitResult{}, fmt.Errorf("invalid include_regex: %w", cErr)
+		}
+		incREs = append(incREs, re)
+	} else if !req.ClearEmptyRegex {
+		for _, pat := range view.Site.Config.IncludePatterns {
+			p := strings.TrimSpace(pat)
+			if p == "" {
+				continue
+			}
+			re, cErr := regexp.Compile(p)
+			if cErr != nil {
+				return CommitResult{}, fmt.Errorf("invalid include_regex: %w", cErr)
+			}
+			incREs = append(incREs, re)
 		}
 	}
-	excPattern := strings.TrimSpace(req.ExcludeRegex)
-	if !req.ClearEmptyRegex && excPattern == "" && len(view.Site.Config.ExcludePatterns) > 0 {
-		excPattern = strings.TrimSpace(view.Site.Config.ExcludePatterns[0])
-	}
-	if excPattern != "" {
-		excRE, err = regexp.Compile(excPattern)
-		if err != nil {
-			return CommitResult{}, fmt.Errorf("invalid exclude_regex: %w", err)
+	if strings.TrimSpace(req.ExcludeRegex) != "" {
+		re, cErr := regexp.Compile(strings.TrimSpace(req.ExcludeRegex))
+		if cErr != nil {
+			return CommitResult{}, fmt.Errorf("invalid exclude_regex: %w", cErr)
+		}
+		excREs = append(excREs, re)
+	} else if !req.ClearEmptyRegex {
+		for _, pat := range view.Site.Config.ExcludePatterns {
+			p := strings.TrimSpace(pat)
+			if p == "" {
+				continue
+			}
+			re, cErr := regexp.Compile(p)
+			if cErr != nil {
+				return CommitResult{}, fmt.Errorf("invalid exclude_regex: %w", cErr)
+			}
+			excREs = append(excREs, re)
 		}
 	}
 
@@ -900,6 +852,8 @@ func (e *Engine) Commit(ctx context.Context, batchID string, req CommitRequest) 
 		cfg.RemoveSelectors = req.RemoveSelectors
 	}
 	if req.ClearEmptyRegex {
+		incPattern := strings.TrimSpace(req.IncludeRegex)
+		excPattern := strings.TrimSpace(req.ExcludeRegex)
 		if incPattern != "" {
 			cfg.IncludePatterns = []string{incPattern}
 		} else {
@@ -979,11 +933,23 @@ func (e *Engine) Commit(ctx context.Context, batchID string, req CommitRequest) 
 		} else {
 			matched = c.Decision == "pending" || (req.IncludeIncomplete && c.IsIncomplete)
 		}
-		if matched && incRE != nil && !incRE.MatchString(c.CanonicalURL) {
-			matched = false
+		if matched && len(incREs) > 0 {
+			hit := false
+			for _, re := range incREs {
+				if re.MatchString(c.CanonicalURL) {
+					hit = true
+					break
+				}
+			}
+			matched = hit
 		}
-		if matched && excRE != nil && excRE.MatchString(c.CanonicalURL) {
-			matched = false
+		if matched && len(excREs) > 0 {
+			for _, re := range excREs {
+				if re.MatchString(c.CanonicalURL) {
+					matched = false
+					break
+				}
+			}
 		}
 		if !matched {
 			if c.Decision != "already_archived" {
@@ -1222,41 +1188,154 @@ type urlSetXML struct {
 }
 
 func (e *Engine) walkSitemap(ctx context.Context, smURL, targetHost string, depth int, visited map[string]bool, add func(string, string, string)) {
-	if ctx.Err() != nil || depth > maxSitemapDepth || len(visited) >= maxSitemapFetches {
-		return
-	}
-	canonSM, smHost, err := capture.CanonicalizeURL(smURL)
-	if err != nil || smHost != targetHost || visited[canonSM] {
-		return
-	}
-	visited[canonSM] = true
-	raw, ct, err := e.fetchRaw(ctx, canonSM, maxSitemapXMLBytes)
-	if err != nil {
-		return
-	}
-	data := raw
-	if strings.HasSuffix(strings.ToLower(canonSM), ".gz") || strings.Contains(strings.ToLower(ct), "gzip") {
-		gr, gErr := gzip.NewReader(bytes.NewReader(raw))
-		if gErr != nil {
-			return
-		}
-		decompressed, dErr := io.ReadAll(io.LimitReader(gr, maxSitemapXMLBytes+1))
-		_ = gr.Close()
-		if dErr != nil || int64(len(decompressed)) > maxSitemapXMLBytes {
-			return
-		}
-		data = decompressed
-	}
+	budget := int64(maxTotalSitemapBytes)
+	_ = e.walkSitemapBudgeted(ctx, smURL, meta.Site{Host: targetHost}, depth, visited, &budget, false, add)
+}
 
+func (e *Engine) walkSitemapConditional(
+	ctx context.Context,
+	smURL string,
+	site meta.Site,
+	budget *int64,
+	add func(string, string, string),
+) (etag, lastMod string, notModified, isSingle bool, err error) {
+	canonSM, _, cErr := capture.CanonicalizeURL(smURL)
+	if cErr != nil {
+		return "", "", false, false, cErr
+	}
+	raw, ct, newETag, newLastMod, nm, ceGzip, fErr := e.fetchRawConditional(ctx, canonSM, maxSitemapXMLBytes, site.SitemapETag, site.SitemapLastModified)
+	if fErr != nil {
+		return "", "", false, false, fErr
+	}
+	if nm {
+		return newETag, newLastMod, true, true, nil
+	}
+	data, dErr := decodeSitemapBody(raw, canonSM, ct, ceGzip, budget)
+	if dErr != nil {
+		return "", "", false, false, dErr
+	}
 	var idx sitemapIndexXML
-	if err := xml.Unmarshal(data, &idx); err == nil && len(idx.Sitemaps) > 0 {
+	if xmlErr := xml.Unmarshal(data, &idx); xmlErr == nil && len(idx.Sitemaps) > 0 {
+		visited := map[string]bool{canonSM: true}
+		var criticalErr error
 		for _, sm := range idx.Sitemaps {
 			if IsTaxonomySitemapURL(sm.Loc) {
 				continue
 			}
-			e.walkSitemap(ctx, sm.Loc, targetHost, depth+1, visited, add)
+			if sErr := e.walkSitemapBudgeted(ctx, sm.Loc, site, 1, visited, budget, false, add); sErr != nil {
+				e.logger.Warn("child sitemap fetch failed", "site_id", site.ID, "url", logging.RedactURL(sm.Loc), "err", sErr)
+				if isCriticalSyncErr(sErr) && criticalErr == nil {
+					criticalErr = sErr
+				}
+			}
 		}
-		return
+		return "", "", false, false, criticalErr
+	}
+	var set urlSetXML
+	if xmlErr := xml.Unmarshal(data, &set); xmlErr == nil {
+		for _, u := range set.URLs {
+			add(u.Loc, "sitemap", u.LastMod)
+		}
+		return newETag, newLastMod, false, true, nil
+	}
+	return "", "", false, false, fmt.Errorf("invalid sitemap XML")
+}
+
+func isCriticalSyncErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, security.ErrResponseTooLarge) {
+		return true
+	}
+	var stErr httpStatusError
+	if errors.As(err, &stErr) {
+		return stErr.status == http.StatusTooManyRequests || stErr.status == http.StatusServiceUnavailable
+	}
+	return false
+}
+
+func decodeSitemapBody(raw []byte, canonSM, ct string, ceGzip bool, budget *int64) ([]byte, error) {
+	data := raw
+	isGZPath := false
+	if u, pErr := url.Parse(canonSM); pErr == nil {
+		isGZPath = strings.HasSuffix(strings.ToLower(u.Path), ".gz")
+	} else {
+		isGZPath = strings.HasSuffix(strings.ToLower(canonSM), ".gz")
+	}
+	// Prevent double gzip decompression when Content-Encoding: gzip was already decoded by ReadLimitedBody.
+	if !ceGzip && (isGZPath || strings.Contains(strings.ToLower(ct), "gzip")) {
+		gr, gErr := gzip.NewReader(bytes.NewReader(raw))
+		if gErr != nil {
+			return nil, gErr
+		}
+		decompressed, dErr := io.ReadAll(io.LimitReader(gr, maxSitemapXMLBytes+1))
+		_ = gr.Close()
+		if dErr != nil || int64(len(decompressed)) > maxSitemapXMLBytes {
+			return nil, security.ErrResponseTooLarge
+		}
+		data = decompressed
+	}
+	if budget != nil {
+		if int64(len(data)) > *budget {
+			return nil, security.ErrResponseTooLarge
+		}
+		*budget -= int64(len(data))
+	}
+	return data, nil
+}
+
+func (e *Engine) walkSitemapBudgeted(
+	ctx context.Context,
+	smURL string,
+	site meta.Site,
+	depth int,
+	visited map[string]bool,
+	budget *int64,
+	allowCrossHost bool,
+	add func(string, string, string),
+) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if depth > maxSitemapDepth || len(visited) >= maxSitemapFetches || (budget != nil && *budget <= 0) {
+		return nil
+	}
+	canonSM, smHost, err := capture.CanonicalizeURL(smURL)
+	if err != nil {
+		return err
+	}
+	if !allowCrossHost && !allowedSiteHost(smHost, site) {
+		return nil
+	}
+	if visited[canonSM] {
+		return nil
+	}
+	visited[canonSM] = true
+	raw, ct, _, _, _, ceGzip, err := e.fetchRawConditional(ctx, canonSM, maxSitemapXMLBytes, "", "")
+	if err != nil {
+		return err
+	}
+	data, dErr := decodeSitemapBody(raw, canonSM, ct, ceGzip, budget)
+	if dErr != nil {
+		return dErr
+	}
+
+	var idx sitemapIndexXML
+	if err := xml.Unmarshal(data, &idx); err == nil && len(idx.Sitemaps) > 0 {
+		var criticalErr error
+		for _, sm := range idx.Sitemaps {
+			if IsTaxonomySitemapURL(sm.Loc) {
+				continue
+			}
+			if sErr := e.walkSitemapBudgeted(ctx, sm.Loc, site, depth+1, visited, budget, false, add); sErr != nil {
+				e.logger.Warn("nested sitemap fetch failed", "site_id", site.ID, "url", logging.RedactURL(sm.Loc), "err", sErr)
+				if isCriticalSyncErr(sErr) && criticalErr == nil {
+					criticalErr = sErr
+				}
+			}
+		}
+		return criticalErr
 	}
 	var set urlSetXML
 	if err := xml.Unmarshal(data, &set); err == nil && len(set.URLs) > 0 {
@@ -1264,21 +1343,27 @@ func (e *Engine) walkSitemap(ctx context.Context, smURL, targetHost string, dept
 			add(u.Loc, "sitemap", u.LastMod)
 		}
 	}
+	return nil
 }
 
 func (e *Engine) discoverFeed(ctx context.Context, feedURL string, add func(string, string, string)) bool {
+	ok, _ := e.discoverFeedWithErr(ctx, feedURL, add)
+	return ok
+}
+
+func (e *Engine) discoverFeedWithErr(ctx context.Context, feedURL string, add func(string, string, string)) (bool, error) {
 	raw, _, err := e.fetchRaw(ctx, feedURL, 5<<20)
 	if err != nil {
-		return false
+		return false, err
 	}
 	_, items, err := connectors.ParseFeed(raw)
 	if err != nil {
-		return false
+		return false, err
 	}
 	for _, it := range items {
 		add(it.URL, "rss", it.Published)
 	}
-	return true
+	return true, nil
 }
 
 func (e *Engine) crawlArchives(ctx context.Context, seeds []string, targetHost string, useBrowserFallback bool, maxPages int, add func(string, string, string), markArchive func(string)) (string, string, string) {
@@ -1439,7 +1524,13 @@ func (e *Engine) fetchHTMLWithFallback(ctx context.Context, targetURL string, us
 		return rResp.HTML, "text/html", nil
 	}
 	if e.renderer != nil && e.renderer.Enabled() {
+		if statusErr.status != 0 {
+			return "", "", fmt.Errorf("%w: 目标站点触发反爬/限流校验（%w），请勾选「遇 403/反爬时尝试浏览器渲染降级」后重试，或使用浏览器扩展剪藏", ErrAntiBotBlocked, statusErr)
+		}
 		return "", "", fmt.Errorf("%w: 目标站点触发反爬/限流校验，请勾选「遇 403/反爬时尝试浏览器渲染降级」后重试，或使用浏览器扩展剪藏", ErrAntiBotBlocked)
+	}
+	if statusErr.status != 0 {
+		return "", "", fmt.Errorf("%w: 目标站点触发反爬/限流校验（%w），建议启用 Playwright 渲染容器（browser profile）或使用浏览器扩展剪藏", ErrAntiBotBlocked, statusErr)
 	}
 	return "", "", fmt.Errorf("%w: 目标站点触发反爬/限流校验，建议启用 Playwright 渲染容器（browser profile）或使用浏览器扩展剪藏", ErrAntiBotBlocked)
 }

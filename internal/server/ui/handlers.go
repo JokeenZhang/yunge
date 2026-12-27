@@ -882,10 +882,37 @@ func (h *Handler) SiteHomePage(w http.ResponseWriter, r *http.Request) {
 		"Filter":            filter,
 		"ReaderListContext": cleanReaderListContextURL("/sites/"+pubSiteID, r.URL.Query()),
 		"Flash":             strings.TrimSpace(r.URL.Query().Get("msg")),
+		"FlashError":        strings.TrimSpace(r.URL.Query().Get("err")),
 	})
 }
 
-// SiteSyncSubmit handles POST /sites/{id}/sync triggering incremental site discovery.
+func safeReturnToWithHash(raw, fallback string) string {
+	ret := strings.TrimSpace(raw)
+	if ret == "" || !strings.HasPrefix(ret, "/") || strings.HasPrefix(ret, "//") || strings.Contains(ret, `\`) {
+		return fallback
+	}
+	for _, r := range ret {
+		if r < 0x20 || r == 0x7f {
+			return fallback
+		}
+	}
+	u, err := url.Parse(ret)
+	if err != nil || u.Scheme != "" || u.Host != "" || !strings.HasPrefix(u.Path, "/") {
+		return fallback
+	}
+	frag := u.Fragment
+	u.Fragment = ""
+	out := u.RequestURI()
+	if frag != "" {
+		if strings.ContainsAny(frag, "\r\n\\<>\"'") {
+			return out
+		}
+		out += "#" + frag
+	}
+	return out
+}
+
+// SiteSyncSubmit handles POST /sites/{id}/sync triggering manual site check.
 func (h *Handler) SiteSyncSubmit(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	site, err := h.metaDB.GetSite(r.Context(), id)
@@ -893,19 +920,31 @@ func (h *Handler) SiteSyncSubmit(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	entryURL := site.BaseURL
-	if saved := strings.TrimSpace(site.Config.DiscoveryEntryURL); saved != "" {
-		entryURL = saved
-	}
-	job, err := h.scheduler.Enqueue(r.Context(), "discover_site", entryURL, site.ID, "", queue.PrioritySiteHarvest)
+	_ = r.ParseForm()
+	ret := safeReturnToWithHash(r.FormValue("return_to"), "/sites/"+site.PublicID())
+	entryURL := site.EffectiveDiscoveryEntryURL()
+	job, err := h.scheduler.EnqueueWithOptions(
+		r.Context(), "discover_site", entryURL, site.ID, "", queue.PrioritySiteHarvest,
+		queue.EnqueueOptions{ForceOverwrite: true},
+	)
 	if err != nil {
-		http.Redirect(w, r, "/sites/"+site.PublicID()+"?msg="+urlQueryEscape("触发检查失败："+err.Error()), http.StatusSeeOther)
+		http.Redirect(w, r, appendQueryWithHash(ret, "err", "触发检查失败："+err.Error()), http.StatusSeeOther)
 		return
 	}
 	if h.runner != nil {
 		h.runner.NotifyJob()
 	}
-	http.Redirect(w, r, "/sites/"+site.PublicID()+"?msg="+urlQueryEscape(fmt.Sprintf("已加入增量检查任务 #%d，完成后自动过滤已归档并入队新文章", job.ID)), http.StatusSeeOther)
+	http.Redirect(w, r, appendQueryWithHash(ret, "msg", fmt.Sprintf("已加入新文章检查任务 #%d，完成后自动过滤已归档并入队新文章", job.ID)), http.StatusSeeOther)
+}
+
+func appendQueryWithHash(rawURL, key, val string) string {
+	base := rawURL
+	frag := ""
+	if idx := strings.IndexByte(rawURL, '#'); idx >= 0 {
+		base = rawURL[:idx]
+		frag = rawURL[idx:]
+	}
+	return appendQueryMsg(base, key, val) + frag
 }
 
 // DiscoverPage renders the Dry-Run whole-site or GitHub repo discovery wizard.
@@ -2850,6 +2889,11 @@ func (h *Handler) UpdateSiteSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ret := safeReturnToWithHash(r.FormValue("return_to"), "/manage#site-"+existing.PublicID())
+	redirectErr := func(msg string) {
+		http.Redirect(w, r, appendQueryWithHash(ret, "err", msg), http.StatusSeeOther)
+	}
+
 	title := existing.Title
 	if v := strings.TrimSpace(r.FormValue("title")); v != "" {
 		title = v
@@ -2859,23 +2903,45 @@ func (h *Handler) UpdateSiteSubmit(w http.ResponseWriter, r *http.Request) {
 		mode = v
 	}
 	groupID := strings.TrimSpace(r.FormValue("group_id"))
-	cfg := existing.Config
+	cfgPatch := &meta.SiteConfigPatch{}
+	newSelector := existing.Config.ContentSelector
 	if _, ok := r.Form["content_selector"]; ok {
-		cfg.ContentSelector = strings.TrimSpace(r.FormValue("content_selector"))
+		s := strings.TrimSpace(r.FormValue("content_selector"))
+		cfgPatch.ContentSelector = &s
+		newSelector = s
 	}
 	if _, ok := r.Form["rate_limit_ms"]; ok {
 		rawRL := strings.TrimSpace(r.FormValue("rate_limit_ms"))
 		if rawRL == "" || rawRL == "0" {
-			cfg.RateLimitMS = 0
+			z := 0
+			cfgPatch.RateLimitMS = &z
 		} else {
 			rl, pErr := strconv.Atoi(rawRL)
 			if pErr != nil || meta.ValidateSiteRateLimitMS(rl) != nil {
-				http.Redirect(w, r, "/manage?err="+urlQueryEscape("抓取间隔必须是 0（默认 2000-4000ms）或 200 到 60000 之间的整数（毫秒）"), http.StatusSeeOther)
+				redirectErr("单站抓取间隔必须是 0（默认 2000–4000 毫秒）或 200 到 60000 之间的整数（毫秒）")
 				return
 			}
-			cfg.RateLimitMS = rl
+			cfgPatch.RateLimitMS = &rl
 		}
 	}
+	if _, ok := r.Form["rss_url"]; ok {
+		s := strings.TrimSpace(r.FormValue("rss_url"))
+		cfgPatch.RSSURL = &s
+	}
+	if _, ok := r.Form["sitemap_url"]; ok {
+		s := strings.TrimSpace(r.FormValue("sitemap_url"))
+		cfgPatch.SitemapURL = &s
+	}
+	if rawSyncInt := strings.TrimSpace(r.FormValue("sync_interval_hours")); rawSyncInt != "" {
+		iv, pErr := strconv.Atoi(rawSyncInt)
+		if pErr != nil || meta.ValidateSiteSyncIntervalHours(iv, false) != nil {
+			redirectErr(fmt.Sprintf("追更周期必须是 %d 到 %d 之间的整数（小时）", meta.MinSiteSyncIntervalHours, meta.MaxSiteSyncIntervalHours))
+			return
+		}
+		cfgPatch.SyncIntervalHours = &iv
+	}
+
+	syncEnabled := r.FormValue("sync_enabled") == "1"
 	watchEnabled := r.FormValue("watch_enabled") == "1"
 	watchInterval := existing.WatchIntervalHours
 	if watchInterval <= 0 {
@@ -2884,44 +2950,51 @@ func (h *Handler) UpdateSiteSubmit(w http.ResponseWriter, r *http.Request) {
 	if rawInt := strings.TrimSpace(r.FormValue("watch_interval_hours")); rawInt != "" {
 		iv, pErr := strconv.Atoi(rawInt)
 		if pErr != nil || iv < 1 || iv > 720 {
-			http.Redirect(w, r, "/manage?err="+urlQueryEscape("巡检周期必须是 1 到 720 之间的整数（小时）"), http.StatusSeeOther)
+			redirectErr("正文巡检周期必须是 1 到 720 之间的整数（小时）")
 			return
 		}
 		watchInterval = iv
+	}
+
+	autoDisabledSync := existing.Mode == "tracked" && mode == "adhoc" && existing.SyncEnabled
+	if mode == "adhoc" && autoDisabledSync && r.FormValue("sync_enabled") == "1" {
+		// Downgrading tracked -> adhoc should auto-disable sync_enabled even if the checkbox stayed checked in the form.
+		syncEnabled = false
 	}
 
 	updated, err := h.metaDB.UpdateSite(r.Context(), id, meta.SitePatch{
 		Title:              &title,
 		Mode:               &mode,
 		GroupID:            &groupID,
-		Config:             &cfg,
+		ConfigPatch:        cfgPatch,
+		SyncEnabled:        &syncEnabled,
 		WatchEnabled:       &watchEnabled,
 		WatchIntervalHours: &watchInterval,
 	})
 	if err != nil {
-		http.Redirect(w, r, "/manage?msg="+urlQueryEscape("更新站点失败："+err.Error()), http.StatusSeeOther)
+		redirectErr("更新站点失败：" + err.Error())
 		return
 	}
 	gName, gIcon := "", ""
 	if updated.GroupID != "" {
-		if g, err := h.metaDB.GetSiteGroup(r.Context(), updated.GroupID); err == nil {
+		if g, gErr := h.metaDB.GetSiteGroup(r.Context(), updated.GroupID); gErr == nil {
 			gName, gIcon = g.Name, g.Icon
 		}
 	}
 	if err := vault.SyncSiteMeta(h.vaultDir, updated, gName, gIcon); err != nil {
 		h.logger.Error("sync site.json failed", "site_id", id, "err", err)
 	}
-	ret := strings.TrimSpace(r.FormValue("return_to"))
-	if ret == "" || !strings.HasPrefix(ret, "/") || strings.HasPrefix(ret, "//") || strings.HasPrefix(ret, "/\\") {
-		ret = "/manage"
+	msg := "已保存站点设置"
+	if autoDisabledSync {
+		msg = "已保存站点设置（切换为零散单篇后已自动关闭自动追更）"
 	}
-	target := appendQueryMsg(ret, "msg", "已保存站点设置")
-	if strings.TrimSpace(cfg.ContentSelector) != strings.TrimSpace(existing.Config.ContentSelector) {
+	target := appendQueryWithHash(ret, "msg", msg)
+	if strings.TrimSpace(newSelector) != strings.TrimSpace(existing.Config.ContentSelector) {
 		_, allCnt, cErr := h.countSiteRecapturableArticles(r.Context(), updated.ID)
 		if cErr != nil {
 			h.logger.Warn("count recapturable articles after selector update failed", "site_id", updated.ID, "err", cErr)
 		} else if allCnt > 0 {
-			target = appendQueryMsg(target, "recapture_site", updated.PublicID())
+			target = appendQueryWithHash(target, "recapture_site", updated.PublicID())
 		}
 	}
 	http.Redirect(w, r, target, http.StatusSeeOther)
@@ -3117,16 +3190,9 @@ func (h *Handler) MigrateSiteSubmit(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/manage?err="+urlQueryEscape("请求参数无效"), http.StatusSeeOther)
 		return
 	}
-	returnTo := strings.TrimSpace(r.FormValue("return_to"))
-	if returnTo == "" || !strings.HasPrefix(returnTo, "/") || strings.HasPrefix(returnTo, "//") || strings.HasPrefix(returnTo, "/\\") {
-		returnTo = "/manage"
-	}
+	returnTo := safeReturnToWithHash(r.FormValue("return_to"), "/manage")
 	redirectWith := func(key, val string) {
-		sep := "?"
-		if strings.Contains(returnTo, "?") {
-			sep = "&"
-		}
-		http.Redirect(w, r, returnTo+sep+key+"="+urlQueryEscape(val), http.StatusSeeOther)
+		http.Redirect(w, r, appendQueryWithHash(returnTo, key, val), http.StatusSeeOther)
 	}
 	var contentSel, sitemapURL, rssURL *string
 	if v := r.Form["content_selector"]; len(v) > 0 && strings.TrimSpace(v[0]) != "" {
@@ -3167,13 +3233,17 @@ func (h *Handler) MigrateSiteSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 	msg := "已迁移至 " + updated.BaseURL + "（原归档路径保持不变，后续新文章将标记「新地址」）"
 	if r.FormValue("trigger_sync") == "1" && h.scheduler != nil {
-		if _, jErr := h.scheduler.Enqueue(r.Context(), "discover_site", updated.BaseURL, updated.ID, "", queue.PrioritySiteHarvest); jErr != nil {
+		entryURL := updated.EffectiveDiscoveryEntryURL()
+		if _, jErr := h.scheduler.EnqueueWithOptions(
+			r.Context(), "discover_site", entryURL, updated.ID, "", queue.PrioritySiteHarvest,
+			queue.EnqueueOptions{ForceOverwrite: true},
+		); jErr != nil {
 			h.logger.Warn("ui enqueue post-migration sync failed", "site_id", updated.ID, "err", jErr)
 		} else {
 			if h.runner != nil {
 				h.runner.NotifyJob()
 			}
-			msg += "，已加入增量抓取队列"
+			msg += "，已加入新文章检查队列"
 		}
 	}
 	redirectWith("msg", msg)

@@ -1431,6 +1431,9 @@ func CanonicalizeURL(raw string) (string, string, error) {
 	if err := security.ValidateURLScheme(u.Scheme); err != nil {
 		return "", "", err
 	}
+	if u.User != nil {
+		return "", "", fmt.Errorf("URL must not contain embedded credentials")
+	}
 	host := strings.ToLower(u.Hostname())
 	if host == "" {
 		return "", "", fmt.Errorf("missing host")

@@ -32,12 +32,17 @@ type SiteDiscoveryOptions struct {
 
 // SiteSyncSummary records the outcome of the most recent site sync / discovery commit.
 type SiteSyncSummary struct {
-	At               string `json:"at,omitempty"`
-	DiscoveredTotal  int    `json:"discovered_total,omitempty"`
-	FilteredArchived int    `json:"filtered_archived,omitempty"`
-	EnqueuedCount    int    `json:"enqueued_count,omitempty"`
-	SkippedCount     int    `json:"skipped_count,omitempty"`
-	Error            string `json:"error,omitempty"`
+	At                  string `json:"at,omitempty"`
+	DiscoveredTotal     int    `json:"discovered_total,omitempty"`
+	FilteredArchived    int    `json:"filtered_archived,omitempty"`
+	EnqueuedCount       int    `json:"enqueued_count,omitempty"`
+	SkippedCount        int    `json:"skipped_count,omitempty"`
+	TruncatedCount      int    `json:"truncated_count,omitempty"`
+	ConsecutiveFailures int    `json:"consecutive_failures,omitempty"`
+	NextRetryAfter      string `json:"next_retry_after,omitempty"`
+	Source              string `json:"source,omitempty"`
+	NotModified         bool   `json:"not_modified,omitempty"`
+	Error               string `json:"error,omitempty"`
 }
 
 // SiteConfig stores per-site extraction and politeness overrides inside sites.config_json.
@@ -49,6 +54,7 @@ type SiteConfig struct {
 	SitemapURL        string                `json:"sitemap_url,omitempty"`
 	RSSURL            string                `json:"rss_url,omitempty"`
 	RateLimitMS       int                   `json:"rate_limit_ms,omitempty"`
+	SyncIntervalHours int                   `json:"sync_interval_hours,omitempty"`
 	DiscoveryEntryURL string                `json:"discovery_entry_url,omitempty"`
 	DiscoveryOptions  *SiteDiscoveryOptions `json:"discovery_options,omitempty"`
 	SelectedPrefixes  []string              `json:"selected_prefixes,omitempty"`
@@ -125,6 +131,22 @@ func (s Site) PublicID() string {
 // IsMonitored reports whether the site is a tracked blogger with incremental sync or content watch enabled.
 func (s Site) IsMonitored() bool {
 	return s.Mode == "tracked" && (s.SyncEnabled || s.WatchEnabled)
+}
+
+// EffectiveDiscoveryEntryURL returns the canonical entry URL used for both manual and automatic sync.
+func (s Site) EffectiveDiscoveryEntryURL() string {
+	if saved := strings.TrimSpace(s.Config.DiscoveryEntryURL); saved != "" {
+		return saved
+	}
+	return strings.TrimSpace(s.BaseURL)
+}
+
+// EffectiveSyncIntervalHours returns the configured sync interval clamped to the default when unset.
+func (s Site) EffectiveSyncIntervalHours() int {
+	if s.Config.SyncIntervalHours >= MinSiteSyncIntervalHours && s.Config.SyncIntervalHours <= MaxSiteSyncIntervalHours {
+		return s.Config.SyncIntervalHours
+	}
+	return DefaultSiteSyncIntervalHours
 }
 
 // FilterMonitoredSites returns tracked sites that have incremental sync or content watch enabled.

@@ -731,6 +731,8 @@ func SyncArticleMetaWithDB(ctx context.Context, vaultDir string, metaDB *meta.DB
 // SyncSiteMeta atomically writes vault/sites/<site_key>/site.json for tracked sites
 // or adhoc sites with site-level content watching enabled; removes stale site.json otherwise.
 func SyncSiteMeta(vaultDir string, s meta.Site, groupName, groupIcon string) error {
+	unlock := LockSite(vaultDir, SanitizeSiteKey(s.SiteKey))
+	defer unlock()
 	siteDir := filepath.Join(vaultDir, "sites", SanitizeSiteKey(s.SiteKey))
 	siteJSON := filepath.Join(siteDir, "site.json")
 	if s.Mode != "tracked" && !s.WatchEnabled && s.MigratedAt == "" && len(s.PreviousHosts) == 0 {

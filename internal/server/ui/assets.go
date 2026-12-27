@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/yunge-org/yunge/internal/db/meta"
 	"github.com/yunge-org/yunge/internal/logging"
 	"github.com/yunge-org/yunge/internal/triage"
 )
@@ -100,6 +101,27 @@ func LoadSharedAssets(logger *slog.Logger) (*SharedAssets, error) {
 		},
 		"archiveLabel": archiveLabelText,
 		"archiveDesc":  archiveDescText,
+		"syncBackoffActive": func(summary *meta.SiteSyncSummary) bool {
+			if summary == nil || strings.TrimSpace(summary.NextRetryAfter) == "" {
+				return false
+			}
+			for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+				if t, err := time.Parse(layout, strings.TrimSpace(summary.NextRetryAfter)); err == nil {
+					return t.After(time.Now())
+				}
+			}
+			return false
+		},
+		"syncSourceLabel": func(src string) string {
+			switch strings.ToLower(strings.TrimSpace(src)) {
+			case "auto":
+				return "自动追更"
+			case "manual":
+				return "手动检查"
+			default:
+				return ""
+			}
+		},
 		"archiveTooltip": func(status, detail string) string {
 			if d := strings.TrimSpace(detail); d != "" {
 				return archiveLabelText(status) + "：" + d

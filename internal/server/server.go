@@ -85,7 +85,7 @@ func New(
 		logger.Warn("YUNGE_API_TOKEN is unset; running WITHOUT authentication (local development only)")
 	}
 	if runner != nil && disc != nil {
-		runner.SetDiscoverFunc(disc.SyncSite)
+		runner.SetDiscoverFunc(disc.SyncSiteWithMode)
 	}
 
 	gs := globalsearch.New(metaDB, searchDB, logger)
